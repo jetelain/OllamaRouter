@@ -105,6 +105,7 @@ Example `config/config.json`:
 | `Pricing:Currency` | Currency symbol or label displayed in the monitoring UI (e.g. `$`, `€`, `USD`). Defaults to `$` (**live**). |
 | `Pricing:ElectricityPricePerKwh` | Optional electricity price per kilowatt-hour (e.g. `0.20`) used for the node electricity-cost leg of monitor/session **actual savings**. Defaults to `0.20`/kWh when unset. Setting it alone does not show the cost section (a token price rate must also be configured) (**live**). |
 | `Pricing:DefaultNodePowerWatts` | Optional global default node power draw (in watts) applied to every non-Cloud fleet target without its own `PowerWatts` override. Defaults to `150` W when unset (**live**). |
+| `Pricing:Models` | Optional **per-model pricing overrides**: a dictionary keyed by canonical model name (e.g. `beam`, `kimi-k3`) mapping to `{ "InputPricePerMillion", "CachedInputPricePerMillion", "OutputPricePerMillion" }` (per-1M-token USD; a `null` rate means "not overridden" for that field). Highest-precedence source in the per-field cascade (see [Ollama Cloud model pricing](#ollama-cloud-model-pricing)). **Config-file-only** (not exposed via the Setup API). Keys are matched case-insensitively with `:cloud`/`-cloud` suffixes stripped. NOTE: `.NET` config keys cannot contain a literal `:`, so a model name that contains a colon (e.g. `gpt-oss:20b`) must be overridden via the external file instead. Setting `Models` alone does not show the cost section (**live**). |
 | `TerminalMonitoring:Enabled` | Enables the in-terminal live activity monitor (TUI) in the server console (zero VRAM consumption). Defaults to `true`. Can also be disabled via `--no-tui` (**startup-scoped**). |
 | `TerminalMonitoring:RefreshIntervalSeconds` | Refresh interval in seconds for the in-terminal live monitor. Defaults to `2.0` (**live**). |
 | `ApiSecurity:RequireKeyForAllEndpoints` | When `true`, extends API key enforcement to **every** endpoint (reads, `/monitor*`, proxy paths, runtime actions). Defaults to `false` (**live**). See [API key security](#api-key-security). |
@@ -119,6 +120,80 @@ Only the following require a daemon restart:
 - `TokenEstimator` (DI singleton selection)
 - `TerminalMonitoring:Enabled` (startup TUI host toggle)
 - YARP passthrough cluster routes (`pull`/`create`/`copy`/`delete` and catch-all pass-through when target URLs change outside the completion dispatch loop)
+
+## Ollama Cloud model pricing
+
+Ollama Cloud models each have a **different per-token price**, and `ollama.com` exposes no official pricing API. The router therefore ships an **embedded per-model pricing baseline** (`src/OllamaRouter/Resources/ollama-cloud-pricing.json`, scraped from `https://ollama.com/cloud`) that each Ollama Cloud model resolves against for its real cloud-call cost. `CloudOverflow:DefaultModel` resolves to its own model-specific rates (falling back to the global `Pricing` rates when unset or unpriced) and remains the "cloud value" baseline used to compute savings for local/remote nodes.
+
+### Price sources & precedence
+
+Each of the three rates (input / cached-input / output, per 1,000,000 tokens) is resolved **independently**; for a given field the first non-null source in this chain wins:
+
+```
+1. Pricing:Models[model]            (config/config.json — config-file-only overrides)
+2. config/ollama-cloud-pricing.json  (optional user file, hot-reloaded on change, fail-open)
+3. Resources/ollama-cloud-pricing.json  (embedded baseline, AOT-safe)
+4. Pricing (global fallback):        input  = PromptPricePerMillion ?? PricePerMillion ?? 0
+                                     output = CompletionPricePerMillion ?? PricePerMillion ?? 0
+                                     cached = CachedPromptPricePerMillion ?? <resolved input>
+```
+
+`Pricing:Models` example (`config/config.json`):
+
+```jsonc
+{
+  "OllamaRouter": {
+    "Pricing": {
+      "Models": {
+        "beam": { "InputPricePerMillion": 0.10, "OutputPricePerMillion": 0.30 }
+        // a null / omitted rate is "not overridden" for that field only
+      }
+    }
+  }
+}
+```
+
+The **external file** `config/ollama-cloud-pricing.json` uses the same canonical schema as the embedded table (see below) and is re-read **live** when its modification time changes (no restart needed). A **corrupt or invalid** external file is fail-open: the router keeps the last valid snapshot, logs an error, and routing is never disrupted; a **deleted** file silently falls back to the embedded table.
+
+### Name normalization
+
+Model names are matched **case-insensitively**. A trailing `:cloud` or `-cloud` suffix is stripped (in any case) before matching; **all other tags are preserved** — `gpt-oss:20b` keeps `:20b`, and `beam:latest` does **not** match `beam`. `null` / blank / unpriced names fall through to the global `Pricing` fallback.
+
+> **Colon-key limitation.** `.NET` configuration uses `:` as the path separator, so a model name that **contains** a colon (e.g. `gpt-oss:20b`, `gpt-oss:120b`) cannot be a `Pricing:Models` dictionary key (the same constraint as the `Models` thresholds). Override those tagged models via the **external file** `config/ollama-cloud-pricing.json` instead — it is parsed as plain JSON, so any model name (colons included) is a valid key. Looking up a tagged model (e.g. `ResolveModel("gpt-oss:20b")`) works against the embedded table either way.
+
+### Regenerating the embedded table (scraper)
+
+The embedded baseline is produced by a repeatable, stdlib-only Python scraper. Re-run it to pick up price changes on `ollama.com/cloud`:
+
+```bash
+python3 scripts/scrape_ollama_cloud_pricing.py              # scrape + write the embedded file
+python3 scripts/scrape_ollama_cloud_pricing.py --check      # verify the committed file is current (exit 1 on diff, no write)
+python3 scripts/scrape_ollama_cloud_pricing.py --self-test  # offline parser guard (no network)
+```
+
+The scraper writes atomically (temp file + `os.replace`) and **never clobbers the existing file on a network or parse failure**. The canonical schema (embedded file = external override file = scraper output) is:
+
+```json
+{
+  "schemaVersion": 1,
+  "source": "https://ollama.com/cloud",
+  "scrapedAt": "2026-11-29T00:00:00Z",
+  "currency": "USD",
+  "models": {
+    "beam": { "inputPricePerMillion": 0.125, "cachedInputPricePerMillion": 0.015, "outputPricePerMillion": 0.4 },
+    "deepseek-v4.1-flash": {
+      "inputPricePerMillion": 0.3, "cachedInputPricePerMillion": 0.006, "outputPricePerMillion": 1.2,
+      "offPeak": { "inputPricePerMillion": 0.15, "cachedInputPricePerMillion": 0.003, "outputPricePerMillion": 0.6 }
+    }
+  }
+}
+```
+
+- All prices are **USD per 1,000,000 tokens** (matching ollama.com's "Prices are per million tokens"); a `-` cell on the site is `null` (rate not offered).
+- Model keys are the canonical `/library/<name>` names verbatim (tags preserved), sorted alphabetically.
+- `offPeak` is present **only** for models with an off-peak row on the site. The resolver **always uses peak rates** (a conservative cost baseline — off-peak is time-of-day dependent).
+
+> **Cost wiring.** This task provides the pricing **resolution** service (`IModelPricingService`). Per-model cost/savings wiring into the monitor and session surfaces is task #178; the monitor's cost-section visibility is intentionally unchanged here.
 
 ## Target location classification
 

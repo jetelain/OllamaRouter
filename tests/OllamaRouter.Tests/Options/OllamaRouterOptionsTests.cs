@@ -805,6 +805,117 @@ public class OllamaRouterOptionsTests
         Assert.Equal(300.0, new PricingOptions { DefaultNodePowerWatts = 300 }.GetEffectiveDefaultNodePowerWatts());
     }
 
+    [Fact]
+    public void Normalize_PricingModels_KeysNormalized_RatesClamped_BlankDropped()
+    {
+        var options = new OllamaRouterOptions
+        {
+            Pricing = new PricingOptions
+            {
+                Models = new Dictionary<string, ModelPricingOptions>
+                {
+                    // :cloud / -cloud suffixes (any case) stripped; other tags preserved.
+                    ["  GPT-OSS:20B  "] = new ModelPricingOptions { InputPricePerMillion = 0.05, OutputPricePerMillion = 0.25 },
+                    ["beam:cloud"] = new ModelPricingOptions { InputPricePerMillion = 1.0 },
+                    ["deepseek-v4.1-flash-cloud"] = new ModelPricingOptions { CachedInputPricePerMillion = -1 },
+                    // Negative / non-finite rates → null; 0 kept.
+                    ["kimi-k3"] = new ModelPricingOptions { InputPricePerMillion = double.NaN, OutputPricePerMillion = 0.0 },
+                    // Blank key → dropped (no table match).
+                    ["   "] = new ModelPricingOptions { InputPricePerMillion = 9.9 }
+                }
+            }
+        };
+
+        options.Normalize();
+
+        var models = options.Pricing!.Models!;
+
+        // Blank key dropped; 4 entries remain.
+        Assert.Equal(4, models.Count);
+        Assert.False(models.ContainsKey("   "));
+
+        // Keys normalized (trimmed + suffix-stripped); case preserved.
+        Assert.True(models.ContainsKey("GPT-OSS:20B"));
+        Assert.True(models.ContainsKey("beam"));
+        Assert.True(models.ContainsKey("deepseek-v4.1-flash"));
+        Assert.True(models.ContainsKey("kimi-k3"));
+
+        // Rates clamped: negative / non-finite → null; 0 and valid kept.
+        Assert.Equal(0.05, models["GPT-OSS:20B"].InputPricePerMillion);
+        Assert.Equal(0.25, models["GPT-OSS:20B"].OutputPricePerMillion);
+        Assert.Equal(1.0, models["beam"].InputPricePerMillion);
+        Assert.Null(models["deepseek-v4.1-flash"].CachedInputPricePerMillion);
+        Assert.Null(models["kimi-k3"].InputPricePerMillion); // NaN → null
+        Assert.Equal(0.0, models["kimi-k3"].OutputPricePerMillion); // 0 kept
+
+        // The rebuilt dictionary uses a case-insensitive comparer.
+        Assert.True(models.ContainsKey("gpt-oss:20b"));
+        Assert.True(models.ContainsKey("BEAM"));
+    }
+
+    [Fact]
+    public void Normalize_PricingModels_DoubleNormalizeIsIdempotent()
+    {
+        var options = new OllamaRouterOptions
+        {
+            Pricing = new PricingOptions
+            {
+                Models = new Dictionary<string, ModelPricingOptions>
+                {
+                    ["Beam:CLOUD"] = new ModelPricingOptions { InputPricePerMillion = 0.5, OutputPricePerMillion = -3 },
+                    ["gpt-oss:20b"] = new ModelPricingOptions { CachedInputPricePerMillion = double.PositiveInfinity }
+                }
+            }
+        };
+
+        options.Normalize();
+        var keysAfterFirst = string.Join(",", options.Pricing!.Models!.Keys.OrderBy(k => k, StringComparer.OrdinalIgnoreCase));
+        var valuesAfterFirst = string.Join(
+            ",",
+            options.Pricing.Models.OrderBy(kvp => kvp.Key, StringComparer.OrdinalIgnoreCase)
+                .Select(kvp => $"{kvp.Key}={kvp.Value.InputPricePerMillion}|{kvp.Value.CachedInputPricePerMillion}|{kvp.Value.OutputPricePerMillion}"));
+
+        options.Normalize(); // second pass must be a no-op
+
+        Assert.Equal(keysAfterFirst, string.Join(",", options.Pricing.Models!.Keys.OrderBy(k => k, StringComparer.OrdinalIgnoreCase)));
+        Assert.Equal(valuesAfterFirst, string.Join(
+            ",",
+            options.Pricing.Models.OrderBy(kvp => kvp.Key, StringComparer.OrdinalIgnoreCase)
+                .Select(kvp => $"{kvp.Key}={kvp.Value.InputPricePerMillion}|{kvp.Value.CachedInputPricePerMillion}|{kvp.Value.OutputPricePerMillion}")));
+    }
+
+    [Fact]
+    public void Pricing_Models_BindsFromConfigDictionary()
+    {
+        // NOTE: .NET configuration uses ':' as the path separator, so a model name that
+        // CONTAINS a colon (e.g. gpt-oss:20b) CANNOT be a Pricing:Models dictionary key
+        // (the same constraint as the existing OllamaRouterOptions.Models thresholds).
+        // Tagged models are overridden via the external config/ollama-cloud-pricing.json file
+        // instead (parsed by System.Text.Json, colon names verbatim); the lookup path
+        // (ResolveModel("gpt-oss:20b")) works against the embedded table regardless.
+        // Colon-FREE model names bind here as normal.
+        var config = new ConfigurationBuilder()
+            .AddInMemoryCollection(new Dictionary<string, string?>
+            {
+                ["OllamaRouter:Pricing:PromptPricePerMillion"] = "1.0",
+                ["OllamaRouter:Pricing:Models:beam:InputPricePerMillion"] = "0.05",
+                ["OllamaRouter:Pricing:Models:beam:OutputPricePerMillion"] = "0.25",
+                ["OllamaRouter:Pricing:Models:kimi-k3:CachedInputPricePerMillion"] = "0.02"
+            })
+            .Build();
+
+        var options = new OllamaRouterOptions();
+        config.GetSection(OllamaRouterOptions.SectionName).Bind(options);
+
+        Assert.NotNull(options.Pricing);
+        Assert.Equal(1.0, options.Pricing!.PromptPricePerMillion);
+        Assert.NotNull(options.Pricing.Models);
+        Assert.Equal(2, options.Pricing.Models!.Count);
+        Assert.Equal(0.05, options.Pricing.Models["beam"].InputPricePerMillion);
+        Assert.Equal(0.25, options.Pricing.Models["beam"].OutputPricePerMillion);
+        Assert.Equal(0.02, options.Pricing.Models["kimi-k3"].CachedInputPricePerMillion);
+    }
+
     private sealed class CapturingLogger : ILogger
     {
         private readonly List<string> warnings;

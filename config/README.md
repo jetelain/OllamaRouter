@@ -46,3 +46,12 @@ appsettings.json  <  config/config.json  <  user secrets  <  environment variabl
 ```
 
 So the user file overrides the factory defaults, while standard deployment/ops overrides (env vars, CLI args) still take precedence over the user file.
+
+## Ollama Cloud per-model pricing
+
+Two **optional** per-model pricing override files live in this directory (both fail-open — a missing or corrupt file never disrupts routing):
+
+- **`config/ollama-cloud-pricing.json`** — a full override/extension of the embedded Ollama Cloud pricing baseline (same canonical JSON schema). It is hot-reloaded on change. Use this to override or add models, including tagged ones (e.g. `gpt-oss:20b`).
+- **`config/config.json`** — per-model overrides under `OllamaRouter:Pricing:Models` (config-file-only; highest precedence for a field). NOTE: keys cannot contain a literal `:` (a `.NET` config limitation), so tagged models like `gpt-oss:20b` must be overridden via `ollama-cloud-pricing.json` instead.
+
+See [docs/configuration.md — Ollama Cloud model pricing](../docs/configuration.md#ollama-cloud-model-pricing) for the precedence order, name normalization, and the `scripts/scrape_ollama_cloud_pricing.py` scraper.

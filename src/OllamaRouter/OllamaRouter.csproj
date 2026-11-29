@@ -106,9 +106,15 @@
     <!-- Monitor page served verbatim by GET /monitor (OllamaRouter.Endpoints.monitor.html). -->
     <EmbeddedResource Include="Endpoints\monitor.html" />
     <!-- Task #143: the single embedded bash probe script (the ONLY Linux hardware
-         collector; run locally via `bash` over stdin, remotely base64-over-ssh). Read
-         at runtime via Assembly.GetManifestResourceStream (AOT-safe; no build-output
-         file access). -->
+          collector; run locally via `bash` over stdin, remotely base64-over-ssh). Read
+          at runtime via Assembly.GetManifestResourceStream (AOT-safe; no build-output
+          file access). -->
     <EmbeddedResource Include="Services\Hardware\linux-hardware-probe.sh" />
+    <!-- Task #176: the embedded Ollama Cloud per-model pricing baseline (scraped from
+          ollama.com/cloud via scripts/scrape_ollama_cloud_pricing.py; canonical JSON
+          schema, 2-space indent, sorted keys). Loaded ONCE at ModelPricingService
+          construction via Assembly.GetManifestResourceStream + the source-generated
+          OllamaRouterJsonSerializerContext (AOT-safe; no build-output file access). -->
+    <EmbeddedResource Include="Resources\ollama-cloud-pricing.json" />
   </ItemGroup>
 </Project>

@@ -288,6 +288,26 @@ public static class OllamaRouterServiceCollectionExtensions
         });
         services.AddHostedService<DefaultKeyRotationHostedService>();
 
+        // Ollama Cloud per-model pricing (task #176): resolves each model's (Input, Cached,
+        // Output) per-1M USD rates through the per-field cascade PricingOptions.Models >
+        // external config/ollama-cloud-pricing.json (mtime hot-reload, fail-open) > embedded
+        // Resources/ollama-cloud-pricing.json (AOT, loaded once) > global PricingOptions
+        // fallback. The external file path is resolved at DI time with the exact IApiKeyStore
+        // pattern above (IHostEnvironment.ContentRootPath → AppContext.BaseDirectory fallback),
+        // so a bare test host without a host environment still resolves (embedded + config
+        // sources only). The embedded baseline requires no external network access.
+        services.AddSingleton<IModelPricingService>(sp =>
+        {
+            var environment = sp.GetService<IHostEnvironment>();
+            var contentRoot = string.IsNullOrWhiteSpace(environment?.ContentRootPath)
+                ? AppContext.BaseDirectory
+                : environment.ContentRootPath;
+            return new ModelPricingService(
+                sp.GetRequiredService<IOptionsMonitor<OllamaRouterOptions>>(),
+                Path.Combine(contentRoot, "config", "ollama-cloud-pricing.json"),
+                sp.GetService<ILoggerFactory>()?.CreateLogger<ModelPricingService>());
+        });
+
         // Effective fleet targets plus the Cloud pseudo-target; used by the availability and statistics
         // services so state is keyed per target. Invalid Targets entries are skipped with a warning here.
         var startupLogger = LoggerFactory.Create(_ => { }).CreateLogger("OllamaRouter.Startup");

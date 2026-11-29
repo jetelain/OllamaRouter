@@ -176,6 +176,12 @@ namespace OllamaRouter.Serialization;
  [JsonSerializable(typeof(List<SessionUsageStateEntry>))] // task #105: session-usage.json root
  // Session-affinity lease release router API DTO (task #86).
  [JsonSerializable(typeof(RouterSessionAffinityReleaseResponse))]
+ // Ollama Cloud per-model pricing table (task #176): the embedded baseline resource + the
+ // optional user override file (config/ollama-cloud-pricing.json) are both deserialized
+ // through this source-generated context (AOT-safe; NEVER a reflection-based Deserialize<T>).
+ [JsonSerializable(typeof(OllamaCloudPricingTable))]
+ [JsonSerializable(typeof(OllamaCloudModelPricing))]
+ [JsonSerializable(typeof(Dictionary<string, OllamaCloudModelPricing>))]
 public partial class OllamaRouterJsonSerializerContext : JsonSerializerContext
 {
 }

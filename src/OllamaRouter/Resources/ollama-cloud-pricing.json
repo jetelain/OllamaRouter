@@ -1,0 +1,138 @@
+{
+  "schemaVersion": 1,
+  "source": "https://ollama.com/cloud",
+  "scrapedAt": "2026-11-29T00:00:00Z",
+  "currency": "USD",
+  "models": {
+    "beam": {
+      "inputPricePerMillion": 0.125,
+      "cachedInputPricePerMillion": 0.015,
+      "outputPricePerMillion": 0.4
+    },
+    "clef": {
+      "inputPricePerMillion": 0.24,
+      "cachedInputPricePerMillion": null,
+      "outputPricePerMillion": null
+    },
+    "deepseek-v4-pro": {
+      "inputPricePerMillion": 1.32,
+      "cachedInputPricePerMillion": 0.044,
+      "outputPricePerMillion": 3.96,
+      "offPeak": {
+        "inputPricePerMillion": 0.66,
+        "cachedInputPricePerMillion": 0.022,
+        "outputPricePerMillion": 1.98
+      }
+    },
+    "deepseek-v4.1-flash": {
+      "inputPricePerMillion": 0.3,
+      "cachedInputPricePerMillion": 0.006,
+      "outputPricePerMillion": 1.2,
+      "offPeak": {
+        "inputPricePerMillion": 0.15,
+        "cachedInputPricePerMillion": 0.003,
+        "outputPricePerMillion": 0.6
+      }
+    },
+    "gemma4": {
+      "inputPricePerMillion": 0.14,
+      "cachedInputPricePerMillion": 0.05,
+      "outputPricePerMillion": 0.4
+    },
+    "glm-5.2": {
+      "inputPricePerMillion": 1.4,
+      "cachedInputPricePerMillion": 0.26,
+      "outputPricePerMillion": 4.4
+    },
+    "glm-5.3": {
+      "inputPricePerMillion": 1.4,
+      "cachedInputPricePerMillion": 0.26,
+      "outputPricePerMillion": 4.4
+    },
+    "glm-5.3-flash": {
+      "inputPricePerMillion": 0.15,
+      "cachedInputPricePerMillion": 0.03,
+      "outputPricePerMillion": 0.5
+    },
+    "gpt-oss:120b": {
+      "inputPricePerMillion": 0.15,
+      "cachedInputPricePerMillion": 0.014,
+      "outputPricePerMillion": 0.6
+    },
+    "gpt-oss:20b": {
+      "inputPricePerMillion": 0.07,
+      "cachedInputPricePerMillion": 0.035,
+      "outputPricePerMillion": 0.3
+    },
+    "hy4": {
+      "inputPricePerMillion": 0.834,
+      "cachedInputPricePerMillion": 0.042,
+      "outputPricePerMillion": 2.501
+    },
+    "inkling-2-small": {
+      "inputPricePerMillion": 0.3,
+      "cachedInputPricePerMillion": 0.03,
+      "outputPricePerMillion": 1.0
+    },
+    "kimi-k2.6": {
+      "inputPricePerMillion": 0.95,
+      "cachedInputPricePerMillion": 0.16,
+      "outputPricePerMillion": 4.0
+    },
+    "kimi-k2.7-code": {
+      "inputPricePerMillion": 0.95,
+      "cachedInputPricePerMillion": 0.19,
+      "outputPricePerMillion": 4.0
+    },
+    "kimi-k3": {
+      "inputPricePerMillion": 3.0,
+      "cachedInputPricePerMillion": 0.3,
+      "outputPricePerMillion": 15.0
+    },
+    "kimi-k3.1-pro": {
+      "inputPricePerMillion": 2.0,
+      "cachedInputPricePerMillion": 0.2,
+      "outputPricePerMillion": 10.0
+    },
+    "mimo-v2.6-flash": {
+      "inputPricePerMillion": 0.14,
+      "cachedInputPricePerMillion": 0.0028,
+      "outputPricePerMillion": 0.28
+    },
+    "mimo-v2.6-pro": {
+      "inputPricePerMillion": 0.435,
+      "cachedInputPricePerMillion": 0.0036,
+      "outputPricePerMillion": 0.87
+    },
+    "minimax-m3": {
+      "inputPricePerMillion": 0.6,
+      "cachedInputPricePerMillion": 0.12,
+      "outputPricePerMillion": 2.4
+    },
+    "minimax-m3.1-flash": {
+      "inputPricePerMillion": 0.15,
+      "cachedInputPricePerMillion": 0.015,
+      "outputPricePerMillion": 0.6
+    },
+    "mistral-large-4": {
+      "inputPricePerMillion": 0.7,
+      "cachedInputPricePerMillion": 0.07,
+      "outputPricePerMillion": 2.1
+    },
+    "muse-spark-open": {
+      "inputPricePerMillion": 1.25,
+      "cachedInputPricePerMillion": 0.15,
+      "outputPricePerMillion": 4.25
+    },
+    "nemotron-3-super": {
+      "inputPricePerMillion": 0.015,
+      "cachedInputPricePerMillion": 0.015,
+      "outputPricePerMillion": 0.6
+    },
+    "nemotron-3-ultra": {
+      "inputPricePerMillion": 0.1,
+      "cachedInputPricePerMillion": 0.1,
+      "outputPricePerMillion": 3.0
+    }
+  }
+}

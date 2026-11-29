@@ -794,7 +794,14 @@ public sealed class RouterConfigPersistence : IRouterConfigPersistence
                 // Task #84: copied verbatim (null = cleared = the effective defaults 0.20 /
                 // 150 W apply at read time) — same full-section-replace pattern as the rest.
                 ElectricityPricePerKwh = pricing.ElectricityPricePerKwh,
-                DefaultNodePowerWatts = pricing.DefaultNodePowerWatts
+                DefaultNodePowerWatts = pricing.DefaultNodePowerWatts,
+                // Task #176: the per-model Pricing:Models overrides are CONFIG-FILE-ONLY (NOT
+                // part of the Setup API wire contract): a pricing-section PUT is a full-section
+                // replace of the flat known keys, so the in-memory replace MUST carry the
+                // current Models over (the on-disk Pricing:Models node is already preserved by
+                // the key-wise file merge, which writes only the flat keys above). The
+                // current.Normalize() call right after re-normalizes it (idempotent).
+                Models = current.Pricing?.Models
             };
         }
 

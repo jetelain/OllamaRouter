@@ -1072,15 +1072,27 @@ public sealed class InstallModelWizardViewModelTests
 
         // Alpha's live feedback: the download message + the pinned fractional bar
         // (0.2 + 0.3 · 1.925560320/4.613734400, single candidate ⇒ 100× the raw inner value).
-        await WaitUntilAsync(() => alpha.BenchmarkNote == "Downloading llama3.2:13b-q4_K_M (41% · 1.8 GB / 4.3 GB)");
+        const double alphaBarPercent = 100.0 * (0.2 + 0.3 * (1_925_560_320.0 / 4_613_734_400.0));
+        // The note + bar land as ONE transaction from the poll-loop thread (headless tests run
+        // the UI marshall inline there, with no synchronization): waiting on the note alone can
+        // return before the LATER progress store is visible, leaving the bar at its -1 sentinel
+        // under suite load — so the wait covers BOTH writes (task #174 flake family).
+        await WaitUntilAsync(() =>
+            alpha.BenchmarkNote == "Downloading llama3.2:13b-q4_K_M (41% · 1.8 GB / 4.3 GB)"
+            && Math.Abs(alpha.BenchmarkProgressValue - alphaBarPercent) < 1e-9);
         Assert.True(alpha.HasBenchmarkNote);
-        Assert.Equal(100.0 * (0.2 + 0.3 * (1_925_560_320.0 / 4_613_734_400.0)), alpha.BenchmarkProgressValue, 10);
+        Assert.Equal(alphaBarPercent, alpha.BenchmarkProgressValue, 10);
         Assert.True(alpha.HasBenchmarkProgress);
         Assert.False(alpha.HasBenchmarkSummary);
 
         // Alpha goes terminal: the note + bar clear, the summary renders (largest VIABLE ctx).
         poll2Gate.TrySetResult(true);
-        await WaitUntilAsync(() => alpha.BenchmarkSummaryText == "max viable ctx 32768 @ 24.3 t/s");
+        // The terminal transaction clears note + bar and sets the summary: wait for the FULL
+        // state (not just the summary) so the sibling asserts below see a consistent snapshot.
+        await WaitUntilAsync(() =>
+            alpha.BenchmarkSummaryText == "max viable ctx 32768 @ 24.3 t/s"
+            && alpha.BenchmarkNote is null
+            && alpha.BenchmarkProgressValue == -1);
         Assert.Null(alpha.BenchmarkNote);
         Assert.Equal(-1, alpha.BenchmarkProgressValue);
         Assert.True(alpha.HasBenchmarkSummary);
@@ -1088,7 +1100,11 @@ public sealed class InstallModelWizardViewModelTests
         // THEN (strictly sequential — single-flight server run) Beta's phase runs: its live
         // benchmarking note + the (ci+inner)/cc fraction (1 + 0.7) / 5 = 34.0.
         poll3Gate.TrySetResult(true);
-        await WaitUntilAsync(() => beta.BenchmarkNote == "Benchmarking llama3.2:13b-q4_K_M @ 32768 ctx (model 2/5, rung 1/3)");
+        // Beta's note + bar are ONE poll-loop transaction too: cover both writes in the wait
+        // (see Alpha's comment above — the note store can become visible before the bar's).
+        await WaitUntilAsync(() =>
+            beta.BenchmarkNote == "Benchmarking llama3.2:13b-q4_K_M @ 32768 ctx (model 2/5, rung 1/3)"
+            && Math.Abs(beta.BenchmarkProgressValue - 34.0) < 1e-9);
         Assert.Equal(34.0, beta.BenchmarkProgressValue, 10);
         poll4Gate.TrySetResult(true);
         await WaitUntilAsync(() => beta.BenchmarkSummaryText == "no viable context");

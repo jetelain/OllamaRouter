@@ -1,4 +1,5 @@
 using Microsoft.Extensions.Logging.Abstractions;
+using OllamaRouter.Services.Monitoring;
 
 namespace OllamaRouter.Options;
 
@@ -518,6 +519,36 @@ public sealed class OllamaRouterOptions
             if (pricing.DefaultNodePowerWatts is { } defaultWatts && (!double.IsFinite(defaultWatts) || defaultWatts < 0))
             {
                 pricing.DefaultNodePowerWatts = null;
+            }
+
+            // Task #176: normalize the Pricing:Models keys (case-insensitive comparer +
+            // :cloud / -cloud suffix stripped via ModelPricingService.NormalizeForLookup) and
+            // clamp negative / non-finite per-model rates to null. Idempotent: NormalizeForLookup
+            // is a no-op on already-normalized keys and already-clamped rates stay null. Blank
+            // keys (no table match) are dropped; collisions after normalization are last-wins
+            // (the OrdinalIgnoreCase comparer makes them the same entry), deterministic.
+            if (pricing.Models is { Count: > 0 } models)
+            {
+                var normalized = new Dictionary<string, ModelPricingOptions>(StringComparer.OrdinalIgnoreCase);
+                foreach (var (rawKey, entry) in models)
+                {
+                    var key = ModelPricingService.NormalizeForLookup(rawKey);
+                    if (key is null)
+                    {
+                        continue;
+                    }
+
+                    if (entry is not null)
+                    {
+                        entry.InputPricePerMillion = PricingOptions.ClampRate(entry.InputPricePerMillion);
+                        entry.CachedInputPricePerMillion = PricingOptions.ClampRate(entry.CachedInputPricePerMillion);
+                        entry.OutputPricePerMillion = PricingOptions.ClampRate(entry.OutputPricePerMillion);
+                    }
+
+                    normalized[key] = entry ?? new ModelPricingOptions();
+                }
+
+                pricing.Models = normalized;
             }
         }
 
@@ -1184,6 +1215,26 @@ public sealed class PricingOptions
     public double? DefaultNodePowerWatts { get; set; }
 
     /// <summary>
+    /// Per-model pricing overrides (task #176): a dictionary keyed by canonical model name
+    /// (e.g. <c>gpt-oss:20b</c>, <c>deepseek-v4.1-flash</c>) mapping to that model's specific
+    /// per-1M-token rates. This is the HIGHEST-precedence source in the per-field resolution
+    /// cascade (<c>PricingOptions.Models[model]</c> > external <c>config/ollama-cloud-pricing.json</c>
+    /// > embedded table > global fallback rates). It is CONFIG-FILE-ONLY (NOT exposed through the
+    /// Setup API): a <c>PUT /api/router/config</c> pricing update preserves an on-disk
+    /// <c>Pricing:Models</c> node and the live in-memory <see cref="Models"/> (the in-memory
+    /// replace in <c>RouterConfigPersistence.ApplyConfigInMemory</c> copies it over; the key-wise
+    /// file merge writes only the flat known keys, so the user node is untouched on disk).
+    /// <para>
+    /// Keys are normalized by <see cref="OllamaRouterOptions.Normalize"/> (case-insensitive
+    /// comparer; <c>:cloud</c> / <c>-cloud</c> suffixes stripped) and negative / non-finite rates
+    /// are clamped to null (idempotent). A <c>null</c> rate in an entry means "not overridden"
+    /// for that field (the lower sources win for that field). Setting this ALONE does NOT
+    /// surface the cost section — <see cref="IsConfigured"/> is deliberately unchanged.
+    /// </para>
+    /// </summary>
+    public Dictionary<string, ModelPricingOptions>? Models { get; set; }
+
+    /// <summary>
     /// Resolves the effective electricity price (display currency per kWh): the explicit
     /// <see cref="ElectricityPricePerKwh"/> (finite and &gt;= 0), otherwise the
     /// <see cref="DefaultElectricityPricePerKwh"/> (0.20). Fail-safe: never throws.
@@ -1204,6 +1255,15 @@ public sealed class PricingOptions
             : DefaultPowerWatts;
 
     /// <summary>
+    /// Clamps a single per-1M pricing rate to a valid value (task #176): negative or
+    /// non-finite rates are invalid → null (the lower-precedence source then wins for that
+    /// field); 0 is a valid (free) rate and is kept. Shared by <see cref="OllamaRouterOptions.Normalize"/>
+    /// for the <c>Pricing:Models</c> per-model rates.
+    /// </summary>
+    internal static double? ClampRate(double? rate) =>
+        rate is { } value && double.IsFinite(value) && value >= 0 ? value : null;
+
+    /// <summary>
     /// Returns true if at least one positive pricing rate is configured.
     /// </summary>
     public bool IsConfigured =>
@@ -1211,6 +1271,25 @@ public sealed class PricingOptions
         (CompletionPricePerMillion.HasValue && CompletionPricePerMillion.Value >= 0) ||
         (CachedPromptPricePerMillion.HasValue && CachedPromptPricePerMillion.Value >= 0) ||
         (PricePerMillion.HasValue && PricePerMillion.Value >= 0);
+}
+
+/// <summary>
+/// Per-model pricing override of a single <c>Pricing:Models</c> entry (task #176). Each of the
+/// three per-1M-token USD rates is independently optional: a <c>null</c> rate means "NOT
+/// overridden" for that field, so the lower-precedence source (external file → embedded table
+/// → global <c>PricingOptions</c> fallback) wins for that field only. Negative / non-finite
+/// values are clamped to null by <see cref="OllamaRouterOptions.Normalize"/> (idempotent).
+/// </summary>
+public sealed class ModelPricingOptions
+{
+    /// <summary>Input price per 1,000,000 tokens (null = not overridden).</summary>
+    public double? InputPricePerMillion { get; set; }
+
+    /// <summary>Cached-input price per 1,000,000 tokens (null = not overridden).</summary>
+    public double? CachedInputPricePerMillion { get; set; }
+
+    /// <summary>Output price per 1,000,000 tokens (null = not overridden).</summary>
+    public double? OutputPricePerMillion { get; set; }
 }
 
 /// <summary>

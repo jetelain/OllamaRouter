@@ -168,6 +168,65 @@ public class RouterConfigPersistenceJsoncTests : IAsyncLifetime
     }
 
     // ------------------------------------------------------------------
+    //  Task #176: Pricing:Models survives a pricing-section PUT (disk + in-memory)
+    // ------------------------------------------------------------------
+
+    [Fact]
+    public async Task PersistConfigAsync_PricingSection_PreservesModelsOnDiskAndInMemory()
+    {
+        // On disk: a user-authored Pricing:Models node + a flat pricing key.
+        WriteConfigFile("""
+            {
+              "OllamaRouter": {
+                "Pricing": {
+                  "PricePerMillion": 3.5,
+                  "Models": {
+                    "gpt-oss:20b": { "InputPricePerMillion": 0.05, "OutputPricePerMillion": 0.25 }
+                  }
+                }
+              }
+            }
+            """);
+
+        // Live instance: pre-seed a Pricing.Models entry that must survive the in-memory
+        // full-section pricing replace (ApplyConfigInMemory copies current.Pricing?.Models).
+        _options.SetValue(new OllamaRouterOptions
+        {
+            Pricing = new PricingOptions
+            {
+                PricePerMillion = 3.5,
+                Models = new Dictionary<string, ModelPricingOptions>
+                {
+                    ["gpt-oss:20b"] = new ModelPricingOptions { InputPricePerMillion = 0.05, OutputPricePerMillion = 0.25 }
+                }
+            }
+        });
+
+        var result = await _persistence.PersistConfigAsync(
+            new UpdateRouterConfigRequest(Pricing: new RouterPricingConfigDto(1.0, 2.0, 4.2)));
+
+        Assert.True(result.Success, result.Error);
+
+        // In-memory: the full-section replace replaced the flat keys but PRESERVED Models.
+        Assert.NotNull(_options.CurrentValue.Pricing);
+        Assert.Equal(4.2, _options.CurrentValue.Pricing!.PricePerMillion);
+        Assert.NotNull(_options.CurrentValue.Pricing.Models);
+        Assert.Equal(0.05, _options.CurrentValue.Pricing.Models!["gpt-oss:20b"].InputPricePerMillion);
+        Assert.Equal(0.25, _options.CurrentValue.Pricing.Models["gpt-oss:20b"].OutputPricePerMillion);
+
+        // On disk: the key-wise merge writes only the flat known keys, so the user
+        // Pricing:Models node is untouched.
+        var saved = File.ReadAllText(_persistence.ConfigFilePath);
+        var router = (JsonNode.Parse(saved) as JsonObject)!["OllamaRouter"]!;
+        var pricing = (JsonObject)router["Pricing"]!;
+        Assert.Equal(4.2, pricing["PricePerMillion"]!.GetValue<double>());
+        var models = (JsonObject)pricing["Models"]!;
+        var gptOss = (JsonObject)models["gpt-oss:20b"]!;
+        Assert.Equal(0.05, gptOss["InputPricePerMillion"]!.GetValue<double>());
+        Assert.Equal(0.25, gptOss["OutputPricePerMillion"]!.GetValue<double>());
+    }
+
+    // ------------------------------------------------------------------
     //  Truly corrupt = block, never touch
     // ------------------------------------------------------------------
 
