@@ -924,6 +924,7 @@ public sealed class OllamaRouterDaemonLauncherTests : IDisposable
             => Unavailable<NodeHardwareProfile>();
         public Task<RouterCartographyResponse> GetCartographyAsync(CancellationToken ct = default) => Unavailable<RouterCartographyResponse>();
         public Task<RouterModelsResponse> GetModelsAsync(CancellationToken ct = default) => Unavailable<RouterModelsResponse>();
+        public Task<RouterCloudModelsResponse> GetCloudModelsAsync(CancellationToken ct = default) => Unavailable<RouterCloudModelsResponse>();
         public Task<RouterModelDetailResponse> GetModelDetailAsync(string modelName, CancellationToken ct = default) => Unavailable<RouterModelDetailResponse>();
         public Task<OllamaRouterModelPullResult> PullModelAsync(string model, string? target = null, int? aliasContext = null, IProgress<OllamaRouterModelPullProgress>? progress = null, CancellationToken ct = default)
             => Unavailable<OllamaRouterModelPullResult>();

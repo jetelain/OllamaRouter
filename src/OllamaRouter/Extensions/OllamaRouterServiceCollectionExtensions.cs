@@ -1,5 +1,6 @@
 using Microsoft.AspNetCore.Builder;
 using Microsoft.AspNetCore.Http;
+using Microsoft.Extensions.Caching.Memory;
 using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.DependencyInjection.Extensions;
@@ -395,6 +396,25 @@ public static class OllamaRouterServiceCollectionExtensions
         // the middleware (header extraction, failover/liveness invalidation).
         services.AddSingleton<ISessionAffinityService, SessionAffinityService>();
         services.AddSingleton<IModelCatalogCacheService, ModelCatalogCacheService>();
+
+        // Full Ollama Cloud catalog (task #180): the dedicated "OllamaCloudCatalog" client
+        // carries a 5 s ClientTimeout + the codebase-standard 10 s PooledConnectionLifetime
+        // (the LivenessProbe / HardwareProbe convention) so an unreachable ollama.com never
+        // blocks the wizard's cloud-model dropdown past the bound. The service fail-softs on
+        // every fetch failure (30-min live / 5-min empty / 24-h stale IMemoryCache slots).
+        services.AddHttpClient("OllamaCloudCatalog", client =>
+        {
+            client.Timeout = TimeSpan.FromSeconds(5);
+        })
+        .ConfigurePrimaryHttpMessageHandler(_ =>
+        {
+            return new SocketsHttpHandler { PooledConnectionLifetime = TimeSpan.FromSeconds(10) };
+        });
+        services.AddSingleton<IOllamaCloudCatalogService>(sp => new OllamaCloudCatalogService(
+            sp.GetRequiredService<IHttpClientFactory>().CreateClient("OllamaCloudCatalog"),
+            sp.GetRequiredService<IMemoryCache>(),
+            sp.GetService<TimeProvider>(),
+            sp.GetService<ILogger<OllamaCloudCatalogService>>()));
         services.AddSingleton<IContextAutoShrinkManager>(sp => new ContextAutoShrinkManager(
             sp.GetRequiredService<ILogger<ContextAutoShrinkManager>>()));
         services.AddSingleton<IFleetAggregationService, FleetAggregationService>();

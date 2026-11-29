@@ -89,6 +89,10 @@ public interface IOllamaRouterApiClient
     /// <summary><c>GET /api/router/models</c>: the fleet-wide model capability summaries.</summary>
     Task<RouterModelsResponse> GetModelsAsync(CancellationToken ct = default);
 
+    /// <summary><c>GET /api/router/cloud/models</c> (task #180): the full Ollama Cloud catalog
+    /// (ollama.com, 30-min cached, fail-soft) merged with fleet-discovered cloud models.</summary>
+    Task<RouterCloudModelsResponse> GetCloudModelsAsync(CancellationToken ct = default);
+
     /// <summary><c>GET /api/router/models/{*modelName}</c>: the model detail + per-target qualification matrix.</summary>
     Task<RouterModelDetailResponse> GetModelDetailAsync(string modelName, CancellationToken ct = default);
 
@@ -446,6 +450,11 @@ public sealed class OllamaRouterApiClient : IOllamaRouterApiClient, IDisposable
     public Task<RouterModelsResponse> GetModelsAsync(CancellationToken ct = default) =>
         SendAsync(HttpMethod.Get, "api/router/models",
             OllamaRouterClientJsonContext.Default.RouterModelsResponse, ct);
+
+    /// <inheritdoc />
+    public Task<RouterCloudModelsResponse> GetCloudModelsAsync(CancellationToken ct = default) =>
+        SendAsync(HttpMethod.Get, "api/router/cloud/models",
+            OllamaRouterClientJsonContext.Default.RouterCloudModelsResponse, ct);
 
     /// <inheritdoc />
     public Task<RouterModelDetailResponse> GetModelDetailAsync(string modelName, CancellationToken ct = default) =>

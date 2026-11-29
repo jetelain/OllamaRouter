@@ -29,7 +29,7 @@ namespace OllamaRouter.Endpoints;
 /// <c>HttpJsonOptions</c>) and is served at exactly <c>GET /api/router/openapi.json</c>
 /// (document name <see cref="DocumentName"/> + the <c>{documentName}</c> route parameter).
 /// <para>
-/// Scope: the 38 <c>/api/router/*</c> management operations ONLY (monitor, Ollama-compatible
+/// Scope: the 39 <c>/api/router/*</c> management operations ONLY (monitor, Ollama-compatible
 /// hybrid and YARP routes are excluded via <see cref="OpenApiOptions.ShouldInclude"/>, and the
 /// document endpoint's own template route is dropped). The security requirement is derived by
 /// calling the production <see cref="ApiSecurityPolicy.IsProtectedRoute"/> on each route
@@ -236,7 +236,7 @@ internal static class RouterOpenApiDocumentTransformer
         }
 
         // Security: derived from the PRODUCTION policy called with the route template (the
-        // single- and two-segment logic match their templates; exactly 20 of the 38 operations
+        // single- and two-segment logic match their templates; exactly 20 of the 39 operations
         // match). A 401 response is documented on exactly those operations.
         if (ApiSecurityPolicy.IsProtectedRoute(method, path))
         {
@@ -358,6 +358,9 @@ internal static class RouterOpenApiDocumentTransformer
 
             ["GET /api/router/models"] = new(typeof(RouterModelsResponse),
                 [("200", typeof(RouterModelsResponse), "Zero-config model capability catalog (merged fleet catalog + cloud syntheses).")]),
+
+            ["GET /api/router/cloud/models"] = new(typeof(RouterCloudModelsResponse),
+                [("200", typeof(RouterCloudModelsResponse), "Full Ollama Cloud catalog (ollama.com/api/tags, 30-min cached) merged with fleet-discovered cloud models. source: live | stale | fleet | none.")]),
 
             ["GET /api/router/models/*"] = new(typeof(RouterModelDetailResponse),
                 responses:

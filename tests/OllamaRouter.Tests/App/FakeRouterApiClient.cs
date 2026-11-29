@@ -204,6 +204,16 @@ internal sealed class FakeRouterApiClient : IOllamaRouterApiClient, IDisposable
     /// default).</summary>
     public RouterModelsResponse ModelsResponse { get; set; } = new([]);
 
+    /// <summary>The <c>GET /api/router/cloud/models</c> response (task #180 — the full Ollama
+    /// Cloud catalog; the Step 3 dropdown's primary feed; default: unavailable/empty).</summary>
+    public RouterCloudModelsResponse CloudModelsResponse { get; set; } = new([], "none");
+
+    /// <summary>A one-shot exception thrown by the NEXT <c>GetCloudModelsAsync</c> call
+    /// (then cleared — scripts the version-skew 404 fallback to the legacy
+    /// <c>GetModelsAsync</c> cloud filter; mirrors the <see cref="CandidatesException"/>
+    /// pattern).</summary>
+    public Exception? CloudModelsException { get; set; }
+
     /// <summary>Sticky <c>GET /api/router/models</c> failure (thrown on every models call
     /// until cleared — router-down scripting of the models fetch; mirrors the
     /// <see cref="InfoException"/> precedent).</summary>
@@ -505,6 +515,20 @@ internal sealed class FakeRouterApiClient : IOllamaRouterApiClient, IDisposable
         }
 
         return Task.FromResult(ModelsResponse);
+    }
+
+    /// <inheritdoc />
+    public Task<RouterCloudModelsResponse> GetCloudModelsAsync(CancellationToken ct = default)
+    {
+        Log(nameof(GetCloudModelsAsync));
+        var exception = CloudModelsException;
+        if (exception is not null)
+        {
+            CloudModelsException = null;
+            throw exception;
+        }
+
+        return Task.FromResult(CloudModelsResponse);
     }
 
     /// <inheritdoc />

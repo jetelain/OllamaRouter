@@ -73,7 +73,7 @@
                      FontSize="12"
                      Foreground="{DynamicResource SemiColorText2}"
                      IsVisible="{Binding ShowEmptyModelsNote}"
-                     Text="No cloud models in the fleet catalog — enable cloud overflow and/or set per-model CloudModel entries to populate this list." />
+                     Text="No cloud models available — Ollama.com is unreachable and the fleet has no cloud models." />
 
           <Border Padding="10,8"
                   CornerRadius="6"

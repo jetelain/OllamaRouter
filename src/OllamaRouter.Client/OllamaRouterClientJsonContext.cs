@@ -61,6 +61,8 @@ namespace OllamaRouter.Client;
 [JsonSerializable(typeof(RouterModelSummary))]
 [JsonSerializable(typeof(RouterModelDetailResponse))]
 [JsonSerializable(typeof(RouterModelTargetCompatibility))]
+// Full Ollama Cloud catalog (task #180): GET /api/router/cloud/models wire DTO.
+[JsonSerializable(typeof(RouterCloudModelsResponse))]
 // Model pull (task #125): the POST /api/router/models/pull request + NDJSON event.
 [JsonSerializable(typeof(OllamaRouterModelPullRequest))]
 [JsonSerializable(typeof(OllamaRouterModelPullEvent))]

@@ -4,6 +4,7 @@ using CommunityToolkit.Mvvm.Input;
 using OllamaRouter.App.Logging;
 using OllamaRouter.Client;
 using OllamaRouter.Endpoints.RouterApi.Config;
+using OllamaRouter.Endpoints.RouterApi.Models;
 using OllamaRouter.Endpoints.RouterApi.Targets;
 using Serilog;
 
@@ -25,8 +26,9 @@ public sealed class WizardExternalProviderRow
 /// Step 3 — Cloud &amp; External Providers (task #151): the Ollama Cloud (ollama.com)
 /// overflow configuration — the cloud switch (task #161: an OPTIMISTIC click flip that the
 /// wire response confirms and a failed toggle reverts to the previous value), the default
-/// cloud model dropdown (fed by the cloud models visible in the fleet catalog,
-/// <c>GET /api/router/models</c>, the ONLY wire surface that exposes cloud model names) and
+/// cloud model dropdown (fed by the FULL Ollama Cloud catalog via
+/// <c>GET /api/router/cloud/models</c> — merged with fleet-discovered cloud models — always
+/// populated regardless of the switch state, task #180) and
 /// the relay sign-in hint — plus the main app's dedicated "Add Provider" dialog for
 /// external (OpenAI-compatible) providers.
 /// <para>
@@ -89,9 +91,10 @@ public sealed partial class WizardCloudStepViewModel : ObservableObject, IWizard
     [ObservableProperty]
     private bool _cloudOverflowConfigured;
 
-    /// <summary>Drives the empty-state TextBlock (no cloud models in the fleet catalog —
-    /// the expected state while the cloud switch is OFF, since the catalog only carries
-    /// cloud syntheses while cloud is enabled).</summary>
+    /// <summary>Drives the empty-state TextBlock (no cloud models available AT ALL —
+    /// ollama.com unreachable/empty AND no fleet-discovered cloud models; task #180: the
+    /// dropdown is otherwise always populated from the full catalog, switch state
+    /// included).</summary>
     [ObservableProperty]
     private bool _showEmptyModelsNote;
 
@@ -168,24 +171,25 @@ public sealed partial class WizardCloudStepViewModel : ObservableObject, IWizard
     }
 
     /// <summary>
-    /// A fleet-catalog model name is a CLOUD model iff it contains <c>:</c> and the part
+    /// A model name is a CLOUD model iff it contains <c>:</c> and the part
     /// after the LAST <c>:</c> ends with <c>cloud</c> (OrdinalIgnoreCase) — the
     /// <c>CloudModel</c> config convention (<c>glm-5.3-flash:cloud</c>,
     /// <c>deepseek-v3.1:671b-cloud</c>), which excludes ordinary tags (<c>llama3:8b</c>,
-    /// <c>qwen2.5:7b-instruct</c>).
+    /// <c>qwen2.5:7b-instruct</c>). Task #180: this app-side shim DELEGATES to the shared
+    /// single source of truth
+    /// <see cref="OllamaRouter.Endpoints.RouterApi.Models.CloudModelNaming.IsCloudModelName"/>
+    /// (also used by the server's ollama.com catalog service); the method is kept
+    /// internal for the existing VM theory test.
     /// </summary>
-    internal static bool IsCloudModelName(string name)
-    {
-        var index = name.LastIndexOf(':');
-        return index >= 0
-            && name.Length - index > 1
-            && name[(index + 1)..].EndsWith("cloud", StringComparison.OrdinalIgnoreCase);
-    }
+    internal static bool IsCloudModelName(string name) =>
+        CloudModelNaming.IsCloudModelName(name);
 
     /// <summary>
     /// The on-entry refresh (task #151 — no poller: this step is config + catalog driven):
     /// reflects the ACTUAL current cloud configuration (enabled + DefaultModel) and re-seeds
-    /// the dropdown from the fleet catalog's cloud models. The router may be DOWN (the
+    /// the dropdown from the FULL Ollama Cloud catalog (task #180 —
+    /// <c>GET /api/router/cloud/models</c>, always populated regardless of the switch state).
+    /// The router may be DOWN (the
     /// canonical first-run state before Step 1 has started it): failures surface as an
     /// <see cref="Error"/> instead of throwing, because this refresh is awaited by the root
     /// navigation command (<c>OnStepEnteredAsync</c>) — an escaping exception would fault the
@@ -212,15 +216,29 @@ public sealed partial class WizardCloudStepViewModel : ObservableObject, IWizard
                 _applyingRemoteState = false;
             }
 
-            var models = await client.GetModelsAsync(ct).ConfigureAwait(false);
-            var cloudModels = new List<string>();
-            foreach (var model in models.Models)
+            RouterCloudModelsResponse cloud;
+            try
             {
-                if (IsCloudModelName(model.Name) && !cloudModels.Contains(model.Name))
-                {
-                    cloudModels.Add(model.Name);
-                }
+                cloud = await client.GetCloudModelsAsync(ct).ConfigureAwait(false);
             }
+            catch (OllamaRouterApiException)
+            {
+                // Version-skew resilience: a pre-task-180 router has no
+                // /api/router/cloud/models (404). Fall back to the legacy
+                // /api/router/models cloud-name filter. Transport failures
+                // (HttpRequestException — router down) intentionally fall through to the
+                // existing "Connection failed" catch below.
+                var models = await client.GetModelsAsync(ct).ConfigureAwait(false);
+                cloud = new RouterCloudModelsResponse(
+                    models.Models
+                        .Where(m => CloudModelNaming.IsCloudModelName(m.Name))
+                        .Select(m => m.Name)
+                        .ToList(), "fleet");
+            }
+
+            // The endpoint guarantees the list is already cloud-normalized + deduped (both
+            // branches), so no additional VM-side filtering/deduping is needed.
+            var cloudModels = cloud.Models.ToList();
 
             var externalProviders = config.Targets
                 .Where(t => !string.IsNullOrWhiteSpace(t.Type)
@@ -259,8 +277,14 @@ public sealed partial class WizardCloudStepViewModel : ObservableObject, IWizard
             try
             {
                 ShowEmptyModelsNote = cloudModels.Count == 0;
-                SelectedCloudModel = CloudDefaultModel is { } defaultModel && cloudModels.Contains(defaultModel)
-                    ? defaultModel
+                // Case-insensitive containment (task #180): select the LIST's canonical
+                // casing — the endpoint dedupes case-insensitively with the catalog casing
+                // winning, so the ComboBox's SelectedItem string-equality match is
+                // guaranteed. The persisted CloudOverflow.DefaultModel is never rewritten
+                // by a refresh.
+                SelectedCloudModel = CloudDefaultModel is { } defaultModel
+                    ? cloudModels.FirstOrDefault(m =>
+                        string.Equals(m, defaultModel, StringComparison.OrdinalIgnoreCase))
                     : null;
             }
             finally
@@ -268,10 +292,15 @@ public sealed partial class WizardCloudStepViewModel : ObservableObject, IWizard
                 _applyingRemoteState = false;
             }
 
-            ShowConfiguredNote = CloudDefaultModel is { } configured && !cloudModels.Contains(configured);
+            ShowConfiguredNote = CloudDefaultModel is { } configured
+                && cloudModels.All(m => !string.Equals(m, configured, StringComparison.OrdinalIgnoreCase));
             Error = null;
-            // Task #159: entry-only refresh (no poller) — plain Debug on success.
-            _logger.Debug("Wizard step 3: refresh ok ({Count} cloud model(s))", cloudModels.Count);
+            // Task #159: entry-only refresh (no poller) — plain Debug on success. Task #180:
+            // the catalog source (live | stale | fleet | none) is wire + Debug log only — no
+            // UI chrome (maintainer decision).
+            _logger.Debug(
+                "Wizard step 3: refresh ok (cloud catalog source '{Source}', {Count} cloud model(s))",
+                cloud.Source, cloudModels.Count);
         }
         catch (OllamaRouterApiException ex)
         {
@@ -313,9 +342,10 @@ public sealed partial class WizardCloudStepViewModel : ObservableObject, IWizard
     /// Flips the router's cloud-overflow switch OPTIMISTICALLY (the interactive CheckBox's
     /// click flips <see cref="CloudEnabled"/> before the wire call), POSTs the new value,
     /// reflects the response (the wire response is the source of truth for the confirmed
-    /// state) and re-fetches the config + catalog: the fleet catalog GAINS/LOSES the cloud
-    /// syntheses with the switch (they are appended only while cloud is enabled), so the
-    /// dropdown must re-populate/empty accordingly. On failure the optimistic flip is
+    /// state) and re-fetches the config + catalog (task #180: the post-toggle refetch
+    /// re-pulls the FULL Ollama Cloud catalog via <c>GET /api/router/cloud/models</c> —
+    /// the dropdown is always catalog-fed, switch state included). On failure the optimistic
+    /// flip is
     /// CONDITIONALLY reverted (only while the state still equals the optimistic value — a
     /// concurrent refresh's fresh remote value wins) and the error is surfaced.
     /// </summary>
@@ -347,8 +377,8 @@ public sealed partial class WizardCloudStepViewModel : ObservableObject, IWizard
                 _refreshGate.Release();
             }
 
-            // The catalog gains/loses the cloud syntheses with the switch: refetch so the
-            // dropdown re-populates/empties immediately.
+            // The dropdown is catalog-fed (task #180): refetch so it re-pulls the full
+            // Ollama Cloud catalog after the switch change.
             await RefreshAsync(CancellationToken.None).ConfigureAwait(false);
         }
         catch (OllamaRouterApiException ex)

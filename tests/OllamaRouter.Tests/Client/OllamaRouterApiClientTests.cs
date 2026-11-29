@@ -34,7 +34,7 @@ namespace OllamaRouter.Tests.Client;
 /// <c>POST /targets</c> dictionary, the always-<c>residentModels</c>-array monitor contract,
 /// non-2xx error mapping (<see cref="OllamaRouterApiException"/> <c>Status</c> + <c>Error</c>
 /// with a 512-char raw-body fallback), the single automatic 401 default-key re-read-and-retry,
-/// and a table-driven round-trip of ALL 28 route-table methods against the source-generated
+/// and a table-driven round-trip of ALL 37 route-table methods against the source-generated
 /// <see cref="OllamaRouterClientJsonContext"/>.
 /// Self-contained: a fake <see cref="HttpMessageHandler"/> captures method/path/body/headers and
 /// serves canned responses; a temp-dir <c>OllamaRouterDefaultKeyReader</c> with
@@ -467,7 +467,7 @@ public sealed class OllamaRouterApiClientTests : IDisposable
         Assert.Equal(8192, target.MaxContextCeiling);
     }
 
-    // ------------------------------------------------- 36-method route-table round-trip
+    // ------------------------------------------------- 37-method route-table round-trip
 
     [Theory]
     [InlineData("GetInfoAsync")]
@@ -479,6 +479,7 @@ public sealed class OllamaRouterApiClientTests : IDisposable
     [InlineData("ProbeTargetHardwareAsync")]
     [InlineData("GetCartographyAsync")]
     [InlineData("GetModelsAsync")]
+    [InlineData("GetCloudModelsAsync")]
     [InlineData("GetModelDetailAsync")]
     [InlineData("PreloadModelAsync")]
     [InlineData("UninstallModelAsync")]
@@ -705,6 +706,16 @@ public sealed class OllamaRouterApiClientTests : IDisposable
                 var r = (RouterModelsResponse)result!;
                 Assert.Single(r.Models);
                 Assert.Equal(8030000000, r.Models[0].ParameterCount);
+            }),
+
+        ["GetCloudModelsAsync"] = new(
+            "GET", "/api/router/cloud/models", null, null, HttpStatusCode.OK, CloudModelsJson,
+            async client => await client.GetCloudModelsAsync(),
+            result =>
+            {
+                var r = (RouterCloudModelsResponse)result!;
+                Assert.Equal(["glm-5.3-flash:cloud", "kimi-k2:cloud"], r.Models); // 'models' field
+                Assert.Equal("live", r.Source);                                   // 'source' field
             }),
 
         ["GetModelDetailAsync"] = new(
@@ -1162,6 +1173,10 @@ public sealed class OllamaRouterApiClientTests : IDisposable
     private const string ModelsJson = """
         {"models":[{"name":"llama3:8b","architecture":"Dense","parameterCount":8030000000,
          "nativeContextWindow":4096,"recommendedContextWindow":8192,"cloudOverflowAvailable":true}]}
+        """;
+
+    private const string CloudModelsJson = """
+        {"models":["glm-5.3-flash:cloud","kimi-k2:cloud"],"source":"live"}
         """;
 
     private const string ModelDetailJson = """

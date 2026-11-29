@@ -18,7 +18,7 @@ namespace OllamaRouter.E2ETests.Scenarios;
 /// </summary>
 internal static class OpenApiScenarios
 {
-    /// <summary>The 36 (method, path) operations the document must contain (32 path items).</summary>
+    /// <summary>The 39 (method, path) operations the document must contain (35 path items).</summary>
     private static readonly (string Method, string Path)[] ExpectedOperations =
     [
         ("GET", "/api/router/info"),
@@ -28,13 +28,16 @@ internal static class OpenApiScenarios
         ("PUT", "/api/router/fleet/hardware/{targetName}"),
         ("POST", "/api/router/fleet/hardware/{targetName}/probe"),
         ("POST", "/api/router/benchmark"),
+        ("GET", "/api/router/benchmark/candidates"),
         ("GET", "/api/router/benchmark/results"),
         ("DELETE", "/api/router/benchmark/results"),
         ("GET", "/api/router/models"),
         // The generator emits the registered catch-alls /api/router/models/{*modelName} and
         // /api/router/models/{*tail} with the leading '*' stripped (framework normalization).
         ("GET", "/api/router/models/{modelName}"),
+        ("GET", "/api/router/cloud/models"),
         ("GET", "/api/router/cartography"),
+        ("POST", "/api/router/models/pull"),
         ("POST", "/api/router/vram/reclaim"),
         ("POST", "/api/router/fleet/unload"),
         ("POST", "/api/router/context/evaluate"),
@@ -63,7 +66,7 @@ internal static class OpenApiScenarios
         ("POST", "/api/router/admin/shutdown")
     ];
 
-    public static Scenario GetRouterOpenApiDocument() => new("Router OpenAPI document /api/router/openapi.json (36 operations, OpenAPI 3.x)", async config =>
+    public static Scenario GetRouterOpenApiDocument() => new("Router OpenAPI document /api/router/openapi.json (39 operations, OpenAPI 3.x)", async config =>
     {
         using var http = new HttpClient { BaseAddress = new Uri(config.RouterUrl) };
 

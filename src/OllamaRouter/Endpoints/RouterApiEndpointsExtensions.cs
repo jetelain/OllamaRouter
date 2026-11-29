@@ -40,7 +40,7 @@ namespace OllamaRouter.Endpoints;
 public static class RouterApiEndpointsExtensions
 {
     /// <summary>
-    /// Maps the full OllamaRouter management API: the 35 operations of the 15 per-area
+    /// Maps the full OllamaRouter management API: the 39 operations of the 16 per-area
     /// endpoint groups, registered in the original order (the admin & lifecycle and the
     /// role-recommendation areas are appended last — append-last preserves the global
     /// route-matching order documented in the class summary; the literal
@@ -54,6 +54,7 @@ public static class RouterApiEndpointsExtensions
         app.MapRouterFleetEndpoints();
         app.MapRouterBenchmarkEndpoints();
         app.MapRouterModelsEndpoints();
+        app.MapRouterCloudCatalogEndpoints();
         app.MapRouterCartographyEndpoints();
         app.MapRouterVramEndpoints();
         app.MapRouterContextEndpoints();

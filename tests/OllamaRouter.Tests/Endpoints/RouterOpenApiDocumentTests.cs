@@ -117,7 +117,7 @@ public class RouterOpenApiDocumentTests
     }
 
     /// <summary>
-    /// The approved 38 router operations: (method, document path) pairs — 34 path items.
+    /// The approved 39 router operations: (method, document path) pairs — 35 path items.
     /// NOTE: the generator emits the catch-all templates with the leading <c>*</c> stripped
     /// (the framework's documented template normalization: the registered
     /// <c>/api/router/models/{*modelName}</c> / <c>POST /api/router/models/{*tail}</c> /
@@ -140,6 +140,7 @@ public class RouterOpenApiDocumentTests
         ("DELETE", "/api/router/benchmark/results"),
         ("GET", "/api/router/models"),
         ("GET", "/api/router/models/{modelName}"),
+        ("GET", "/api/router/cloud/models"),
         ("GET", "/api/router/cartography"),
         ("POST", "/api/router/models/pull"),
         ("POST", "/api/router/vram/reclaim"),
@@ -202,6 +203,7 @@ public class RouterOpenApiDocumentTests
             { ("DELETE", "/api/router/benchmark/results"), "DeleteRouterBenchmarkResults" },
             { ("GET", "/api/router/models"), "GetRouterModels" },
             { ("GET", "/api/router/models/{modelName}"), "GetRouterModelDetail" },
+            { ("GET", "/api/router/cloud/models"), "GetRouterCloudModels" },
             { ("GET", "/api/router/cartography"), "GetRouterCartography" },
             { ("POST", "/api/router/models/pull"), "PostRouterModelPull" },
             { ("POST", "/api/router/vram/reclaim"), "PostRouterVramReclaim" },
@@ -254,6 +256,7 @@ public class RouterOpenApiDocumentTests
             { ("GET", "/api/router/models"), [("200", "RouterModelsResponse")] },
             { ("GET", "/api/router/models/{modelName}"),
                 [("200", "RouterModelDetailResponse"), ("404", "OllamaErrorResponse")] },
+            { ("GET", "/api/router/cloud/models"), [("200", "RouterCloudModelsResponse")] },
             { ("GET", "/api/router/cartography"), [("200", "RouterCartographyResponse")] },
             { ("POST", "/api/router/models/pull"),
                 [("200", "OllamaRouterModelPullEvent"), ("400", "OllamaErrorResponse"), ("404", "OllamaErrorResponse"), ("409", "OllamaErrorResponse")] },
@@ -405,14 +408,14 @@ public class RouterOpenApiDocumentTests
     }
 
     [Fact]
-    public async Task Document_ContainsExactlyThe38RouterOperations_AndExcludesEverythingElse()
+    public async Task Document_ContainsExactlyThe39RouterOperations_AndExcludesEverythingElse()
     {
         await using var harness = await DocHarness.StartAsync(requireKeyForAllEndpoints: false);
         var document = await FetchDocumentAsync(harness);
         var paths = (JsonObject)document["paths"]!;
 
-        // Exactly the 38 approved (method, path) pairs (34 path items).
-        Assert.Equal(34, paths.Count);
+        // Exactly the 39 approved (method, path) pairs (35 path items).
+        Assert.Equal(35, paths.Count);
         var pathKeys = JsonObjectKeys(paths);
         var actualOperations = pathKeys
             .Select(path => (Path: path, Item: (JsonObject)paths[path]!))
@@ -607,7 +610,7 @@ public class RouterOpenApiDocumentTests
         Assert.False(string.IsNullOrWhiteSpace(scheme["description"]?.GetValue<string>()));
 
         // The requirement is applied to EXACTLY the operations the production policy protects
-        // (20 of the 38), each with a documented 401 OllamaErrorResponse.
+        // (20 of the 39), each with a documented 401 OllamaErrorResponse.
         var protectedCount = 0;
         foreach (var (method, path) in ApprovedOperations)
         {

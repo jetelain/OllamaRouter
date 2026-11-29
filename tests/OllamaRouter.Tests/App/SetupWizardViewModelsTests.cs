@@ -2695,9 +2695,10 @@ public sealed class SetupWizardViewModelsTests
         => Assert.Equal(expected, WizardCloudStepViewModel.IsCloudModelName(name));
 
     /// <summary>
-    /// Task #151: on entry the step reflects the ACTUAL current cloud configuration (enabled
-    /// + DefaultModel from <c>GET /api/router/config</c>) and the dropdown lists ONLY the
-    /// fleet catalog's cloud models (catalog order), defaulting to the current
+    /// Task #151 + #180: on entry the step reflects the ACTUAL current cloud configuration
+    /// (enabled + DefaultModel from <c>GET /api/router/config</c>) and the dropdown lists
+    /// the FULL Ollama Cloud catalog (now via <c>GET /api/router/cloud/models</c> —
+    /// including models absent from any fleet), defaulting to the current
     /// <c>DefaultModel</c> — with zero config writes on a pure read.
     /// </summary>
     [Fact]
@@ -2709,6 +2710,11 @@ public sealed class SetupWizardViewModelsTests
             {
                 Cloud = new RouterCloudConfigDto(true, "glm-5.3-flash:cloud", "Local", true),
             },
+            // The full catalog: two fleet-known cloud models PLUS catalog-only models that
+            // are on no fleet (the whole point of task #180 — the dropdown is no longer
+            // limited to fleet-discovered names).
+            CloudModelsResponse = new RouterCloudModelsResponse(
+                ["glm-5.3-flash:cloud", "deepseek-v3.1:671b-cloud", "kimi-k2:cloud"], "live"),
             ModelsResponse = new RouterModelsResponse([
                 Model("llama3:8b"), Model("glm-5.3-flash:cloud"),
                 Model("deepseek-v3.1:671b-cloud"), Model("qwen2.5:7b"),
@@ -2720,7 +2726,8 @@ public sealed class SetupWizardViewModelsTests
         Assert.True(vm.CloudEnabled);
         Assert.Equal("glm-5.3-flash:cloud", vm.CloudDefaultModel);
         Assert.True(vm.CloudOverflowConfigured);
-        Assert.Equal(["glm-5.3-flash:cloud", "deepseek-v3.1:671b-cloud"], vm.CloudModels);
+        Assert.Equal(
+            ["glm-5.3-flash:cloud", "deepseek-v3.1:671b-cloud", "kimi-k2:cloud"], vm.CloudModels);
         Assert.Equal("glm-5.3-flash:cloud", vm.SelectedCloudModel);
         Assert.False(vm.ShowEmptyModelsNote);
         Assert.False(vm.ShowConfiguredNote);
@@ -2729,40 +2736,128 @@ public sealed class SetupWizardViewModelsTests
     }
 
     /// <summary>
-    /// Task #151: the expected state while the cloud switch is OFF (the fleet catalog only
-    /// carries cloud syntheses while cloud is enabled) — empty dropdown with the empty-state
-    /// note, and the configured default surfaced as a note when it is absent from the
-    /// catalog.
+    /// Task #151, rewritten for task #180 (product decision 1): the dropdown is ALWAYS
+    /// populated from the full Ollama Cloud catalog — even while the cloud switch is OFF
+    /// (selecting a model while OFF pre-sets DefaultModel with the switch left OFF). The
+    /// "configured default not in list" note still shows when the configured name is absent
+    /// from the catalog (now matched case-insensitively).
     /// </summary>
     [Fact]
-    public async Task Step3_Entry_CloudDisabled_EmptyDropdown_AndConfiguredNote()
+    public async Task Step3_Entry_CloudDisabled_FullCatalogStillShown_AndConfiguredNoteWhenAbsent()
     {
         var fake = new FakeRouterApiClient
         {
             ConfigResponse = DefaultConfig() with
             {
-                Cloud = new RouterCloudConfigDto(false, "glm-5.3-flash:cloud", "Local", false),
+                Cloud = new RouterCloudConfigDto(false, "qwen3-max:cloud", "Local", false),
             },
-            ModelsResponse = new RouterModelsResponse([Model("llama3:8b"), Model("qwen2.5:7b")]),
+            CloudModelsResponse = new RouterCloudModelsResponse(
+                ["glm-5.3-flash:cloud", "deepseek-v3.1:671b-cloud"], "live"),
         };
         var vm = new WizardCloudStepViewModel(() => fake);
         await vm.OnStepEnteredAsync();
 
         Assert.False(vm.CloudEnabled);
         Assert.False(vm.CloudOverflowConfigured);
-        Assert.Empty(vm.CloudModels);
-        Assert.True(vm.ShowEmptyModelsNote);
-        Assert.Null(vm.SelectedCloudModel);
+        // Switch OFF — the dropdown STILL shows the full catalog (task #180 decision 1).
+        Assert.Equal(["glm-5.3-flash:cloud", "deepseek-v3.1:671b-cloud"], vm.CloudModels);
+        Assert.False(vm.ShowEmptyModelsNote);
+        Assert.Null(vm.SelectedCloudModel); // the configured default is not in the list
         Assert.True(vm.ShowConfiguredNote);
-        Assert.Contains("glm-5.3-flash:cloud", vm.ConfiguredDefaultNote);
+        Assert.Contains("qwen3-max:cloud", vm.ConfiguredDefaultNote);
+        await vm.DisposeAsync();
+    }
+
+    /// <summary>
+    /// Task #180: the configured default is matched CASE-INSENSITIVELY — the selection
+    /// adopts the LIST's canonical casing (the endpoint dedupes case-insensitively with the
+    /// catalog casing winning, so the ComboBox's string-equality match is guaranteed) and
+    /// the "not in list" note stays hidden.
+    /// </summary>
+    [Fact]
+    public async Task Step3_Entry_ConfiguredDefaultMatchesCaseInsensitively_ListCasingWins()
+    {
+        var fake = new FakeRouterApiClient
+        {
+            ConfigResponse = DefaultConfig() with
+            {
+                Cloud = new RouterCloudConfigDto(true, "GLM-5.3-FLASH:CLOUD", "Local", true),
+            },
+            CloudModelsResponse = new RouterCloudModelsResponse(
+                ["glm-5.3-flash:cloud", "deepseek-v3.1:671b-cloud"], "live"),
+        };
+        var vm = new WizardCloudStepViewModel(() => fake);
+        await vm.OnStepEnteredAsync();
+
+        Assert.Equal("glm-5.3-flash:cloud", vm.SelectedCloudModel); // the list's canonical casing
+        Assert.Equal("GLM-5.3-FLASH:CLOUD", vm.CloudDefaultModel); // the persisted value is NEVER rewritten
+        Assert.False(vm.ShowConfiguredNote);
+        Assert.False(vm.ShowEmptyModelsNote);
+        Assert.Empty(fake.UpdateConfigCalls); // entry is a pure read
+        await vm.DisposeAsync();
+    }
+
+    /// <summary>
+    /// Task #180 (version-skew resilience): a PRE-task-180 router has no
+    /// <c>/api/router/cloud/models</c> (404) — the VM falls back to the legacy
+    /// <c>GET /api/router/models</c> cloud-name filter and the dropdown shows exactly the
+    /// filtered fleet cloud names (no crash, no error surface).
+    /// </summary>
+    [Fact]
+    public async Task Step3_Entry_CloudModelsEndpoint404_FallsBackToLegacyModelsFilter()
+    {
+        var fake = new FakeRouterApiClient
+        {
+            ConfigResponse = DefaultConfig() with
+            {
+                Cloud = new RouterCloudConfigDto(true, "glm-5.3-flash:cloud", "Local", true),
+            },
+            CloudModelsException = new OllamaRouterApiException(
+                System.Net.HttpStatusCode.NotFound, "Not Found"),
+            ModelsResponse = new RouterModelsResponse([
+                Model("llama3:8b"), Model("glm-5.3-flash:cloud"), Model("qwen2.5:7b"),
+            ]),
+        };
+        var vm = new WizardCloudStepViewModel(() => fake);
+        await vm.OnStepEnteredAsync();
+
+        Assert.Equal(["glm-5.3-flash:cloud"], vm.CloudModels); // the legacy cloud-name filter
+        Assert.Equal("glm-5.3-flash:cloud", vm.SelectedCloudModel);
+        Assert.Null(vm.Error);
+        Assert.Contains("GetCloudModelsAsync", fake.Calls);
+        Assert.Contains("GetModelsAsync", fake.Calls); // the fallback was exercised
+        await vm.DisposeAsync();
+    }
+
+    /// <summary>
+    /// Task #180: with the router DOWN, the cloud-model fetch's TRANSPORT failure (like the
+    /// config fetch's) surfaces the existing canonical "Connection failed" message — no
+    /// crash, no partial state.
+    /// </summary>
+    [Fact]
+    public async Task Step3_RouterDown_CloudModelsTransportFailure_ConnectionFailedMessage()
+    {
+        var fake = new FakeRouterApiClient
+        {
+            ConfigResponse = DefaultConfig() with
+            {
+                Cloud = new RouterCloudConfigDto(true, null, "Local", false),
+            },
+            CloudModelsException = new System.Net.Http.HttpRequestException("connection refused"),
+        };
+        var vm = new WizardCloudStepViewModel(() => fake);
+        await vm.RefreshAsync(); // must not throw
+
+        Assert.Contains("Connection failed — start the router in Step 1 first.", vm.Error!);
+        Assert.Empty(vm.CloudModels);
         await vm.DisposeAsync();
     }
 
     /// <summary>
     /// Task #161 (was task #151): the toggle flips <c>CloudEnabled</c> OPTIMISTICALLY before
     /// the wire call, PUTs the cloud <c>enabled</c> flip, reflects the (stateful fake's)
-    /// response, and re-fetches the config + catalog so the dropdown re-populates/empties
-    /// with the switch.
+    /// response, and re-fetches the config + catalog (task #180: the post-toggle refetch
+    /// re-pulls the full Ollama Cloud catalog, switch state included).
     /// </summary>
     [Fact]
     public async Task Step3_ToggleCloud_PutsEnabled_ReflectsResponse_RefetchesCatalog()
@@ -2773,6 +2868,8 @@ public sealed class SetupWizardViewModelsTests
             {
                 Cloud = new RouterCloudConfigDto(false, null, "Local", true),
             },
+            CloudModelsResponse = new RouterCloudModelsResponse(
+                ["glm-5.3-flash:cloud"], "live"),
             ModelsResponse = new RouterModelsResponse([Model("llama3:8b"), Model("glm-5.3-flash:cloud")]),
         };
         var vm = new WizardCloudStepViewModel(() => fake);
@@ -2783,9 +2880,9 @@ public sealed class SetupWizardViewModelsTests
         Assert.True(req.Cloud!.Enabled);
         Assert.True(vm.CloudEnabled); // the optimistic flip was confirmed by the response
         Assert.Contains("enabled", vm.Message!);
-        // The catalog GAINS the cloud syntheses with the switch: a post-toggle refetch
-        // repopulates the dropdown.
-        Assert.Equal(2, fake.Calls.Count(c => c == "GetModelsAsync")); // entry + post-toggle
+        // Task #180: the post-toggle refetch re-pulls the FULL Ollama Cloud catalog
+        // (entry + post-toggle — the dropdown is catalog-fed regardless of the switch).
+        Assert.Equal(2, fake.Calls.Count(c => c == "GetCloudModelsAsync"));
         Assert.Contains("glm-5.3-flash:cloud", vm.CloudModels);
         await vm.DisposeAsync();
     }
@@ -2945,8 +3042,8 @@ public sealed class SetupWizardViewModelsTests
             {
                 Cloud = new RouterCloudConfigDto(true, "glm-5.3-flash:cloud", "Local", true),
             },
-            ModelsResponse = new RouterModelsResponse(
-                [Model("glm-5.3-flash:cloud"), Model("deepseek-v3.1:671b-cloud")]),
+            CloudModelsResponse = new RouterCloudModelsResponse(
+                ["glm-5.3-flash:cloud", "deepseek-v3.1:671b-cloud"], "live"),
         };
         var vm = new WizardCloudStepViewModel(() => fake);
         await vm.OnStepEnteredAsync();
@@ -2965,6 +3062,40 @@ public sealed class SetupWizardViewModelsTests
     }
 
     /// <summary>
+    /// Task #180 (product decision 1): selecting a cloud model while the switch is OFF
+    /// pre-sets <c>CloudOverflow.DefaultModel</c> with the switch LEFT OFF (the persist
+    /// semantics keep <c>Enabled: CloudEnabled</c> on the wire) — pre-configuration before
+    /// enabling is now a first-class flow since the dropdown is catalog-fed while OFF.
+    /// </summary>
+    [Fact]
+    public async Task Step3_ModelChange_WhileCloudOff_PresetsDefaultModel_SwitchStaysOff()
+    {
+        var fake = new FakeRouterApiClient
+        {
+            ConfigResponse = DefaultConfig() with
+            {
+                Cloud = new RouterCloudConfigDto(false, null, "Local", false),
+            },
+            CloudModelsResponse = new RouterCloudModelsResponse(
+                ["glm-5.3-flash:cloud", "kimi-k2:cloud"], "live"),
+        };
+        var vm = new WizardCloudStepViewModel(() => fake);
+        await vm.OnStepEnteredAsync();
+        Assert.False(vm.CloudEnabled);
+        Assert.Null(vm.SelectedCloudModel); // nothing configured yet
+
+        vm.SelectedCloudModel = "kimi-k2:cloud";
+        await vm.SelectCloudModelCommand.ExecuteAsync("kimi-k2:cloud");
+
+        var req = Assert.Single(fake.UpdateConfigCalls);
+        Assert.Equal("kimi-k2:cloud", req.Cloud!.DefaultModel);
+        Assert.False(req.Cloud.Enabled); // the switch is preserved OFF on the wire
+        Assert.False(vm.CloudEnabled); // …and stays OFF in the VM
+        Assert.Equal("kimi-k2:cloud", vm.CloudDefaultModel);
+        await vm.DisposeAsync();
+    }
+
+    /// <summary>
     /// Task #151: a failed model-selection PUT surfaces the error and REVERTS the dropdown
     /// to the previous persisted default (the UI never desyncs from the config).
     /// </summary>
@@ -2977,8 +3108,8 @@ public sealed class SetupWizardViewModelsTests
             {
                 Cloud = new RouterCloudConfigDto(true, "glm-5.3-flash:cloud", "Local", true),
             },
-            ModelsResponse = new RouterModelsResponse(
-                [Model("glm-5.3-flash:cloud"), Model("deepseek-v3.1:671b-cloud")]),
+            CloudModelsResponse = new RouterCloudModelsResponse(
+                ["glm-5.3-flash:cloud", "deepseek-v3.1:671b-cloud"], "live"),
             UpdateConfigError = (HttpStatusCode.InternalServerError, "boom"),
         };
         var vm = new WizardCloudStepViewModel(() => fake);
@@ -3032,7 +3163,7 @@ public sealed class SetupWizardViewModelsTests
         };
         var vm = new WizardCloudStepViewModel(() => fake);
         await vm.OnStepEnteredAsync();
-        var modelsCallsBefore = fake.Calls.Count(c => c == "GetModelsAsync");
+        var modelsCallsBefore = fake.Calls.Count(c => c == "GetCloudModelsAsync");
 
         await vm.AddTargetCommand.ExecuteAsync(new AddTargetRequest(
             "OpenRouter", "https://openrouter.ai/api", Type: "openai", ApiKey: "sk-123", Provider: "OpenRouter"));
@@ -3042,7 +3173,7 @@ public sealed class SetupWizardViewModelsTests
         Assert.Equal("https://openrouter.ai/api", req.Url);
         Assert.Contains("Provider 'OpenRouter' added", vm.Message!);
         Assert.Contains("Step 2", vm.Message);
-        Assert.Equal(modelsCallsBefore + 1, fake.Calls.Count(c => c == "GetModelsAsync")); // post-add refetch
+        Assert.Equal(modelsCallsBefore + 1, fake.Calls.Count(c => c == "GetCloudModelsAsync")); // post-add refetch (task #180)
         await vm.DisposeAsync();
     }
 
@@ -3064,6 +3195,8 @@ public sealed class SetupWizardViewModelsTests
             {
                 Cloud = new RouterCloudConfigDto(true, "glm-5.3-flash:cloud", "Local", true),
             },
+            CloudModelsResponse = new RouterCloudModelsResponse(
+                ["glm-5.3-flash:cloud", "deepseek-v3.1:671b-cloud"], "live"),
             ModelsResponse = new RouterModelsResponse([
                 Model("llama3:8b"), Model("glm-5.3-flash:cloud"),
                 Model("deepseek-v3.1:671b-cloud"), Model("qwen2.5:7b"),
@@ -4606,7 +4739,11 @@ public sealed class SetupWizardViewModelsTests
         Assert.False(fx.Root.IsDaemonPortConflict);
 
         // Port becomes occupied by raw Ollama and Step 3 reports an error -> background probe updates banner
+        // (task #180: the step's primary call is now GetCloudModelsAsync, with the legacy
+        // GetModelsAsync cloud filter as version-skew fallback — script BOTH to fail with the
+        // router 502 so the refresh surfaces the error that triggers the probe).
         launcher.Status = new RouterDaemonStatus(RouterDaemonState.PortOccupiedByOtherService, null, "occupied");
+        fake.CloudModelsException = new OllamaRouterApiException(HttpStatusCode.BadGateway, "down");
         fake.ModelsException = new OllamaRouterApiException(HttpStatusCode.BadGateway, "down");
         await fx.Cloud.RefreshAsync();
 
@@ -4806,7 +4943,7 @@ public sealed class SetupWizardViewModelsTests
             {
                 Cloud = new RouterCloudConfigDto(true, null, "Local", false),
             },
-            ModelsResponse = new RouterModelsResponse([Model("glm-5.3-flash:cloud")]),
+            CloudModelsResponse = new RouterCloudModelsResponse(["glm-5.3-flash:cloud"], "live"),
         };
         fake.SeedTarget(new RouterTargetConfigDto("NoType", "http://127.0.0.1:11435", true, null, 1, ""));
         fake.SeedTarget(new RouterTargetConfigDto("Local", "http://127.0.0.1:11435", true, null, 1, "ollama"));
