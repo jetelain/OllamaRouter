@@ -181,6 +181,15 @@ public sealed class ModelPricingService : IModelPricingService
         return ResolveModel(options.CloudOverflow?.DefaultModel);
     }
 
+    /// <inheritdoc />
+    public bool HasUsablePricing =>
+        _options.CurrentValue.Pricing?.IsConfigured == true ||
+        _embeddedTable?.Models is { Count: > 0 } ||
+        // GetExternalTable() is the existing mtime-stamped accessor: one cheap syscall per
+        // check, no re-parse on an unchanged file; never throws (fail-open).
+        GetExternalTable()?.Models is { Count: > 0 } ||
+        (_pricingDiscovery?.TargetsWithPricing.Count ?? 0) > 0;
+
     /// <summary>
     /// Normalizes a model name for pricing-table lookup (shared static; the resolver and
     /// <c>OllamaRouterOptions.Normalize</c> both use it, so keys and lookups always agree):

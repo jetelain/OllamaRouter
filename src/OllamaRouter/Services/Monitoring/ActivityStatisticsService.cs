@@ -1,3 +1,4 @@
+using System.Collections.Concurrent;
 using System.Text.Json;
 using System.Text.Json.Serialization;
 using OllamaRouter.Serialization;
@@ -68,6 +69,10 @@ public class ActivityStatisticsService : IActivityStatisticsService
             return;
         }
 
+        // Task #178: the per-model key (raw trimmed model name, empty/whitespace → the
+        // FallbackKey; the middleware's "unknown" fallback name is a legitimate key).
+        var model = ModelUsage.KeyOf(activityLogEntry.Model);
+
         var elapsedMs = Math.Max(0.0, (double)activityLogEntry.ElapsedMilliseconds);
         var actualOutput = activityLogEntry.ActualResponseTokens;
 
@@ -75,8 +80,9 @@ public class ActivityStatisticsService : IActivityStatisticsService
         {
             // Electricity flows even when the daemon reports no usage (task #84); the
             // request/token counters stay untouched (pre-existing semantics for
-            // usage-less entries).
-            AddElapsed(activityLogEntry.Target, elapsedMs);
+            // usage-less entries). The elapsed time IS attributed to the model key
+            // (task #178) with zero request/token counters.
+            AddElapsed(activityLogEntry.Target, model, elapsedMs);
             return;
         }
 
@@ -86,29 +92,45 @@ public class ActivityStatisticsService : IActivityStatisticsService
         // and a corrupt cached > input value is clamped to the final input total.
         var cachedInput = Math.Clamp(activityLogEntry.CachedInputTokens ?? 0, 0, actualInput);
 
-        Add(target: activityLogEntry.Target, inputTokens: actualInput, outputTokens: actualOutput.Value, cachedInputTokens: cachedInput, elapsedMs: elapsedMs);
+        Add(target: activityLogEntry.Target, model: model, inputTokens: actualInput, outputTokens: actualOutput.Value, cachedInputTokens: cachedInput, elapsedMs: elapsedMs);
     }
 
     // Adds ONLY the elapsed time of a completed successful request without usage counters
     // (task #84); thread-safe like <see cref="Add"/>.
-    private void AddElapsed(RoutingTarget target, double elapsedMs)
+    private void AddElapsed(RoutingTarget target, string model, double elapsedMs)
     {
         var current = GetToday()[target];
+        // GetOrAdd is ATOMIC (the Models dictionary is a ConcurrentDictionary — Add runs
+        // lock-free on the request path, so a plain check-then-insert race would lose
+        // increments to the per-model breakdown and let Save/GetSnapshot observe a
+        // half-mutated dictionary).
+        var modelEntry = current.Models.GetOrAdd(model, _ => new ActivityStatisticsEntry());
         Interlocked.Add(ref current.TotalElapsedMilliseconds, (long)elapsedMs);
+        Interlocked.Add(ref modelEntry.TotalElapsedMilliseconds, (long)elapsedMs);
 
         SaveThrottled();
     }
 
     // Increments today's counters; all counter reads/writes go through Interlocked, so this
     // is thread-safe even though multiple request-handling threads call it concurrently.
-    private void Add(RoutingTarget target, int inputTokens, int outputTokens, int cachedInputTokens, double elapsedMs)
+    // Task #178: the per-model entry is incremented with the SAME values, so the target
+    // total always equals the sum over its per-model entries (invariant by construction).
+    private void Add(RoutingTarget target, string model, int inputTokens, int outputTokens, int cachedInputTokens, double elapsedMs)
     {
         var current = GetToday()[target];
+        // GetOrAdd is ATOMIC (see AddElapsed — the per-model dictionary is shared across
+        // lock-free request threads).
+        var modelEntry = current.Models.GetOrAdd(model, _ => new ActivityStatisticsEntry());
         Interlocked.Increment(ref current.TotalRequests);
         Interlocked.Add(ref current.TotalInputTokens, inputTokens);
         Interlocked.Add(ref current.TotalOutputTokens, outputTokens);
         Interlocked.Add(ref current.TotalCachedInputTokens, cachedInputTokens);
         Interlocked.Add(ref current.TotalElapsedMilliseconds, (long)elapsedMs);
+        Interlocked.Increment(ref modelEntry.TotalRequests);
+        Interlocked.Add(ref modelEntry.TotalInputTokens, inputTokens);
+        Interlocked.Add(ref modelEntry.TotalOutputTokens, outputTokens);
+        Interlocked.Add(ref modelEntry.TotalCachedInputTokens, cachedInputTokens);
+        Interlocked.Add(ref modelEntry.TotalElapsedMilliseconds, (long)elapsedMs);
 
         SaveThrottled();
     }
@@ -148,7 +170,9 @@ public class ActivityStatisticsService : IActivityStatisticsService
                 Today: todayByTarget,
                 TodayTotal: Total(todayByTarget),
                 Last7Days: last7ByTarget,
-                Last7DaysTotal: Total(last7ByTarget));
+                Last7DaysTotal: Total(last7ByTarget),
+                TodayByModel: AggregateByModel(last7Days.Where(d => d.Date == todayDate)),
+                Last7DaysByModel: AggregateByModel(last7Days));
         }
     }
 
@@ -185,6 +209,44 @@ public class ActivityStatisticsService : IActivityStatisticsService
                 pair.Value.OutputTokens,
                 pair.Value.CachedInputTokens,
                 pair.Value.ElapsedMilliseconds));
+    }
+
+    // Task #178: sums the per-model entries of the given day buckets into a per-target →
+    // per-model totals dictionary, over the SAME day windows as <see cref="AggregateByTarget"/>
+    // (the per-model maps are the source of truth for the cost math). A target appears only
+    // when it has ≥1 recorded model entry (zero-filled targets without traffic are absent).
+    private static Dictionary<RoutingTarget, IReadOnlyDictionary<string, ActivityStatisticsTotals>> AggregateByModel(
+        IEnumerable<ActivityStatisticsDate> days)
+    {
+        var mutable = new Dictionary<RoutingTarget, Dictionary<string, ActivityStatisticsTotals>>();
+        foreach (var day in days)
+        {
+            foreach (var (target, entry) in day.Statistics)
+            {
+                if (entry.Models is not { Count: > 0 } models)
+                {
+                    continue;
+                }
+
+                var perModel = mutable.TryGetValue(target, out var existing)
+                    ? existing
+                    : mutable[target] = new Dictionary<string, ActivityStatisticsTotals>();
+                foreach (var (model, modelEntry) in models)
+                {
+                    var current = perModel.TryGetValue(model, out var found) ? found : new ActivityStatisticsTotals(0, 0, 0, 0, 0);
+                    perModel[model] = new ActivityStatisticsTotals(
+                        current.Requests + modelEntry.TotalRequests,
+                        current.InputTokens + modelEntry.TotalInputTokens,
+                        current.OutputTokens + modelEntry.TotalOutputTokens,
+                        current.CachedInputTokens + modelEntry.TotalCachedInputTokens,
+                        current.ElapsedMilliseconds + modelEntry.TotalElapsedMilliseconds);
+                }
+            }
+        }
+
+        return mutable.ToDictionary(
+            pair => pair.Key,
+            pair => (IReadOnlyDictionary<string, ActivityStatisticsTotals>)pair.Value);
     }
 
     // Combines a per-target dictionary into a single overall total.
@@ -249,6 +311,19 @@ public class ActivityStatisticsService : IActivityStatisticsService
                 var loaded = JsonSerializer.Deserialize(json, OllamaRouterJsonSerializerContext.Default.ListActivityStatisticsDate);
                 if (loaded != null)
                 {
+                    // Task #178 one-time legacy migration: pre-per-model files carry no
+                    // "Models" entries — any target entry with a non-zero counter is promoted
+                    // into the fallback model key so the per-model cost math sees exactly the
+                    // totals the target-level counters carry. The next Save() rewrites the
+                    // file in the upgraded shape (no data loss).
+                    foreach (var day in loaded)
+                    {
+                        foreach (var (_, entry) in day.Statistics ?? new Dictionary<RoutingTarget, ActivityStatisticsEntry>())
+                        {
+                            MigrateLegacyEntry(entry);
+                        }
+                    }
+
                     all.AddRange(loaded);
                 }
             }
@@ -258,6 +333,36 @@ public class ActivityStatisticsService : IActivityStatisticsService
             }
             today = all.LastOrDefault();
         }
+    }
+
+    /// <summary>
+    /// Task #178 legacy migration (shared shape with the session store): when a loaded target
+    /// entry has no per-model entries but carries non-zero target-level counters, copies the
+    /// target-level counters into <see cref="ModelUsage.FallbackKey"/>. All-zero (empty) entries
+    /// stay zero/empty. Idempotent; pure in-memory (the next <see cref="Save"/> persists the
+    /// upgraded shape).
+    /// </summary>
+    internal static void MigrateLegacyEntry(ActivityStatisticsEntry entry)
+    {
+        if (entry.Models is { Count: > 0 })
+        {
+            return;
+        }
+
+        if (entry.TotalRequests == 0 && entry.TotalInputTokens == 0 && entry.TotalOutputTokens == 0 &&
+            entry.TotalCachedInputTokens == 0 && entry.TotalElapsedMilliseconds == 0)
+        {
+            return;
+        }
+
+        entry.Models[ModelUsage.FallbackKey] = new ActivityStatisticsEntry
+        {
+            TotalRequests = entry.TotalRequests,
+            TotalInputTokens = entry.TotalInputTokens,
+            TotalOutputTokens = entry.TotalOutputTokens,
+            TotalCachedInputTokens = entry.TotalCachedInputTokens,
+            TotalElapsedMilliseconds = entry.TotalElapsedMilliseconds
+        };
     }
 
     /// <summary>
@@ -309,6 +414,25 @@ public class ActivityStatisticsEntry
     // long so the counter stays lock-free (Interlocked.Add) and exact for millisecond values.
     [JsonInclude]
     public long TotalElapsedMilliseconds;
+
+    /// <summary>
+    /// Task #178: the same raw counters broken down by the model that produced them
+    /// (self-recursive reuse of this class; identical counter shape). The per-target counters
+    /// above stay authoritative for display; this breakdown is the source of truth for the
+    /// cost math. Pre-task-#178 persisted files carry no such entries (empty on load; the
+    /// non-zero legacy totals are migrated into the <see cref="ModelUsage.FallbackKey"/> key).
+    /// New day buckets are pre-populated with an empty dictionary by the service.
+    /// <para>
+    /// A <see cref="ConcurrentDictionary{TKey,TValue}"/> (not a plain <c>Dictionary</c>):
+    /// <see cref="ActivityStatisticsService.Add"/> mutates it lock-free from the request path
+    /// while <c>GetSnapshot</c>/<c>Save</c> enumerate it under the class gate — a plain
+    /// dictionary would race (lost increments on concurrent first-insert of the same model
+    /// and enumeration exceptions on the monitor endpoint). The counters of an entry are
+    /// still Interlocked-mutated through the stable reference returned by <c>GetOrAdd</c>.
+    /// Serializes to the SAME JSON object shape as a plain dictionary.
+    /// </para>
+    /// </summary>
+    public ConcurrentDictionary<string, ActivityStatisticsEntry> Models { get; set; } = new();
 }
 
 /// <summary>

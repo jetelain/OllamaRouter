@@ -68,4 +68,16 @@ public interface IModelPricingService
     /// empty / unpriced default model falls back to the global <c>PricingOptions</c> rates.
     /// </summary>
     ModelPricingRates ResolveCloudBaseline();
+
+    /// <summary>
+    /// Task #178 (D2): true when ANY pricing source is usable — the global
+    /// <c>PricingOptions.IsConfigured</c> OR the embedded Ollama Cloud table is non-empty OR
+    /// the external override file is non-empty OR the pricing discovery store has ≥1 target.
+    /// Endpoints gate the cost-section visibility on this (falling back to
+    /// <c>PricingOptions.IsConfigured</c> when the service is not registered), so the cost
+    /// section surfaces even when the user never set a global token price (the embedded
+    /// baseline ships with the product; <c>PricingOptions.IsConfigured</c> itself is
+    /// deliberately NOT modified). Never throws.
+    /// </summary>
+    bool HasUsablePricing { get; }
 }

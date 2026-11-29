@@ -42,7 +42,7 @@ public class RouterSessionUsageEndpointsTests
         }
     }
 
-    private static async Task<Harness> CreateAppAsync(OllamaRouterOptions options, string? stateFile = null)
+    private static async Task<Harness> CreateAppAsync(OllamaRouterOptions options, string? stateFile = null, IModelPricingService? modelPricing = null)
     {
         var builder = WebApplication.CreateBuilder();
         builder.WebHost.UseUrls("http://127.0.0.1:0");
@@ -53,6 +53,12 @@ public class RouterSessionUsageEndpointsTests
 
         builder.Services.AddSingleton<IOptionsMonitor<OllamaRouterOptions>>(optionsMonitor);
         builder.Services.AddSingleton<ISessionUsageStore>(store);
+        // Task #178: optional per-model pricing service (resolved via IServiceProvider by the
+        // handlers; null = minimal harness — the legacy global gate + math apply).
+        if (modelPricing is not null)
+        {
+            builder.Services.AddSingleton(modelPricing);
+        }
 
         var app = builder.Build();
         app.MapRouterSessionUsageEndpoints();
@@ -85,10 +91,11 @@ public class RouterSessionUsageEndpointsTests
         int? actualResponse = null,
         long elapsedMs = 100,
         int? cached = null,
-        DateTimeOffset? timestamp = null) => new(
+        DateTimeOffset? timestamp = null,
+        string model = "model") => new(
         timestamp ?? T0,
         target,
-        "model",
+        model,
         estimated,
         actualPrompt,
         actualResponse,
@@ -565,5 +572,170 @@ public class RouterSessionUsageEndpointsTests
         {
             Directory.Delete(temp.FullName, recursive: true);
         }
+    }
+
+    // ------------------------------------------------------------------
+    //  Task #178: per-model pricing (shared ComputeTargetCost — paid cloud at own-model
+    //  prices, local/remote at the baseline, actualCloudCost = Σ paid-cloud values)
+    // ------------------------------------------------------------------
+
+    private static OllamaRouterOptions MixedFleetOptions() => new()
+    {
+        Targets =
+        [
+            new OllamaTargetOptions { Name = "Desktop", Url = "http://127.0.0.1:11435" },
+            new OllamaTargetOptions { Name = "Server", Url = "http://192.168.1.10:11434" },
+            new OllamaTargetOptions { Name = "OpenRouter", Type = TargetType.OpenAI, Url = "https://openrouter.ai/api/v1" }
+        ],
+        Pricing = new PricingOptions
+        {
+            PromptPricePerMillion = 0.20,
+            CompletionPricePerMillion = 0.80,
+            CachedPromptPricePerMillion = 0.05,
+            Currency = "$"
+        }
+    };
+
+    private static FakeModelPricingService MixedFleetPricing() => new FakeModelPricingService(
+            baseline: new ModelPricingRates(0.2, 0.05, 0.8))
+        .WithModel("OpenRouter", "or-a", new ModelPricingRates(2.0, 2.0, 2.0))
+        .WithModel("OpenRouter", "or-b", new ModelPricingRates(0.0, 0.0, 4.0))
+        .WithModel("model-a", new ModelPricingRates(1.0, 1.0, 1.0));
+
+    private static void SeedMixedSession(SessionUsageStore store)
+    {
+        // Desktop (Local, two requests incl. cached tokens), Cloud (one model), OpenRouter
+        // (two models at different prices) — two models per paid-cloud target.
+        store.Record(Entry("s1", (RoutingTarget)"Desktop", actualPrompt: 10_000, actualResponse: 5_000, cached: 2_000, elapsedMs: 60_000, model: "dm-1"));
+        store.Record(Entry("s1", RoutingTarget.Cloud, actualPrompt: 1_000, actualResponse: 100, elapsedMs: 4_000, model: "model-a"));
+        store.Record(Entry("s1", (RoutingTarget)"OpenRouter", actualPrompt: 1_000_000, actualResponse: 0, elapsedMs: 0, model: "or-a"));
+        store.Record(Entry("s1", (RoutingTarget)"OpenRouter", actualPrompt: 0, actualResponse: 1_000_000, elapsedMs: 0, model: "or-b"));
+    }
+
+    [Fact]
+    public async Task MixedFleet_WithModelPricing_PaidCloudAtOwnModelPrices_LocalAtBaseline_AggregatesCorrectly()
+    {
+        await using var harness = await CreateAppAsync(MixedFleetOptions(), modelPricing: MixedFleetPricing());
+        SeedMixedSession(harness.Store);
+
+        using var list = await harness.Client.GetAsync("/api/router/monitor/sessions");
+        var listNode = JsonNode.Parse(await list.Content.ReadAsStringAsync())!;
+        var row = listNode["sessions"]!.AsArray()[0]!.AsObject();
+
+        // Desktop: 8k input @0.2 + 2k cached @0.05 + 5k output @0.8 = 0.0057 (BASELINE rates);
+        // electricity 60 s @ 150 W @ 0.20 = 0.0005 ⇒ savings 0.0052.
+        // Cloud: 1k @1.0 + 100 @1.0 = 0.0011. OpenRouter: 1M in @2.0 + 1M out @4.0 = 6.0.
+        // actualCloudCost = Σ PAID-CLOUD (Cloud + OpenRouter) = round(0.0011 + 6.0, 4) = 6.0011
+        // — NOT just the Cloud row (the pre-#178 figure would have been 0.0011).
+        Assert.Equal(6.0011, row["actualCloudCost"]!.GetValue<double>(), 4);
+        Assert.Equal(6.0068, row["cloudValue"]!.GetValue<double>(), 4); // incl. Desktop baseline value
+        Assert.Equal(0.0005, row["electricityCost"]!.GetValue<double>(), 4);
+        Assert.Equal(0.0052, row["savings"]!.GetValue<double>(), 4);
+        Assert.Equal(Math.Round(6.0011 + 0.0005, 4), row["cost"]!.GetValue<double>(), 4);
+
+        using var detail = await harness.Client.GetAsync("/api/router/monitor/sessions/s1");
+        var node = JsonNode.Parse(await detail.Content.ReadAsStringAsync())!;
+        var perTarget = node["perTarget"]!.AsArray();
+        Assert.Equal(["Desktop", "OpenRouter", "Cloud"], perTarget.Select(n => n!["target"]!.ToString()).ToArray()); // fleet order, Cloud last
+
+        var desktop = perTarget[0]!.AsObject();
+        Assert.Equal(0.0057, desktop["cloudValue"]!.GetValue<double>(), 4);
+        Assert.Equal(0.0005, desktop["electricityCost"]!.GetValue<double>(), 4);
+        Assert.Equal(0.0052, desktop["savings"]!.GetValue<double>(), 4);
+
+        var openrouter = perTarget[1]!.AsObject();
+        // Paid cloud: the per-model SUM (2.0 + 4.0), electricity 0, savings 0.
+        Assert.Equal(6.0, openrouter["cloudValue"]!.GetValue<double>(), 4);
+        Assert.Equal(0.0, openrouter["electricityCost"]!.GetValue<double>());
+        Assert.Equal(0.0, openrouter["savings"]!.GetValue<double>());
+
+        var cloud = perTarget[2]!.AsObject();
+        Assert.Equal(0.0011, cloud["cloudValue"]!.GetValue<double>(), 4);
+        Assert.Equal(0.0, cloud["electricityCost"]!.GetValue<double>());
+        Assert.Equal(0.0, cloud["savings"]!.GetValue<double>());
+
+        // Top-level session fields (paid cloud across BOTH targets now).
+        Assert.Equal(6.0011, node["actualCloudCost"]!.GetValue<double>(), 4);
+        Assert.Equal(Math.Round(6.0011 + 0.0005, 4), node["cost"]!.GetValue<double>(), 4);
+    }
+
+    [Fact]
+    public async Task MixedFleet_MonitorAndSessionConsistency_SharedComputeTargetCost()
+    {
+        var options = MixedFleetOptions();
+        var fake = MixedFleetPricing();
+        await using var harness = await CreateAppAsync(options, modelPricing: fake);
+        SeedMixedSession(harness.Store);
+
+        // The SAME raw counters fed through the monitor's per-model CalculateCostStatus must
+        // yield the EXACT same figures (both call the shared ComputeTargetCost by construction).
+        var snapshot = harness.Store.TryGetSession("s1")!;
+        var usage = new Dictionary<RoutingTarget, MonitorEndpointsExtensions.TargetModelUsage>();
+        foreach (var (target, totals) in snapshot.ByTarget)
+        {
+            var models = snapshot.ByTargetModel![target];
+            usage[target] = new MonitorEndpointsExtensions.TargetModelUsage(models.ToDictionary(
+                pair => pair.Key, pair => MonitorEndpointsExtensions.ModelUsageCounters.From(pair.Value)));
+        }
+        var monitorStatus = MonitorEndpointsExtensions.CalculateCostStatus(usage, options.Pricing, options.GetEffectiveTargets(), fake);
+        Assert.NotNull(monitorStatus);
+
+        using var detail = await harness.Client.GetAsync("/api/router/monitor/sessions/s1");
+        var node = JsonNode.Parse(await detail.Content.ReadAsStringAsync())!;
+        var perTarget = node["perTarget"]!.AsArray();
+
+        foreach (var target in new[] { "Desktop", "OpenRouter", "Cloud" })
+        {
+            var row = perTarget.First(n => n!["target"]!.ToString() == target)!.AsObject();
+            if (target == "Cloud" || target == "OpenRouter")
+            {
+                // Paid cloud: the session row's cloudValue is the monitor's per-target cloud cost.
+                Assert.Equal(monitorStatus!.PerTargetCloudCost[target], row["cloudValue"]!.GetValue<double>(), 4);
+            }
+            else
+            {
+                Assert.Equal(monitorStatus!.PerTargetSavings[target], row["savings"]!.GetValue<double>(), 4);
+                Assert.Equal(monitorStatus.PerTargetElectricityCost[target], row["electricityCost"]!.GetValue<double>(), 4);
+            }
+        }
+
+        // Session totals equal the monitor's 7-day aggregates for the identical inputs.
+        Assert.Equal(monitorStatus!.EstimatedSavings, node["savings"]!.GetValue<double>(), 4);
+        Assert.Equal(monitorStatus.ElectricityCost, node["electricityCost"]!.GetValue<double>(), 4);
+        Assert.Equal(monitorStatus.CloudOverflowCost, node["actualCloudCost"]!.GetValue<double>(), 4);
+        Assert.Equal(
+            Math.Round(monitorStatus.CloudOverflowCost + monitorStatus.ElectricityCost, 4),
+            node["cost"]!.GetValue<double>(), 4);
+    }
+
+    [Fact]
+    public async Task WithPricingService_NoGlobalRates_CostFieldsPresent_CurrencyDefaultsToDollar()
+    {
+        // D2: the embedded Ollama Cloud baseline ships with the product ⇒ with a registered
+        // pricing service the cost section surfaces even with NO global token price rate
+        // (Pricing left entirely null); the currency defaults to "$".
+        var options = MixedFleetOptions();
+        options.Pricing = null;
+        await using var harness = await CreateAppAsync(options, modelPricing: MixedFleetPricing());
+        harness.Store.Record(Entry("s1", (RoutingTarget)"Desktop", actualPrompt: 10_000, actualResponse: 5_000, cached: 2_000, elapsedMs: 60_000, model: "dm-1"));
+
+        using var response = await harness.Client.GetAsync("/api/router/monitor/sessions/s1");
+        var node = JsonNode.Parse(await response.Content.ReadAsStringAsync())!;
+
+        Assert.Equal("$", node["currency"]!.ToString());
+        Assert.NotNull(node["cloudValue"]);
+        Assert.NotNull(node["electricityCost"]);
+        Assert.NotNull(node["savings"]);
+        Assert.NotNull(node["actualCloudCost"]);
+        Assert.NotNull(node["cost"]);
+        // Baseline (DefaultModel) pricing: 8k @0.2 + 2k @0.05 + 5k @0.8 = 0.0057.
+        Assert.Equal(0.0057, node["cloudValue"]!.GetValue<double>(), 4);
+        Assert.Equal(0.0052, node["savings"]!.GetValue<double>(), 4);
+
+        // The list endpoint gates identically.
+        using var listResponse = await harness.Client.GetAsync("/api/router/monitor/sessions");
+        var listNode = JsonNode.Parse(await listResponse.Content.ReadAsStringAsync())!;
+        Assert.Equal("$", listNode["currency"]!.ToString());
+        Assert.NotNull(listNode["sessions"]!.AsArray()[0]!["cloudValue"]);
     }
 }

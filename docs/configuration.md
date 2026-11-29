@@ -103,9 +103,9 @@ Example `config/config.json`:
 | `Pricing:CachedPromptPricePerMillion` | Optional price per 1,000,000 **cached** prompt / input tokens (alias: `CachedInputPricePerMillion`). When unset, cached tokens fall back to `PromptPricePerMillion` (then `PricePerMillion`) (**live**). |
 | `Pricing:PricePerMillion` | Optional flat price per 1,000,000 tokens when prompt and completion rates are not differentiated (**live**). |
 | `Pricing:Currency` | Currency symbol or label displayed in the monitoring UI (e.g. `$`, `€`, `USD`). Defaults to `$` (**live**). |
-| `Pricing:ElectricityPricePerKwh` | Optional electricity price per kilowatt-hour (e.g. `0.20`) used for the node electricity-cost leg of monitor/session **actual savings**. Defaults to `0.20`/kWh when unset. Setting it alone does not show the cost section (a token price rate must also be configured) (**live**). |
+| `Pricing:ElectricityPricePerKwh` | Optional electricity price per kilowatt-hour (e.g. `0.20`) used for the node electricity-cost leg of monitor/session **actual savings**. Defaults to `0.20`/kWh when unset. Setting it alone never changes cost-section visibility (visibility is driven by pricing-source availability — since #178 the embedded Ollama Cloud baseline ships with the product, so the section is always available in production) (**live**). |
 | `Pricing:DefaultNodePowerWatts` | Optional global default node power draw (in watts) applied to every non-Cloud fleet target without its own `PowerWatts` override. Defaults to `150` W when unset (**live**). |
-| `Pricing:Models` | Optional **per-model pricing overrides**: a dictionary keyed by canonical model name (e.g. `beam`, `kimi-k3`) mapping to `{ "InputPricePerMillion", "CachedInputPricePerMillion", "OutputPricePerMillion" }` (per-1M-token USD; a `null` rate means "not overridden" for that field). Highest-precedence source in the per-field cascade (see [Ollama Cloud model pricing](#ollama-cloud-model-pricing)). **Config-file-only** (not exposed via the Setup API). Keys are matched case-insensitively with `:cloud`/`-cloud` suffixes stripped. NOTE: `.NET` config keys cannot contain a literal `:`, so a model name that contains a colon (e.g. `gpt-oss:20b`) must be overridden via the external file instead. Setting `Models` alone does not show the cost section (**live**). |
+| `Pricing:Models` | Optional **per-model pricing overrides**: a dictionary keyed by canonical model name (e.g. `beam`, `kimi-k3`) mapping to `{ "InputPricePerMillion", "CachedInputPricePerMillion", "OutputPricePerMillion" }` (per-1M-token USD; a `null` rate means "not overridden" for that field). Highest-precedence source in the per-field cascade (see [Ollama Cloud model pricing](#ollama-cloud-model-pricing)). **Config-file-only** (not exposed via the Setup API). Keys are matched case-insensitively with `:cloud`/`-cloud` suffixes stripped. NOTE: `.NET` config keys cannot contain a literal `:`, so a model name that contains a colon (e.g. `gpt-oss:20b`) must be overridden via the external file instead. Setting `Models` alone never changes cost-section visibility (since #178 the embedded Ollama Cloud baseline already makes the section available in production) (**live**). |
 | `TerminalMonitoring:Enabled` | Enables the in-terminal live activity monitor (TUI) in the server console (zero VRAM consumption). Defaults to `true`. Can also be disabled via `--no-tui` (**startup-scoped**). |
 | `TerminalMonitoring:RefreshIntervalSeconds` | Refresh interval in seconds for the in-terminal live monitor. Defaults to `2.0` (**live**). |
 | `ApiSecurity:RequireKeyForAllEndpoints` | When `true`, extends API key enforcement to **every** endpoint (reads, `/monitor*`, proxy paths, runtime actions). Defaults to `false` (**live**). See [API key security](#api-key-security). |
@@ -124,6 +124,13 @@ Only the following require a daemon restart:
 ## Ollama Cloud model pricing
 
 Ollama Cloud models each have a **different per-token price**, and `ollama.com` exposes no official pricing API. The router therefore ships an **embedded per-model pricing baseline** (`src/OllamaRouter/Resources/ollama-cloud-pricing.json`, scraped from `https://ollama.com/cloud`) that each Ollama Cloud model resolves against for its real cloud-call cost. `CloudOverflow:DefaultModel` resolves to its own model-specific rates (falling back to the global `Pricing` rates when unset or unpriced) and remains the "cloud value" baseline used to compute savings for local/remote nodes.
+
+**Per-model cost wiring (task #178).** Usage tracking records the raw token counters per (target, model) in the daily statistics and per session. The monitor and session endpoints price each model through `IModelPricingService` with the shared per-target cost math:
+
+- **Paid-cloud targets** — the Cloud pseudo-target and configured targets whose [location](#target-location-classification) is `Cloud` (e.g. OpenAI-compatible providers on public URLs) — are valued at **each called model's own resolved rates** (config `Models` overrides > discovered `/models` pricing for that target > external file > embedded table > global fallback). They carry `electricityCost = 0` / `savings = 0` and contribute to `cloudOverflowCost` (monitor, per target: `perTargetCloudCost`) and the session's `actualCloudCost`.
+- **Local/remote compute nodes** (incl. self-hosted OpenAI-compatible nodes such as LM Studio / vLLM on loopback or LAN) are valued at the **`CloudOverflow:DefaultModel` baseline** for every model they ran (global rates when unset/unpriced), minus the node electricity cost.
+
+Cost-section visibility is driven by pricing-source availability (global rates OR the embedded table OR an external file OR discovered pricing — the embedded table always ships, so the section is always available in production); `Pricing:Models` and `Pricing:ElectricityPricePerKwh` never change that gate.
 
 ### Price sources & precedence
 
@@ -193,7 +200,7 @@ The scraper writes atomically (temp file + `os.replace`) and **never clobbers th
 - Model keys are the canonical `/library/<name>` names verbatim (tags preserved), sorted alphabetically.
 - `offPeak` is present **only** for models with an off-peak row on the site. The resolver **always uses peak rates** (a conservative cost baseline — off-peak is time-of-day dependent).
 
-> **Cost wiring.** This task provides the pricing **resolution** service (`IModelPricingService`). Per-model cost/savings wiring into the monitor and session surfaces is task #178; the monitor's cost-section visibility is intentionally unchanged here.
+> **Cost wiring.** Task #178 wires this service into the monitor and session surfaces: per-model usage counters (daily statistics + session store, persisted raw) are priced at read time through the per-field cascade above — see the [Per-model cost wiring](#ollama-cloud-model-pricing) note in this section.
 
 ## Target location classification
 

@@ -820,6 +820,56 @@ public class ModelPricingServiceTests : IDisposable
     }
 
     // ------------------------------------------------------------------
+    //  Task #178: HasUsablePricing (the cost-section visibility gate, D2). The embedded
+    //  baseline ships with the product, so EVERY fact below is true — including with no
+    //  global rates configured at all (which is why the cost section surfaces even when the
+    //  user never set a token price since #178).
+    // ------------------------------------------------------------------
+
+    [Fact]
+    public void HasUsablePricing_EmbeddedOnly_NoGlobalNoExternalNoDiscovery_True()
+    {
+        // The embedded baseline table is non-empty ⇒ usable pricing even with no global rate,
+        // no external file and no discovery (the intended D2 consequence).
+        var service = Service(new OllamaRouterOptions(), externalPath: null);
+
+        Assert.True(service.HasUsablePricing);
+    }
+
+    [Fact]
+    public void HasUsablePricing_GlobalOnly_True()
+    {
+        var options = new OllamaRouterOptions
+        {
+            Pricing = new PricingOptions { PricePerMillion = 1.0 }
+        };
+        var service = Service(options, externalPath: null);
+
+        Assert.True(service.HasUsablePricing);
+    }
+
+    [Fact]
+    public void HasUsablePricing_ExternalFileOnly_True()
+    {
+        WriteExternal(ExternalBeam);
+        var service = Service(new OllamaRouterOptions(), externalPath: _externalPath);
+
+        Assert.True(service.HasUsablePricing);
+    }
+
+    [Fact]
+    public void HasUsablePricing_DiscoveryOnly_True()
+    {
+        var discovery = new ModelPricingDiscoveryService();
+        discovery.RecordModels("provider", (JsonArray)JsonNode.Parse("""
+            [ {"id": "free-model", "pricing": {"prompt": "0.0000015"}} ]
+            """)!);
+        var service = Service(new OllamaRouterOptions(), externalPath: null, discovery: discovery);
+
+        Assert.True(service.HasUsablePricing);
+    }
+
+    // ------------------------------------------------------------------
     //  Capturing logger (Microsoft.Extensions.Logging.ILogger<ModelPricingService>)
     // ------------------------------------------------------------------
 

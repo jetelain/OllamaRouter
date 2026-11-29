@@ -2,6 +2,7 @@ using OllamaRouter.Tests.TestHelpers;
 using System.Net;
 using System.Net.Http.Json;
 using System.Reflection;
+using System.Text.Json;
 using System.Text.Json.Nodes;
 using Microsoft.AspNetCore.Builder;
 using Microsoft.AspNetCore.Hosting;
@@ -29,7 +30,8 @@ public class MonitorEndpointsExtensionsTests
         ITargetLivenessService? liveness = null,
         ITargetExecutionTracker? executionTracker = null,
         IContextAutoShrinkManager? contextShrinkManager = null,
-        ITargetFailureStreakService? streakService = null)
+        ITargetFailureStreakService? streakService = null,
+        IModelPricingService? modelPricing = null)
     {
         var builder = WebApplication.CreateBuilder();
         builder.WebHost.UseUrls("http://127.0.0.1:0");
@@ -104,6 +106,12 @@ public class MonitorEndpointsExtensionsTests
         if (streakService != null)
         {
             builder.Services.AddSingleton(streakService);
+        }
+        // Task #178: the per-model pricing service (null = not registered — the handler's
+        // GetService returns null and the legacy global-rate cost math + gate apply).
+        if (modelPricing != null)
+        {
+            builder.Services.AddSingleton(modelPricing);
         }
 
         var app = builder.Build();
@@ -1486,6 +1494,350 @@ public class MonitorEndpointsExtensionsTests
 
         Assert.NotNull(result);
         Assert.Equal(0.026, result.PerTargetElectricityCost["Local"]);
+    }
+
+    // ------------------------------------------------------------------
+    //  Task #178: per-model cost math (shared ComputeTargetCost via the per-model overload).
+    //  Paid cloud (D1, location-gated) ⇒ per-target own-model pricing, electricity 0, savings 0,
+    //  perTargetCloudCost + CloudOverflowCost; local/remote ⇒ baseline (DefaultModel) pricing
+    //  − electricity. Rounding: per-model raw → per-target round(Σ,4) → totals round(Σ,4) last.
+    // ------------------------------------------------------------------
+
+    private static MonitorEndpointsExtensions.TargetModelUsage ByModel(params (string Model, MonitorEndpointsExtensions.ModelUsageCounters Counters)[] entries) =>
+        new(entries.ToDictionary(pair => pair.Model, pair => pair.Counters));
+
+    private static MonitorEndpointsExtensions.ModelUsageCounters Totals(int input, int output, long elapsedMs = 0, int cached = 0) =>
+        new(1, input, cached, output, elapsedMs);
+
+    [Fact]
+    public void CalculateCostStatus_PerModel_MultiModelCloudTarget_SumsPerModelOwnRates()
+    {
+        // Cloud pseudo-target with two models at DIFFERENT prices: the cost must equal the sum
+        // of each model's OWN price × its OWN tokens (not any single rate applied to the total).
+        var usage = new Dictionary<RoutingTarget, MonitorEndpointsExtensions.TargetModelUsage>
+        {
+            [RoutingTarget.Cloud] = ByModel(
+                ("model-a", Totals(1_000_000, 0)),   // 1M input @ 1.00 = 1.00
+                ("model-b", Totals(0, 1_000_000)))   // 1M output @ 3.00 = 3.00
+        };
+        var fake = new FakeModelPricingService()
+            .WithModel("model-a", new ModelPricingRates(1.0, 1.0, 1.0))
+            .WithModel("model-b", new ModelPricingRates(0.5, 0.5, 3.0));
+
+        var result = MonitorEndpointsExtensions.CalculateCostStatus(usage, new PricingOptions(), null, fake);
+
+        Assert.NotNull(result);
+        Assert.Equal(4.0, result.CloudOverflowCost); // 1.00 + 3.00 (NOT 2M tokens at one rate)
+        Assert.Equal(4.0, result.PerTargetCloudCost["Cloud"]);
+        Assert.Equal(0.0, result.EstimatedSavings);
+        Assert.Equal(0.0, result.ElectricityCost);
+        Assert.Empty(result.PerTargetSavings);
+        Assert.Empty(result.PerTargetElectricityCost);
+    }
+
+    [Fact]
+    public void CalculateCostStatus_LocationCloudTargets_ArePaidCloud_LocalStaysSavingsEarning()
+    {
+        // D1: public-URL targets classify Cloud ⇒ PAID CLOUD (OpenRouter-style providers); the
+        // loopback target stays a savings-earning node at the baseline rate.
+        var targets = new[]
+        {
+            new OllamaTargetOptions { Name = "OpenRouter", Type = TargetType.OpenAI, Url = "https://openrouter.ai/api/v1" },
+            new OllamaTargetOptions { Name = "Desktop", Url = "http://127.0.0.1:11435" }
+        };
+        var usage = new Dictionary<RoutingTarget, MonitorEndpointsExtensions.TargetModelUsage>
+        {
+            [new RoutingTarget("OpenRouter")] = ByModel(("or-model", Totals(2_000_000, 0))),
+            [RoutingTarget.Cloud] = ByModel(("model-a", Totals(0, 1_000_000))),
+            [new RoutingTarget("Desktop")] = ByModel(("local-model", Totals(1_000_000, 0, elapsedMs: 3_600_000)))
+        };
+        var fake = new FakeModelPricingService(baseline: new ModelPricingRates(0.2, 0.05, 0.8))
+            .WithModel("OpenRouter", "or-model", new ModelPricingRates(2.0, 2.0, 2.0)) // target-scoped
+            .WithModel("model-a", new ModelPricingRates(1.0, 1.0, 1.0));
+
+        var result = MonitorEndpointsExtensions.CalculateCostStatus(usage, new PricingOptions(), targets, fake);
+
+        Assert.NotNull(result);
+        // OpenRouter: 2M input @ 2.00 = 4.00; Cloud: 1M output @ 1.00 = 1.00 ⇒ total 5.00,
+        // rounded LAST from the per-target 4-dec values.
+        Assert.Equal(5.0, result.CloudOverflowCost);
+        Assert.Equal(4.0, result.PerTargetCloudCost["OpenRouter"]);
+        Assert.Equal(1.0, result.PerTargetCloudCost["Cloud"]);
+        // Paid cloud is excluded from the savings/electricity maps (same exclusion Cloud had).
+        Assert.False(result.PerTargetSavings.ContainsKey("OpenRouter"));
+        Assert.False(result.PerTargetElectricityCost.ContainsKey("OpenRouter"));
+        Assert.False(result.PerTargetCloudCost.ContainsKey("Desktop"));
+        // Desktop (loopback): 1M input @ baseline 0.20 = 0.20; electricity 1 h @ 150 W @ 0.20 =
+        // 0.03 ⇒ savings 0.17 (baseline pricing, NOT the model's own rate).
+        Assert.Equal(0.03, result.PerTargetElectricityCost["Desktop"]);
+        Assert.Equal(0.17, result.PerTargetSavings["Desktop"]);
+        Assert.Equal(0.17, result.EstimatedSavings);
+        Assert.Equal(0.03, result.ElectricityCost);
+    }
+
+    [Fact]
+    public void CalculateCostStatus_SelfHostedOpenAICompatibleNode_IsSavingsEarning_NotPaidCloud()
+    {
+        // D1 (LM Studio scenario): Type=OpenAI with a LOOPBACK URL is Local ⇒ savings-earning
+        // at the baseline (DefaultModel) rate — NOT paid cloud, even with a pricing service.
+        var targets = new[]
+        {
+            new OllamaTargetOptions { Name = "LMStudio", Type = TargetType.OpenAI, Url = "http://127.0.0.1:1234/v1" }
+        };
+        var usage = new Dictionary<RoutingTarget, MonitorEndpointsExtensions.TargetModelUsage>
+        {
+            [new RoutingTarget("LMStudio")] = ByModel(("llama-x", Totals(1_000_000, 0, elapsedMs: 3_600_000)))
+        };
+        var fake = new FakeModelPricingService(baseline: new ModelPricingRates(0.2, 0.05, 0.8));
+
+        var result = MonitorEndpointsExtensions.CalculateCostStatus(usage, new PricingOptions(), targets, fake);
+
+        Assert.NotNull(result);
+        Assert.False(result.PerTargetCloudCost.ContainsKey("LMStudio"));
+        Assert.Equal(0.0, result.CloudOverflowCost);
+        Assert.Equal(0.03, result.PerTargetElectricityCost["LMStudio"]);
+        Assert.Equal(0.17, result.PerTargetSavings["LMStudio"]);
+    }
+
+    [Fact]
+    public void CalculateCostStatus_RemoteLanTarget_StaysSavingsEarning()
+    {
+        // Location Remote (192.168.x) ⇒ savings-earning exactly as today (baseline − electricity).
+        var targets = new[]
+        {
+            new OllamaTargetOptions { Name = "Server", Url = "http://192.168.1.10:11434" }
+        };
+        var usage = new Dictionary<RoutingTarget, MonitorEndpointsExtensions.TargetModelUsage>
+        {
+            [new RoutingTarget("Server")] = ByModel(("m1", Totals(1_000_000, 0, elapsedMs: 3_600_000)))
+        };
+        var fake = new FakeModelPricingService(baseline: new ModelPricingRates(0.2, 0.05, 0.8));
+
+        var result = MonitorEndpointsExtensions.CalculateCostStatus(usage, new PricingOptions(), targets, fake);
+
+        Assert.NotNull(result);
+        Assert.False(result.PerTargetCloudCost.ContainsKey("Server"));
+        Assert.Equal(0.03, result.PerTargetElectricityCost["Server"]);
+        Assert.Equal(0.17, result.PerTargetSavings["Server"]);
+    }
+
+    [Fact]
+    public void CalculateCostStatus_HistoricalTargetAbsentFromFleet_IsNotPaidCloud_WithDefaultWattage()
+    {
+        // D1: a statistics target no longer in the configured fleet (renamed/removed) CANNOT be
+        // classified ⇒ NOT paid cloud: savings treatment with the DEFAULT wattage (150 W),
+        // exactly like today's ResolvePowerWatts absent-target behavior.
+        var targets = new[]
+        {
+            new OllamaTargetOptions { Name = "Desktop", Url = "http://127.0.0.1:11435" }
+        };
+        var usage = new Dictionary<RoutingTarget, MonitorEndpointsExtensions.TargetModelUsage>
+        {
+            [new RoutingTarget("OldHost")] = ByModel(("m1", Totals(1_000_000, 0, elapsedMs: 3_600_000)))
+        };
+        var fake = new FakeModelPricingService(baseline: new ModelPricingRates(0.2, 0.05, 0.8));
+
+        var result = MonitorEndpointsExtensions.CalculateCostStatus(usage, new PricingOptions(), targets, fake);
+
+        Assert.NotNull(result);
+        Assert.False(result.PerTargetCloudCost.ContainsKey("OldHost"));
+        Assert.Equal(0.03, result.PerTargetElectricityCost["OldHost"]); // 150 W default
+        Assert.Equal(0.17, result.PerTargetSavings["OldHost"]);
+    }
+
+    [Fact]
+    public void CalculateCostStatus_PerModel_NoGlobalRate_HasUsablePricingTrue_ReturnsCostSection()
+    {
+        // D2: no global token price rate, but the pricing service reports usable pricing (the
+        // embedded table ships) ⇒ the cost section surfaces; currency defaults to "$.".
+        var usage = new Dictionary<RoutingTarget, MonitorEndpointsExtensions.TargetModelUsage>
+        {
+            [RoutingTarget.Local] = ByModel(("m1", Totals(1_000_000, 0)))
+        };
+        var fake = new FakeModelPricingService(hasUsablePricing: true, baseline: new ModelPricingRates(0.2, 0.05, 0.8));
+
+        var result = MonitorEndpointsExtensions.CalculateCostStatus(usage, new PricingOptions(), null, fake);
+
+        Assert.NotNull(result);
+        Assert.Equal("$", result.Currency);
+        Assert.Equal(0.2, result.PerTargetSavings["Local"]);
+    }
+
+    [Fact]
+    public void CalculateCostStatus_PerModel_NoGlobalRate_HasUsablePricingFalse_ReturnsNull()
+    {
+        // D2 inverse: nothing usable (no global rate, service reports no pricing source) ⇒
+        // hidden, exactly like the legacy IsConfigured gate.
+        var usage = new Dictionary<RoutingTarget, MonitorEndpointsExtensions.TargetModelUsage>
+        {
+            [RoutingTarget.Local] = ByModel(("m1", Totals(1_000_000, 0)))
+        };
+        var fake = new FakeModelPricingService(hasUsablePricing: false);
+
+        var result = MonitorEndpointsExtensions.CalculateCostStatus(usage, new PricingOptions(), null, fake);
+
+        Assert.Null(result);
+    }
+
+    [Fact]
+    public void CalculateCostStatus_PerModel_RoundingContract_PerTarget4Dec_TotalsRoundedLast()
+    {
+        // 0.3333/M rates produce raw values beyond 4 decimals: per-target values are the
+        // 4-dec ROUND of the per-model RAW sum, and the totals are the round of the SUM of the
+        // per-target 4-dec values (rounded LAST — the unrounded 0.740666…/0.016666… never emit).
+        var targets = new[]
+        {
+            new OllamaTargetOptions { Name = "Local", Url = "http://127.0.0.1:11435" },
+            new OllamaTargetOptions { Name = "Laptop", Url = "http://192.168.1.20:11434" }
+        };
+        var usage = new Dictionary<RoutingTarget, MonitorEndpointsExtensions.TargetModelUsage>
+        {
+            [RoutingTarget.Local] = ByModel(("m1", Totals(1_111_111, 0, elapsedMs: 1_000_000))),
+            [new RoutingTarget("Laptop")] = ByModel(("m1", Totals(1_111_111, 0, elapsedMs: 1_000_000))),
+            [RoutingTarget.Cloud] = ByModel(("m2", Totals(0, 1_111_111)))
+        };
+        var fake = new FakeModelPricingService(baseline: new ModelPricingRates(0.3333, 0.3333, 0.3333))
+            .WithModel("m2", new ModelPricingRates(0.3333, 0.3333, 0.3333));
+
+        var result = MonitorEndpointsExtensions.CalculateCostStatus(usage, new PricingOptions(), targets, fake);
+
+        Assert.NotNull(result);
+        // Raw 0.370333… ⇒ per-target 0.3703 (4-dec).
+        Assert.Equal(0.3703, result.PerTargetCloudCost["Cloud"]);
+        Assert.Equal(0.3703, result.CloudOverflowCost);
+        // Electricity: 1000 s @ 150 W @ 0.20/kWh = 0.008333… ⇒ 0.0083; savings = round(0.3703 − 0.0083, 4) = 0.362.
+        Assert.Equal(0.0083, result.PerTargetElectricityCost[RoutingTarget.Local.Value]);
+        Assert.Equal(0.0083, result.PerTargetElectricityCost["Laptop"]);
+        Assert.Equal(0.362, result.PerTargetSavings[RoutingTarget.Local.Value]);
+        Assert.Equal(0.362, result.PerTargetSavings["Laptop"]);
+        // Totals rounded LAST from the per-target 4-dec values.
+        Assert.Equal(Math.Round(0.362 + 0.362, 4), result.EstimatedSavings);
+        Assert.Equal(Math.Round(0.0083 + 0.0083, 4), result.ElectricityCost);
+        // Every emitted per-target figure is a 4-decimal value (no deeper precision leaks out).
+        foreach (var value in result.PerTargetSavings.Values.Concat(result.PerTargetElectricityCost.Values).Concat(result.PerTargetCloudCost.Values))
+        {
+            Assert.Equal(Math.Round(value, 4), value);
+        }
+    }
+
+    [Fact]
+    public void CalculateCostStatus_PerModel_NegativeSavings_PreservedUnclamped()
+    {
+        // A 10 kW node running an hour (2.0 cost) against 0.00002 of baseline cloud value:
+        // savings = round(0.00002 − 2.0, 4) = −2.0 (NEVER clamped, per the legacy contract).
+        var targets = new[]
+        {
+            new OllamaTargetOptions { Name = "Desktop", Url = "http://127.0.0.1:11435", PowerWatts = 10_000 }
+        };
+        var usage = new Dictionary<RoutingTarget, MonitorEndpointsExtensions.TargetModelUsage>
+        {
+            [new RoutingTarget("Desktop")] = ByModel(("m1", Totals(100, 0, elapsedMs: 3_600_000)))
+        };
+        var fake = new FakeModelPricingService(baseline: new ModelPricingRates(0.2, 0.05, 0.8));
+
+        var result = MonitorEndpointsExtensions.CalculateCostStatus(usage, new PricingOptions(), targets, fake);
+
+        Assert.NotNull(result);
+        Assert.Equal(-2.0, result.PerTargetSavings["Desktop"]);
+        Assert.Equal(-2.0, result.EstimatedSavings);
+        Assert.Equal(2.0, result.ElectricityCost);
+    }
+
+    [Fact]
+    public void MonitorCostStatus_PerTargetCloudCost_RoundTripsThroughSourceGeneratedContext()
+    {
+        // AOT-safety proof for the additive wire field (source-generated context, no reflection).
+        var status = new MonitorCostStatus(
+            "$",
+            0.17,
+            5.0,
+            new Dictionary<string, double> { ["Local"] = 0.17 },
+            0.03,
+            new Dictionary<string, double> { ["Local"] = 0.03 },
+            new Dictionary<string, double> { ["OpenRouter"] = 4.0, ["Cloud"] = 1.0 });
+
+        var json = JsonSerializer.Serialize(status, OllamaRouterJsonSerializerContext.Default.MonitorCostStatus);
+
+        Assert.Contains("\"perTargetCloudCost\"", json);
+        var roundTripped = JsonSerializer.Deserialize(json, OllamaRouterJsonSerializerContext.Default.MonitorCostStatus);
+        Assert.NotNull(roundTripped);
+        Assert.Equal(5.0, roundTripped!.CloudOverflowCost);
+        Assert.Equal(4.0, roundTripped.PerTargetCloudCost["OpenRouter"]);
+        Assert.Equal(1.0, roundTripped.PerTargetCloudCost["Cloud"]);
+        Assert.Equal(0.17, roundTripped.PerTargetSavings["Local"]);
+    }
+
+    [Fact]
+    public async Task GetMonitorApi_WithModelPricingService_PaidCloudTargetsOnWire_WithPerTargetCloudCost()
+    {
+        // Endpoint-level (D3): with a registered pricing service the cost section carries the
+        // perTargetCloudCost wire field for every paid-cloud target; local nodes stay in
+        // perTargetSavings at the baseline rate.
+        var options = new OllamaRouterOptions
+        {
+            Targets =
+            [
+                new OllamaTargetOptions { Name = "Local", Url = "http://127.0.0.1:11435" },
+                new OllamaTargetOptions { Name = "OpenRouter", Type = TargetType.OpenAI, Url = "https://openrouter.ai/api/v1" }
+            ],
+            Pricing = new PricingOptions
+            {
+                PromptPricePerMillion = 0.20,
+                CompletionPricePerMillion = 0.80,
+                Currency = "$"
+            }
+        };
+        var last7 = new Dictionary<RoutingTarget, ActivityStatisticsTotals>
+        {
+            [RoutingTarget.Local] = new(1, 1_000_000, 0, 0, 3_600_000),
+            [new RoutingTarget("OpenRouter")] = new(1, 2_000_000, 0, 0, 0),
+            [RoutingTarget.Cloud] = new(1, 0, 1_000_000, 0, 0)
+        };
+        var last7ByModel = new Dictionary<RoutingTarget, IReadOnlyDictionary<string, ActivityStatisticsTotals>>
+        {
+            [RoutingTarget.Local] = new Dictionary<string, ActivityStatisticsTotals> { ["local-model"] = new(1, 1_000_000, 0, 0, 3_600_000) },
+            [new RoutingTarget("OpenRouter")] = new Dictionary<string, ActivityStatisticsTotals> { ["or-model"] = new(1, 2_000_000, 0, 0, 0) },
+            [RoutingTarget.Cloud] = new Dictionary<string, ActivityStatisticsTotals> { ["model-a"] = new(1, 0, 1_000_000, 0, 0) }
+        };
+        var stats = new ActivityStatisticsSnapshot(
+            Today: last7.ToDictionary(pair => pair.Key, pair => pair.Value),
+            TodayTotal: new(3, 3_000_000, 1_000_000, 0, 3_600_000),
+            Last7Days: last7,
+            Last7DaysTotal: new(3, 3_000_000, 1_000_000, 0, 3_600_000),
+            TodayByModel: last7ByModel,
+            Last7DaysByModel: last7ByModel);
+        var fake = new FakeModelPricingService(baseline: new ModelPricingRates(0.2, 0.05, 0.8))
+            .WithModel("OpenRouter", "or-model", new ModelPricingRates(2.0, 2.0, 2.0))
+            .WithModel("model-a", new ModelPricingRates(0.0, 0.0, 1.0));
+
+        var (app, client, _) = await CreateTestAppAsync(options: options, statisticsSnapshot: stats, modelPricing: fake);
+        try
+        {
+            var response = await client.GetAsync("/monitor/api");
+            Assert.Equal(HttpStatusCode.OK, response.StatusCode);
+            var json = await response.Content.ReadFromJsonAsync<JsonObject>();
+            Assert.NotNull(json);
+
+            var cost = (JsonObject)json!["cost"]!;
+            // Paid cloud on the wire: per-target own-model prices (2M @ 2.00 = 4.00; 1M output
+            // @ 1.00 = 1.00), summed into cloudOverflowCost rounded last.
+            var perTargetCloudCost = (JsonObject)cost["perTargetCloudCost"]!;
+            Assert.Equal(4.0, perTargetCloudCost["OpenRouter"]!.GetValue<double>());
+            Assert.Equal(1.0, perTargetCloudCost["Cloud"]!.GetValue<double>());
+            Assert.False(perTargetCloudCost.TryGetPropertyValue("Local", out _));
+            Assert.Equal(5.0, cost["cloudOverflowCost"]!.GetValue<double>());
+            // Local stays savings-earning: 1M input @ baseline 0.20 = 0.20 − 0.03 electricity.
+            var perTargetSavings = (JsonObject)cost["perTargetSavings"]!;
+            Assert.Equal(0.17, perTargetSavings["Local"]!.GetValue<double>());
+            Assert.False(perTargetSavings.TryGetPropertyValue("OpenRouter", out _));
+            Assert.Equal(0.17, cost["estimatedSavings"]!.GetValue<double>());
+            Assert.Equal(0.03, cost["electricityCost"]!.GetValue<double>());
+        }
+        finally
+        {
+            await app.StopAsync();
+            await app.DisposeAsync();
+        }
     }
 
     [Fact]

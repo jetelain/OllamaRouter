@@ -49,7 +49,10 @@ public static partial class MonitorEndpointsExtensions
                 // Task #95: the failure-streak service (null-tolerant; degraded defaults when
                 // the service is not registered).
                 fleetHardware: serviceProvider.GetService<IFleetHardwareService>(),
-                streakService: serviceProvider.GetService<ITargetFailureStreakService>());
+                streakService: serviceProvider.GetService<ITargetFailureStreakService>(),
+                // Task #178: the per-model pricing service (null-tolerant; minimal test hosts
+                // that do not register it keep the legacy global-rate cost math + gate).
+                modelPricing: serviceProvider.GetService<IModelPricingService>());
 
             return Results.Json(monitorResponse, OllamaRouterJsonSerializerContext.Default.MonitorStateResponse);
         });

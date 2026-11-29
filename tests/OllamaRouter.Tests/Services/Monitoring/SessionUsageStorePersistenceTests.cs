@@ -56,10 +56,11 @@ public class SessionUsageStorePersistenceTests : IDisposable
         int? actualResponse = null,
         long elapsedMs = 100,
         int? cached = null,
-        DateTimeOffset? timestamp = null) => new(
+        DateTimeOffset? timestamp = null,
+        string model = "model") => new(
         timestamp ?? T0,
         target ?? (RoutingTarget)"desktop",
-        "model",
+        model,
         estimated,
         actualPrompt,
         actualResponse,
@@ -310,6 +311,102 @@ public class SessionUsageStorePersistenceTests : IDisposable
         Assert.False(File.Exists(stateFile));
         Assert.Empty(Directory.EnumerateFiles(_dir.FullName, "*", SearchOption.AllDirectories));
         Assert.Equal(["s1"], store.GetSessions().Select(s => s.SessionId).ToArray());
+    }
+
+    // ------------------------------------------------------------------
+    //  Task #178: per-model persistence (Models breakdown)
+    // ------------------------------------------------------------------
+
+    [Fact]
+    public void Save_ThenNewStoreInstance_RoundTripsPerModelCounters_IncludingColonModelNames()
+    {
+        // Round-trip through the source-generated ListSessionUsageStateEntry context (the
+        // AOT-safety proof): multiple models per target, incl. a colon-containing name.
+        var stateFile = StateFile();
+        var store1 = CreateStore(stateFile: stateFile);
+        store1.Record(Entry("s1", actualPrompt: 10, actualResponse: 5, cached: 2, elapsedMs: 100, model: "gpt-oss:20b"));
+        store1.Record(Entry("s1", actualPrompt: 20, actualResponse: 7, elapsedMs: 200, model: "model-b"));
+        store1.Save();
+
+        var store2 = CreateStore(stateFile: stateFile);
+        var snapshot = store2.TryGetSession("s1")!;
+
+        var byModel = snapshot.ByTargetModel![(RoutingTarget)"desktop"];
+        Assert.Equal(new SessionUsageTotals(1, 10, 2, 5, 100), byModel["gpt-oss:20b"]);
+        Assert.Equal(new SessionUsageTotals(1, 20, 0, 7, 200), byModel["model-b"]);
+
+        // Per-target totals equal the per-model sums after the restart (no data loss).
+        Assert.Equal(snapshot.ByTarget[(RoutingTarget)"desktop"].InputTokens, byModel.Values.Sum(t => t.InputTokens));
+        Assert.Equal(snapshot.ByTarget[(RoutingTarget)"desktop"].OutputTokens, byModel.Values.Sum(t => t.OutputTokens));
+        Assert.Equal(300, snapshot.ByTarget[(RoutingTarget)"desktop"].ElapsedMilliseconds);
+    }
+
+    [Fact]
+    public void Load_LegacyFileWithoutModels_MigratesNonZeroTotalsToFallbackKey()
+    {
+        var stateFile = StateFile();
+        // Hand-written legacy file (pre-task-#178 shape): ByTarget WITHOUT any "Models" node.
+        File.WriteAllText(stateFile, """
+            [
+              { "SessionId": "s1", "LastSeenUtc": "2026-11-09T12:00:00+00:00", "ByTarget": { "Desktop": { "Requests": 1, "InputTokens": 10, "CachedInputTokens": 3, "OutputTokens": 2, "ElapsedMilliseconds": 100 } } }
+            ]
+            """);
+
+        var store = CreateStore(stateFile: stateFile);
+        var snapshot = store.TryGetSession("s1")!;
+
+        // The legacy totals migrate into the fallback key EXACTLY; per-target totals unchanged.
+        Assert.Equal(new SessionUsageTotals(1, 10, 3, 2, 100), snapshot.ByTargetModel![(RoutingTarget)"desktop"][ModelUsage.FallbackKey]);
+        Assert.Equal(new SessionUsageTotals(1, 10, 3, 2, 100), snapshot.ByTarget[(RoutingTarget)"desktop"]);
+    }
+
+    [Fact]
+    public void Load_LegacyFileAllZeroCounters_KeepsModelBreakdownEmpty()
+    {
+        var stateFile = StateFile();
+        File.WriteAllText(stateFile, """
+            [
+              { "SessionId": "s1", "LastSeenUtc": "2026-11-09T12:00:00+00:00", "ByTarget": { "Desktop": { "Requests": 0, "InputTokens": 0, "CachedInputTokens": 0, "OutputTokens": 0, "ElapsedMilliseconds": 0 } } }
+            ]
+            """);
+
+        var store = CreateStore(stateFile: stateFile);
+        var snapshot = store.TryGetSession("s1")!;
+
+        // All-zero legacy entries stay zero/empty (no fallback entry is invented).
+        Assert.False(snapshot.ByTargetModel!.ContainsKey((RoutingTarget)"desktop"));
+    }
+
+    [Fact]
+    public void Load_PerModelCounters_WithNegativeHandEdits_ClampsLikeTargetLevel()
+    {
+        var stateFile = StateFile();
+        // Hand-edited file: the per-model entry carries negative (invalid) values next to valid
+        // target-level totals — clamped to 0 exactly like the target level.
+        File.WriteAllText(stateFile, """
+            [
+              { "SessionId": "s1", "LastSeenUtc": "2026-11-09T12:00:00+00:00", "ByTarget": { "Desktop": { "Requests": 2, "InputTokens": 12, "CachedInputTokens": 0, "OutputTokens": 4, "ElapsedMilliseconds": 140, "Models": { "m": { "Requests": -1, "InputTokens": 12, "CachedInputTokens": -5, "OutputTokens": 4, "ElapsedMilliseconds": -7 } } } } }
+            ]
+            """);
+
+        var store = CreateStore(stateFile: stateFile);
+        var snapshot = store.TryGetSession("s1")!;
+
+        Assert.Equal(new SessionUsageTotals(0, 12, 0, 4, 0), snapshot.ByTargetModel![(RoutingTarget)"desktop"]["m"]);
+        Assert.Equal(new SessionUsageTotals(2, 12, 0, 4, 140), snapshot.ByTarget[(RoutingTarget)"desktop"]);
+    }
+
+    [Fact]
+    public void Save_NewShape_WritesModelsNodeNextToTargetCounters()
+    {
+        var stateFile = StateFile();
+        var store = CreateStore(stateFile: stateFile);
+        store.Record(Entry("s1", actualPrompt: 4, actualResponse: 2, elapsedMs: 40, model: "model-a"));
+        store.Save();
+
+        var persisted = File.ReadAllText(stateFile);
+        Assert.Contains("\"Models\"", persisted);
+        Assert.Contains("\"model-a\"", persisted);
     }
 
     // Bounded-poll counterpart of ActivityStatisticsServiceTests.WaitForPendingSaves (never hangs).

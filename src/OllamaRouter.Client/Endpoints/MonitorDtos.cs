@@ -60,9 +60,15 @@ public sealed record MonitorCostStatus(
     // per-target electricity cost; may be NEGATIVE (electricity exceeding the cloud value —
     // never clamped). The wire name `estimatedSavings` is kept for compatibility.
     [property: JsonPropertyName("estimatedSavings")] double EstimatedSavings,
+    // Task #178: the TOTAL actual paid-cloud spend (last 7 days) = the rounded sum of the
+    // per-target cloud costs of every PAID CLOUD target (the Cloud pseudo-target plus the
+    // configured Location=Cloud / OpenAI cloud targets, each at its own per-model pricing).
+    // The wire name `cloudOverflowCost` is kept for compatibility; only paid-cloud targets
+    // contribute (local/remote compute nodes contribute to the savings, not to this figure).
     [property: JsonPropertyName("cloudOverflowCost")] double CloudOverflowCost,
-    // ACTUAL per-target savings (cloud value minus that target's electricity cost); the Cloud
-    // target is excluded (its overflow is a cost, not a saving).
+    // ACTUAL per-target savings (cloud value minus that target's electricity cost); the PAID
+    // CLOUD targets are excluded (their spend is a cost, not a saving — see
+    // PerTargetCloudCost; the Cloud pseudo-target has always been excluded).
     [property: JsonPropertyName("perTargetSavings")] IReadOnlyDictionary<string, double> PerTargetSavings,
     // Task #84: TOTAL electricity cost (last 7 days) = the rounded sum of the per-target
     // values (Cloud excluded; 0 when there is no traffic / no GPU time). Appended at the END
@@ -72,7 +78,15 @@ public sealed record MonitorCostStatus(
     // statistics window (Cloud excluded; 0.0 for targets without GPU time). Appended at the
     // END; the `null!` default is for source-compatibility of positional construction sites —
     // production construction (CalculateCostStatus) always passes the populated dictionary.
-    [property: JsonPropertyName("perTargetElectricityCost")] IReadOnlyDictionary<string, double> PerTargetElectricityCost = null!);
+    [property: JsonPropertyName("perTargetElectricityCost")] IReadOnlyDictionary<string, double> PerTargetElectricityCost = null!,
+    // Task #178 (D3): the per-target 4-decimal-rounded token value of every PAID CLOUD target
+    // (the Cloud pseudo-target plus the configured Location=Cloud / OpenAI cloud targets) —
+    // the per-target home of the session's actualCloudCost on the monitor. Paid-cloud targets
+    // are EXCLUDED from PerTargetSavings / PerTargetElectricityCost (same exclusion the Cloud
+    // pseudo-target always had). Appended at the END; the `null!` default is for
+    // source-compatibility of positional construction sites — production construction
+    // (CalculateCostStatus) always passes the populated dictionary.
+    [property: JsonPropertyName("perTargetCloudCost")] IReadOnlyDictionary<string, double> PerTargetCloudCost = null!);
 
 /// <summary>
 /// One row of the ordered multi-target fleet view (configured targets first, Cloud last):

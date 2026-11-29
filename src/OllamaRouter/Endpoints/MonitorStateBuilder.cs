@@ -22,7 +22,8 @@ public static partial class MonitorEndpointsExtensions
         ITargetLivenessService? liveness = null,
         ITargetExecutionTracker? executionTracker = null,
         IFleetHardwareService? fleetHardware = null,
-        ITargetFailureStreakService? streakService = null)
+        ITargetFailureStreakService? streakService = null,
+        IModelPricingService? modelPricing = null)
     {
         var snapshot = activityMonitor.GetSnapshot();
         var statistics = activityStatistics.GetSnapshot();
@@ -156,6 +157,25 @@ public static partial class MonitorEndpointsExtensions
         todayByName["total"] = statistics.TodayTotal;
         periodByName["total"] = statistics.Last7DaysTotal;
 
+        // Task #178: per-model cost math — the usage map is built from the snapshot's
+        // per-model breakdowns when the producer populates them (the real statistics
+        // service does), falling back to the target totals under the FallbackKey for
+        // snapshot producers that do not (e.g. test mocks).
+        var perModelUsage = new Dictionary<RoutingTarget, TargetModelUsage>(statistics.Last7Days.Count);
+        foreach (var (target, totals) in statistics.Last7Days)
+        {
+            if (statistics.Last7DaysByModel is { } byModel && byModel.TryGetValue(target, out var models))
+            {
+                perModelUsage[target] = new TargetModelUsage(models.ToDictionary(
+                    pair => pair.Key, pair => ModelUsageCounters.From(pair.Value)));
+            }
+            else
+            {
+                perModelUsage[target] = new TargetModelUsage(
+                    new Dictionary<string, ModelUsageCounters>(1) { [ModelUsage.FallbackKey] = ModelUsageCounters.From(totals) });
+            }
+        }
+
         return new MonitorStateResponse(
             cloudEnabled,
             fleet,
@@ -183,7 +203,7 @@ public static partial class MonitorEndpointsExtensions
                 r.SessionId,
                 r.AgentId,
                 r.CachedInputTokens)).ToList(),
-            CalculateCostStatus(statistics.Last7Days, options.CurrentValue.Pricing, effectiveTargets),
+            CalculateCostStatus(perModelUsage, options.CurrentValue.Pricing, effectiveTargets, modelPricing),
             includeOverhead
                 ? CalculateOverheadStatus(snapshot.RecentRequests, options.CurrentValue.TokenEstimationOverheadFactor, options.CurrentValue.TokenEstimator)
                 : null);
@@ -217,22 +237,14 @@ public static partial class MonitorEndpointsExtensions
     }
 
     /// <summary>
-    /// Calculates the monitor cost status (ACTUAL savings since task #84): per non-Cloud target,
-    /// the token cloud value (cached-token pricing included, <see cref="TokenCost"/>) MINUS the
-    /// target's electricity cost
-    /// <c>(elapsedMs / 3_600_000) × (watts / 1000) × ElectricityPricePerKwh</c>, with the
-    /// per-target wattage resolution chain (target <c>PowerWatts</c> override →
-    /// <c>Pricing:DefaultNodePowerWatts</c> → 150 W) and the effective electricity price
-    /// (explicit <c>ElectricityPricePerKwh</c> → 0.20). Rounding contract (4-decimal
-    /// everywhere, totals rounded LAST):
-    /// <c>electricity4 = round(raw, 4)</c>, <c>cloudValue4 = round(TokenCost, 4)</c>,
-    /// <c>savings4 = round(cloudValue4 − electricity4, 4)</c> (NEVER clamped — negative
-    /// savings are reported as-is); <c>EstimatedSavings = round(Σ savings4, 4)</c> and
-    /// <c>ElectricityCost = round(Σ electricity4, 4)</c> (Cloud excluded from both sums;
-    /// <c>CloudOverflowCost</c> is untouched).
-    /// Returns null (cost section hidden) unless at least one token price rate is configured
-    /// (<see cref="PricingOptions.IsConfigured"/> — the electricity price alone never surfaces
-    /// it).
+    /// Legacy per-target overload of the monitor cost status (task #178: now a THIN ADAPTER —
+    /// zero logic duplication). Wraps every target total in a single
+    /// <see cref="ModelUsage.FallbackKey"/> model bucket and delegates to the per-model
+    /// <see cref="CalculateCostStatus(IReadOnlyDictionary{RoutingTarget, TargetModelUsage}, PricingOptions?, IReadOnlyList{OllamaTargetOptions}?, IModelPricingService?)"/>
+    /// with a null pricing service, so the math is byte-identical to the pre-#178 behavior
+    /// (every non-Cloud target valued at the global effective rates, the Cloud pseudo-target at
+    /// the global effective rates) for every existing caller/test. New production code paths
+    /// call the per-model overload directly.
     /// </summary>
     /// <param name="last7Days">Per-target token + GPU-time statistics of the last 7 days.</param>
     /// <param name="pricing">The live pricing options (rates, currency, electricity price,
@@ -247,51 +259,265 @@ public static partial class MonitorEndpointsExtensions
         IReadOnlyDictionary<RoutingTarget, ActivityStatisticsTotals> last7Days,
         PricingOptions? pricing,
         IReadOnlyList<OllamaTargetOptions>? targets = null)
+        => CalculateCostStatus(
+            last7Days.ToDictionary(
+                pair => pair.Key,
+                pair => new TargetModelUsage(new Dictionary<string, ModelUsageCounters>(1)
+                {
+                    [ModelUsage.FallbackKey] = ModelUsageCounters.From(pair.Value)
+                })),
+            pricing, targets, null);
+
+    /// <summary>
+    /// Calculates the monitor cost status from PER-MODEL usage (task #178 — the single source
+    /// of truth for BOTH the monitor and the session cost figures; the session endpoints call
+    /// <see cref="ComputeTargetCost"/> directly on equivalently-shaped records). Classification
+    /// (maintainer D1, location-gated): a target is PAID CLOUD iff it is the Cloud pseudo-target
+    /// or the name-matched configured target whose
+    /// <see cref="TargetLocationClassifier.Classify(OllamaTargetOptions?)"/> is
+    /// <see cref="TargetLocation.Cloud"/> — a self-hosted OpenAI-compatible node (Local/Remote
+    /// location) stays a savings-earning compute node.
+    /// <list type="bullet">
+    /// <item>PAID CLOUD targets: each of their models is valued at its OWN resolved rates
+    /// (Cloud pseudo-target: the target-agnostic <see cref="IModelPricingService.ResolveModel(string?, string?)"/>
+    /// cascade; configured targets: the full target-scoped cascade incl. discovered
+    /// <c>/models</c> pricing); <c>electricityCost = 0</c>, <c>savings = 0</c>; the per-target
+    /// 4-decimal token value goes to <see cref="MonitorCostStatus.PerTargetCloudCost"/> and is
+    /// summed into <see cref="MonitorCostStatus.CloudOverflowCost"/> (broadened semantics: the
+    /// total actual paid-cloud spend, rounded last).</item>
+    /// <item>NON-PAYED (local/remote) targets: every model is valued at the SAME cloud-value
+    /// baseline — <see cref="IModelPricingService.ResolveCloudBaseline"/>(<c>CloudOverflow.DefaultModel</c>
+    /// pricing, falling back to the global rates when the default model is unset/unpriced);
+    /// savings = the baseline token value MINUS the target's electricity cost
+    /// <c>(elapsedMs / 3_600_000) × (watts / 1000) × ElectricityPricePerKwh</c> with the
+    /// per-target wattage resolution chain (target <c>PowerWatts</c> override →
+    /// <c>Pricing:DefaultNodePowerWatts</c> → 150 W) and the effective electricity price
+    /// (explicit <c>ElectricityPricePerKwh</c> → 0.20). Non-paid targets are excluded from
+    /// <see cref="MonitorCostStatus.PerTargetCloudCost"/>, like the Cloud row was from the
+    /// savings maps.</item>
+    /// </list>
+    /// Rounding contract (4-decimal everywhere, totals rounded LAST — monitor and session
+    /// figures are equal for identical inputs BY CONSTRUCTION):
+    /// (1) per-model cell = RAW <see cref="TokenCostCore"/>(unrounded); (2) per-target
+    /// <c>cloudValue = round(Σ raw per-model, 4)</c>; (3) per-target electricity via
+    /// <see cref="ElectricityCost"/>(4-dec); (4) per-target
+    /// <c>savings = round(cloudValue − electricity, 4)</c> (NEVER clamped — negative savings
+    /// are reported as-is); (5) <c>EstimatedSavings = round(Σ savings, 4)</c>,
+    /// <c>ElectricityCost = round(Σ electricity, 4)</c> and
+    /// <c>CloudOverflowCost = round(Σ paid-cloud cloudValue, 4)</c> each from the 4-dec
+    /// per-target values.
+    /// Availability gate (task #178 D2): returns null (cost section hidden) unless
+    /// <see cref="IModelPricingService.HasUsablePricing"/> when a pricing service is supplied
+    /// (the embedded Ollama Cloud baseline ships with the product, so the cost section surfaces
+    /// even without a global token price rate), falling back to the legacy
+    /// <see cref="PricingOptions.IsConfigured"/> gate when it is not (a null pricing service —
+    /// minimal test hosts — also means the math is the legacy global-rate math).
+    /// </summary>
+    /// <param name="usage">Per-target per-model raw counters of the last 7 days (targets appear
+    /// only when they carry ≥1 model entry; a missing Cloud entry prices at zero).</param>
+    /// <param name="pricing">The live pricing options (currency, electricity price, default node
+    /// power, global fallback rates). Null-tolerant (empty defaults).</param>
+    /// <param name="targets">
+    /// Optional effective fleet target list (name-matched case-insensitively: the paid-cloud
+    /// location classification, the <c>PowerWatts</c> override and the target-scoped pricing
+    /// cascade). Null ⇒ only the Cloud pseudo-target is paid cloud and the electricity term
+    /// resolves against the pricing default / the 150 W fallback.
+    /// </param>
+    /// <param name="modelPricing">
+    /// Optional per-model pricing service (per-model rates + <see cref="IModelPricingService.HasUsablePricing"/>
+    /// gate). Null (legacy adapter / minimal test hosts) ⇒ the pre-#178 math: every model bucket
+    /// priced at the global <see cref="EffectiveRates"/>(byte-identical to today).
+    /// </param>
+    internal static MonitorCostStatus? CalculateCostStatus(
+        IReadOnlyDictionary<RoutingTarget, TargetModelUsage> usage,
+        PricingOptions? pricing,
+        IReadOnlyList<OllamaTargetOptions>? targets = null,
+        IModelPricingService? modelPricing = null)
     {
-        if (pricing == null || !pricing.IsConfigured)
+        var effectivePricing = pricing ?? new PricingOptions();
+        if (modelPricing is not null ? !modelPricing.HasUsablePricing : !effectivePricing.IsConfigured)
         {
             return null;
         }
 
-        var effectiveRates = EffectiveRates(pricing);
-
-        // Per-target ACTUAL savings: every NON-Cloud target's tokens valued at the effective
-        // cloud prices (4-decimal rounding) minus its electricity cost (4-decimal rounding);
-        // the Cloud overflow is excluded (it is a cost, not a saving). Cached input tokens (a
-        // subset of the total input) are valued at the cached rate, so a prompt-cache hit
-        // saves LESS against the cloud baseline.
         var perTargetSavings = new Dictionary<string, double>(StringComparer.OrdinalIgnoreCase);
         var perTargetElectricityCost = new Dictionary<string, double>(StringComparer.OrdinalIgnoreCase);
+        var perTargetCloudCost = new Dictionary<string, double>(StringComparer.OrdinalIgnoreCase);
         var actualSavings = 0.0;
         var electricityCost = 0.0;
-        foreach (var (target, stats) in last7Days)
+        var paidCloudCost = 0.0;
+        foreach (var (target, targetUsage) in usage)
         {
-            if (target == RoutingTarget.Cloud)
+            var cost = ComputeTargetCost(target, targetUsage, targets, pricing, modelPricing);
+            if (cost.IsPaidCloud)
             {
-                continue;
+                // Paid cloud (D1): excluded from the savings/electricity maps (same exclusion
+                // the Cloud pseudo-target has always had); its 4-decimal token value is the
+                // per-target home of the "actual cloud spend" on the monitor (D3).
+                perTargetCloudCost[target.Value] = cost.CloudValue;
+                paidCloudCost += cost.CloudValue;
             }
-
-            var cloudValue = Math.Round(TokenCost(stats, effectiveRates.Input, effectiveRates.Cached, effectiveRates.Output), 4);
-            var electricity = ElectricityCost(stats.ElapsedMilliseconds, ResolvePowerWatts(target, targets, pricing), effectiveRates.ElectricityKwh);
-            // Never clamped: negative savings (electricity exceeding the cloud value) are
-            // reported as-is.
-            var savings = Math.Round(cloudValue - electricity, 4);
-            perTargetSavings[target.Value] = savings;
-            perTargetElectricityCost[target.Value] = electricity;
-            actualSavings += savings;
-            electricityCost += electricity;
+            else
+            {
+                perTargetSavings[target.Value] = cost.Savings;
+                perTargetElectricityCost[target.Value] = cost.ElectricityCost;
+                actualSavings += cost.Savings;
+                electricityCost += cost.ElectricityCost;
+            }
         }
 
-        var cloudStats = last7Days.GetValueOrDefault(RoutingTarget.Cloud) ?? new ActivityStatisticsTotals(0, 0, 0);
-        var cloudOverflowCost = TokenCost(cloudStats, effectiveRates.Input, effectiveRates.Cached, effectiveRates.Output);
-
         return new MonitorCostStatus(
-            pricing.Currency,
+            effectivePricing.Currency,
             Math.Round(actualSavings, 4),
-            Math.Round(cloudOverflowCost, 4),
+            Math.Round(paidCloudCost, 4),
             perTargetSavings,
             Math.Round(electricityCost, 4),
-            perTargetElectricityCost);
+            perTargetElectricityCost,
+            perTargetCloudCost);
+    }
+
+    /// <summary>
+    /// Raw per-model counters (task #178) — the same counter shape as
+    /// <see cref="ActivityStatisticsTotals"/>(/ <see cref="SessionUsageTotals"/>) for one model
+    /// of one target. <see cref="ElapsedMilliseconds"/> is <c>long</c> end-to-end (the
+    /// <see cref="ActivityStatisticsTotals.ElapsedMilliseconds"/>(double) source is cast; the
+    /// counters are whole milliseconds by construction).
+    /// </summary>
+    internal readonly record struct ModelUsageCounters(
+        int Requests,
+        int InputTokens,
+        int CachedInputTokens,
+        int OutputTokens,
+        long ElapsedMilliseconds)
+    {
+        /// <summary>Adapter from the daily-statistics totals shape (double elapsed → long).</summary>
+        internal static ModelUsageCounters From(ActivityStatisticsTotals totals) =>
+            new(totals.Requests, totals.InputTokens, totals.CachedInputTokens, totals.OutputTokens, (long)totals.ElapsedMilliseconds);
+
+        /// <summary>Adapter from the session-store totals shape (already long elapsed).</summary>
+        internal static ModelUsageCounters From(SessionUsageTotals totals) =>
+            new(totals.Requests, totals.InputTokens, totals.CachedInputTokens, totals.OutputTokens, totals.ElapsedMilliseconds);
+    }
+
+    /// <summary>
+    /// One target's per-model raw-counter breakdown (task #178): model name → counters. The
+    /// model keys are the RAW trimmed names as recorded by the stores (the
+    /// <see cref="ModelUsage.FallbackKey"/> bucket for legacy model-less data / empty names); the
+    /// pricing lookups normalize + match case-insensitively, so both casings of the same model
+    /// price identically.
+    /// </summary>
+    internal readonly record struct TargetModelUsage(IReadOnlyDictionary<string, ModelUsageCounters> ByModel);
+
+    /// <summary>
+    /// LOCATION-GATED paid-cloud classification (task #178, maintainer D1 — the single source
+    /// of the rule): paid cloud ⟺ <paramref name="target"/> is the Cloud pseudo-target OR the
+    /// name-matched (case-insensitive <c>OllamaTargetOptions.Name</c>) configured target's
+    /// <see cref="TargetLocationClassifier.Classify(OllamaTargetOptions?)"/> returns
+    /// <see cref="TargetLocation.Cloud"/>. Consequences: a self-hosted OpenAI-compatible node
+    /// (<c>Type = TargetType.OpenAI</c> with a loopback/LAN URL, e.g. LM Studio) is a
+    /// savings-earning compute node; OpenRouter-style public-URL providers classify Cloud and
+    /// ARE paid cloud; a statistics target ABSENT from the configured fleet (renamed/removed,
+    /// or <paramref name="targets"/> null) cannot be classified and is NOT paid cloud (it gets
+    /// savings treatment with the default wattage, exactly like the absent-target behavior of
+    /// <see cref="ResolvePowerWatts"/>(never clamped, never throws).
+    /// </summary>
+    internal static bool IsPaidCloudTarget(RoutingTarget target, IReadOnlyList<OllamaTargetOptions>? targets)
+    {
+        if (target == RoutingTarget.Cloud)
+        {
+            return true;
+        }
+
+        if (targets is null)
+        {
+            return false;
+        }
+
+        var match = targets.FirstOrDefault(t => string.Equals(t.Name, target.Value, StringComparison.OrdinalIgnoreCase));
+        return match is not null && TargetLocationClassifier.Classify(match) == TargetLocation.Cloud;
+    }
+
+    /// <summary>
+    /// One target's cost figures (task #178): the 4-decimal-rounded
+    /// <see cref="CloudValue"/>(baseline value for local/remote nodes, ACTUAL paid spend for
+    /// paid-cloud targets), <see cref="ElectricityCost"/>(0 for paid cloud) and
+    /// <see cref="Savings"/>(0 for paid cloud; never clamped otherwise). All three figures are
+    /// already 4-decimal-rounded (rounding contract A8, steps 2–4).
+    /// </summary>
+    internal readonly record struct TargetCost(
+        bool IsPaidCloud,
+        double CloudValue,
+        double ElectricityCost,
+        double Savings);
+
+    /// <summary>
+    /// THE shared per-target cost computation used by BOTH the monitor
+    /// (<see cref="CalculateCostStatus(IReadOnlyDictionary{RoutingTarget, TargetModelUsage}, PricingOptions?, IReadOnlyList{OllamaTargetOptions}?, IModelPricingService?)"/>)
+    /// and the session endpoints (monitor↔session consistency by construction):
+    /// </list type="number">
+    /// <item>Paid cloud: each model priced via
+    /// <see cref="IModelPricingService.ResolveModel(string?, string?)"/> (Cloud pseudo-target ⇒
+    /// target-agnostic cascade with a null target; configured targets ⇒ the full target-scoped
+    /// cascade incl. discovered <c>/models</c> pricing); local/remote: EVERY model priced at
+    /// the SAME <see cref="IModelPricingService.ResolveCloudBaseline"/>(the cloud value of
+    /// <c>CloudOverflow.DefaultModel</c>, falling back to the global rates when unset/unpriced).
+    /// Without a pricing service (<c>modelPricing == null</c>) every model prices at the global
+    /// <see cref="EffectiveRates"/>(pre-#178 math, byte-identical).</item>
+    /// <item>Raw per-model cells sum to the per-target
+    /// <c>cloudValue = round(Σ, 4)</c> (never rounded per model).</item>
+    /// <item>Paid cloud ⇒ (true, cloudValue, 0, 0); otherwise electricity via the unchanged
+    /// <see cref="ElectricityCost"/>(<see cref="ResolvePowerWatts"/>) chain and
+    /// <c>savings = round(cloudValue − electricity, 4)</c> (never clamped).</item>
+    /// Null-safe: a null <paramref name="pricing"/> uses empty pricing defaults (never throws).
+    /// </summary>
+    internal static TargetCost ComputeTargetCost(
+        RoutingTarget target,
+        TargetModelUsage usage,
+        IReadOnlyList<OllamaTargetOptions>? targets,
+        PricingOptions? pricing,
+        IModelPricingService? modelPricing)
+    {
+        var effectivePricing = pricing ?? new PricingOptions();
+        var paid = IsPaidCloudTarget(target, targets);
+
+        // Local/remote nodes value EVERY model at the SAME cloud-value baseline (the baseline
+        // rate is target/model-independent — resolve it ONCE, not per model).
+        ModelPricingRates? baselineRates = modelPricing is { } service && !paid ? service.ResolveCloudBaseline() : null;
+        var globalRates = modelPricing is null ? EffectiveRates(effectivePricing) : default;
+
+        var raw = 0.0;
+        foreach (var (model, counters) in usage.ByModel)
+        {
+            ModelPricingRates rates = modelPricing is null
+                ? new ModelPricingRates(globalRates.Input, globalRates.Cached, globalRates.Output)
+                : paid
+                    ? (target == RoutingTarget.Cloud
+                        ? modelPricing.ResolveModel(null, model)
+                        : modelPricing.ResolveModel(target.Value, model))
+                    : baselineRates!;
+            raw += TokenCostCore(
+                counters.InputTokens,
+                counters.CachedInputTokens,
+                counters.OutputTokens,
+                rates.Input,
+                rates.Cached,
+                rates.Output);
+        }
+
+        var cloudValue = Math.Round(raw, 4);
+        if (paid)
+        {
+            return new TargetCost(true, cloudValue, 0, 0);
+        }
+
+        var elapsedMs = usage.ByModel.Values.Sum(c => (double)c.ElapsedMilliseconds);
+        var electricity = ElectricityCost(
+            elapsedMs,
+            ResolvePowerWatts(target, targets, effectivePricing),
+            effectivePricing.GetEffectiveElectricityPricePerKwh());
+        // Never clamped: negative savings (electricity exceeding the cloud value) are
+        // reported as-is.
+        return new TargetCost(false, cloudValue, electricity, Math.Round(cloudValue - electricity, 4));
     }
 
     /// <summary>
@@ -340,7 +566,9 @@ public static partial class MonitorEndpointsExtensions
     }
 
     /// <summary>
-    /// Values one target's token usage against the effective per-1M cloud rates:
+    /// Values one target's token usage against the effective per-1M cloud rates (delegates to
+    /// <see cref="TokenCostCore"/> so the record-based signature and the per-model core share
+    /// one implementation):
     /// <c>(input − cached) × inputPrice + cached × cachedPrice + output × outputPrice</c>, with
     /// cached defensively clamped to the total input (never negative, never more than the input).
     /// Rounding is left to the caller (per-target 4-dec, totals rounded last).
@@ -349,12 +577,29 @@ public static partial class MonitorEndpointsExtensions
         ActivityStatisticsTotals stats,
         double effectiveInputPrice,
         double effectiveCachedPrice,
-        double effectiveOutputPrice)
+        double effectiveOutputPrice) =>
+        TokenCostCore(stats.InputTokens, stats.CachedInputTokens, stats.OutputTokens,
+            effectiveInputPrice, effectiveCachedPrice, effectiveOutputPrice);
+
+    /// <summary>
+    /// The core per-1M-token valuation over RAW counters (task #178, the single implementation
+    /// behind <see cref="TokenCost"/> and the per-model cost math):
+    /// <c>(input − cached) × inputPrice + cached × cachedPrice + output × outputPrice</c>, with
+    /// cached defensively clamped to [0, input]. Returns the RAW (unrounded) result — the
+    /// rounding contract (per-target 4-dec, totals rounded last) is the caller's concern.
+    /// </summary>
+    internal static double TokenCostCore(
+        int inputTokens,
+        int cachedInputTokens,
+        int outputTokens,
+        double inputPrice,
+        double cachedPrice,
+        double outputPrice)
     {
-        var cached = Math.Clamp(stats.CachedInputTokens, 0, stats.InputTokens);
-        return (stats.InputTokens - cached) / 1_000_000.0 * effectiveInputPrice
-            + cached / 1_000_000.0 * effectiveCachedPrice
-            + stats.OutputTokens / 1_000_000.0 * effectiveOutputPrice;
+        var cached = Math.Clamp(cachedInputTokens, 0, inputTokens);
+        return (inputTokens - cached) / 1_000_000.0 * inputPrice
+            + cached / 1_000_000.0 * cachedPrice
+            + outputTokens / 1_000_000.0 * outputPrice;
     }
 
     public static MonitorOverheadStatus CalculateOverheadStatus(

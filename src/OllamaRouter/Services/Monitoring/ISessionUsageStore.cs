@@ -29,10 +29,17 @@ public sealed record SessionUsageTotals(
 /// <param name="LastSeenUtc">Timestamp of the last recorded completion for this session.</param>
 /// <param name="ByTarget">Per-target accumulated counters (only targets that received a
 /// recorded completion for this session).</param>
+/// <param name="ByTargetModel">
+/// Task #178: the per-target → per-model breakdown of the same raw counters (a target appears
+/// only when it has ≥1 recorded model). Optional trailing parameter — null from producers that
+/// do not populate the breakdown (e.g. test mocks); <paramref name="ByTarget"/> stays the
+/// authoritative source for display totals.
+/// </param>
 public sealed record SessionUsageSnapshot(
     string SessionId,
     DateTimeOffset LastSeenUtc,
-    IReadOnlyDictionary<RoutingTarget, SessionUsageTotals> ByTarget);
+    IReadOnlyDictionary<RoutingTarget, SessionUsageTotals> ByTarget,
+    IReadOnlyDictionary<RoutingTarget, IReadOnlyDictionary<string, SessionUsageTotals>>? ByTargetModel = null);
 
 /// <summary>
 /// Bounded in-memory store of per-session usage aggregates keyed by the public session ID

@@ -123,13 +123,25 @@ public sealed class SessionUsageStore : ISessionUsageStore
             var counters = session.ByTarget.TryGetValue(entry.Target, out var current)
                 ? current
                 : session.ByTarget[entry.Target] = new();
+            // Task #178: the per-model key (raw trimmed model name, empty/whitespace → the
+            // FallbackKey); the SAME values are attributed to both levels (single-threaded
+            // under the store gate, mirroring the per-target counters above).
+            var model = ModelUsage.KeyOf(entry.Model);
+            var modelCounters = counters.Models.TryGetValue(model, out var existingModel)
+                ? existingModel
+                : counters.Models[model] = new();
             counters.ElapsedMilliseconds += (long)elapsedMs;
+            modelCounters.ElapsedMilliseconds += (long)elapsedMs;
             if (actualOutput is not null)
             {
                 counters.Requests++;
                 counters.InputTokens += inputTokens;
                 counters.CachedInputTokens += cachedInputTokens;
                 counters.OutputTokens += actualOutput.Value;
+                modelCounters.Requests++;
+                modelCounters.InputTokens += inputTokens;
+                modelCounters.CachedInputTokens += cachedInputTokens;
+                modelCounters.OutputTokens += actualOutput.Value;
             }
 
             session.LastSeenUtc = entry.Timestamp;
@@ -209,7 +221,19 @@ public sealed class SessionUsageStore : ISessionUsageStore
                         InputTokens = counters.InputTokens,
                         CachedInputTokens = counters.CachedInputTokens,
                         OutputTokens = counters.OutputTokens,
-                        ElapsedMilliseconds = counters.ElapsedMilliseconds
+                        ElapsedMilliseconds = counters.ElapsedMilliseconds,
+                        // Task #178: the per-model breakdown is persisted next to the
+                        // target-level counters (raw counters only — no cost figures).
+                        Models = counters.Models.ToDictionary(
+                            pair => pair.Key,
+                            pair => new SessionUsageStateCounters
+                            {
+                                Requests = pair.Value.Requests,
+                                InputTokens = pair.Value.InputTokens,
+                                CachedInputTokens = pair.Value.CachedInputTokens,
+                                OutputTokens = pair.Value.OutputTokens,
+                                ElapsedMilliseconds = pair.Value.ElapsedMilliseconds
+                            })
                     };
                 }
 
@@ -327,7 +351,7 @@ public sealed class SessionUsageStore : ISessionUsageStore
                 };
                 foreach (var (target, counters) in entry.ByTarget ?? new Dictionary<RoutingTarget, SessionUsageStateCounters>())
                 {
-                    session.ByTarget[target] = new SessionUsageEntry.Counters
+                    var restored = new SessionUsageEntry.Counters
                     {
                         Requests = Math.Max(0, counters.Requests),
                         InputTokens = Math.Max(0, counters.InputTokens),
@@ -335,6 +359,37 @@ public sealed class SessionUsageStore : ISessionUsageStore
                         OutputTokens = Math.Max(0, counters.OutputTokens),
                         ElapsedMilliseconds = Math.Max(0, counters.ElapsedMilliseconds)
                     };
+                    // Task #178: restore the per-model breakdown (clamping hand-edited
+                    // negatives exactly like the target level), or migrate a pre-per-model
+                    // legacy entry (no "Models" + non-zero target totals) into the fallback
+                    // model key (one-time; the next Save rewrites the upgraded shape).
+                    if (counters.Models is { Count: > 0 } models)
+                    {
+                        foreach (var (model, modelCounters) in models)
+                        {
+                            restored.Models[model] = new SessionUsageEntry.Counters
+                            {
+                                Requests = Math.Max(0, modelCounters.Requests),
+                                InputTokens = Math.Max(0, modelCounters.InputTokens),
+                                CachedInputTokens = Math.Max(0, modelCounters.CachedInputTokens),
+                                OutputTokens = Math.Max(0, modelCounters.OutputTokens),
+                                ElapsedMilliseconds = Math.Max(0, modelCounters.ElapsedMilliseconds)
+                            };
+                        }
+                    }
+                    else if (restored.Requests > 0 || restored.InputTokens > 0 || restored.CachedInputTokens > 0 ||
+                             restored.OutputTokens > 0 || restored.ElapsedMilliseconds > 0)
+                    {
+                        restored.Models[ModelUsage.FallbackKey] = new SessionUsageEntry.Counters
+                        {
+                            Requests = restored.Requests,
+                            InputTokens = restored.InputTokens,
+                            CachedInputTokens = restored.CachedInputTokens,
+                            OutputTokens = restored.OutputTokens,
+                            ElapsedMilliseconds = restored.ElapsedMilliseconds
+                        };
+                    }
+                    session.ByTarget[target] = restored;
                 }
 
                 _entries[entry.SessionId] = session;
@@ -356,10 +411,12 @@ public sealed class SessionUsageStore : ISessionUsageStore
         }
     }
 
-    // Builds a read-only snapshot of one entry (must be called with _gate held).
+    // Builds a read-only snapshot of one entry (must be called with _gate held). Task #178:
+    // also carries the per-target → per-model breakdown (targets with ≥1 recorded model).
     private static SessionUsageSnapshot SnapshotOf(SessionUsageEntry session)
     {
         var byTarget = new Dictionary<RoutingTarget, SessionUsageTotals>(session.ByTarget.Count);
+        var mutableByTargetModel = new Dictionary<RoutingTarget, Dictionary<string, SessionUsageTotals>>(session.ByTarget.Count);
         foreach (var (target, counters) in session.ByTarget)
         {
             byTarget[target] = new SessionUsageTotals(
@@ -368,8 +425,26 @@ public sealed class SessionUsageStore : ISessionUsageStore
                 counters.CachedInputTokens,
                 counters.OutputTokens,
                 counters.ElapsedMilliseconds);
+
+            if (counters.Models.Count > 0)
+            {
+                var perModel = new Dictionary<string, SessionUsageTotals>(counters.Models.Count);
+                foreach (var (model, modelCounters) in counters.Models)
+                {
+                    perModel[model] = new SessionUsageTotals(
+                        modelCounters.Requests,
+                        modelCounters.InputTokens,
+                        modelCounters.CachedInputTokens,
+                        modelCounters.OutputTokens,
+                        modelCounters.ElapsedMilliseconds);
+                }
+                mutableByTargetModel[target] = perModel;
+            }
         }
-        return new SessionUsageSnapshot(session.SessionId, session.LastSeenUtc, byTarget);
+        var byTargetModel = mutableByTargetModel.ToDictionary(
+            pair => pair.Key,
+            pair => (IReadOnlyDictionary<string, SessionUsageTotals>)pair.Value);
+        return new SessionUsageSnapshot(session.SessionId, session.LastSeenUtc, byTarget, byTargetModel);
     }
 
     // Moves an existing entry to the list head (must be called with _gate held). A not-yet-
@@ -440,6 +515,12 @@ public sealed class SessionUsageStore : ISessionUsageStore
             public int CachedInputTokens;
             public int OutputTokens;
             public long ElapsedMilliseconds;
+
+            /// <summary>
+            /// Task #178: the same counters broken down by model (the target-level fields
+            /// above stay authoritative for display; this is the cost-math source of truth).
+            /// </summary>
+            internal Dictionary<string, Counters> Models { get; } = new();
         }
     }
 }
@@ -474,4 +555,12 @@ public sealed class SessionUsageStateCounters
     [JsonInclude] public int OutputTokens;
 
     [JsonInclude] public long ElapsedMilliseconds;
+
+    /// <summary>
+    /// Task #178: the raw per-model breakdown of the target-level counters above (self-recursive
+    /// reuse of this class; identical counter shape). Pre-task-#178 files carry no such entries
+    /// (empty on load; non-zero legacy totals are migrated into the <see cref="ModelUsage.FallbackKey"/>
+    /// key). No cost figures are persisted (raw counters only).
+    /// </summary>
+    [JsonInclude] public Dictionary<string, SessionUsageStateCounters> Models { get; set; } = new();
 }
