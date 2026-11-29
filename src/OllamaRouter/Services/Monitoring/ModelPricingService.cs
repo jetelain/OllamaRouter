@@ -8,12 +8,18 @@ using OllamaRouter.Serialization;
 namespace OllamaRouter.Services.Monitoring;
 
 /// <summary>
-/// <see cref="IModelPricingService"/> implementation (task #176): resolves the (Input, Cached,
-/// Output) per-1M-token USD rates for a model through the per-field precedence cascade:
-/// <c>PricingOptions.Models[model]</c> (config-file-only) &gt; external
+/// <see cref="IModelPricingService"/> implementation (task #176, extended in task #177):
+/// resolves the (Input, Cached, Output) per-1M-token USD rates for a model through the
+/// per-field precedence cascade:
+/// <c>PricingOptions.Models["{target}:{model}"]</c> (target-scoped config, only with a target
+/// name) &gt; <c>PricingOptions.Models[model]</c> (config-file-only) &gt; discovered pricing for
+/// (target, model) from the target's live OpenAI-compatible <c>/models</c> endpoint (task #177,
+/// <see cref="IModelPricingDiscoveryService"/>) &gt; external
 /// <c>config/ollama-cloud-pricing.json</c> (hot-reloaded on mtime change, fail-open) &gt;
 /// embedded <c>Resources/ollama-cloud-pricing.json</c> (loaded once at construction, AOT-safe)
 /// &gt; global <c>PricingOptions</c> fallback (mirrors <c>MonitorStateBuilder.EffectiveRates</c>).
+/// The single-argument <see cref="ResolveModel(string?)"/> delegates with a null target — the
+/// target-agnostic cascade is byte-identical to #176.
 /// <para>
 /// <b>Embedded table</b>: read ONCE from the manifest resource via the source-generated
 /// <c>OllamaRouterJsonSerializerContext</c> (NEVER a reflection-based <c>Deserialize&lt;T&gt;</c>),
@@ -41,6 +47,7 @@ public sealed class ModelPricingService : IModelPricingService
     private readonly ILogger<ModelPricingService>? _logger;
     private readonly string? _externalPath;
     private readonly OllamaCloudPricingTable? _embeddedTable;
+    private readonly IModelPricingDiscoveryService? _pricingDiscovery;
 
     private readonly object _externalGate = new();
     private DateTime? _externalStampUtc;
@@ -57,22 +64,37 @@ public sealed class ModelPricingService : IModelPricingService
     /// point at temp directories.
     /// </param>
     /// <param name="logger">Optional logger (fail-open diagnostics).</param>
+    /// <param name="pricingDiscovery">
+    /// Optional OpenAI-compatible <c>/models</c> pricing discovery store (task #177); without
+    /// one the cascade is exactly the #176 cascade (null-tolerant).
+    /// </param>
     public ModelPricingService(
         IOptionsMonitor<OllamaRouterOptions> options,
         string? externalPricingFilePath,
-        ILogger<ModelPricingService>? logger = null)
+        ILogger<ModelPricingService>? logger = null,
+        IModelPricingDiscoveryService? pricingDiscovery = null)
     {
         _options = options ?? throw new ArgumentNullException(nameof(options));
         _logger = logger;
         _externalPath = string.IsNullOrWhiteSpace(externalPricingFilePath) ? null : externalPricingFilePath;
         _embeddedTable = LoadEmbeddedTable();
+        _pricingDiscovery = pricingDiscovery;
     }
 
     /// <inheritdoc />
     public ModelPricingRates ResolveModel(string? modelName)
     {
+        // Target-agnostic: exactly the #176 cascade (null target → the target-scoped config
+        // keys and the discovered source are never consulted).
+        return ResolveModel(null, modelName);
+    }
+
+    /// <inheritdoc />
+    public ModelPricingRates ResolveModel(string? targetName, string? modelName)
+    {
         var options = _options.CurrentValue;
         var norm = NormalizeForLookup(modelName);
+        var targetKey = string.IsNullOrWhiteSpace(targetName) ? null : targetName.Trim();
 
         // Global fallback rates — EXACT mirror of MonitorStateBuilder.EffectiveRates
         // (input = Prompt ?? Flat ?? 0, output = Completion ?? Flat ?? 0, cached = Cached ?? input);
@@ -82,15 +104,26 @@ public sealed class ModelPricingService : IModelPricingService
         var globalOutput = pricing?.CompletionPricePerMillion ?? pricing?.PricePerMillion ?? 0.0;
         var globalCached = pricing?.CachedPromptPricePerMillion;
 
+        ModelPricingOptions? configTargetEntry = null;
         ModelPricingOptions? configEntry = null;
         OllamaCloudModelPricing? externalEntry = null;
         OllamaCloudModelPricing? embeddedEntry = null;
+        OllamaCloudModelPricing? discoveredEntry = null;
 
         if (norm is not null)
         {
-            if (pricing?.Models is { } configModels && configModels.TryGetValue(norm, out var ce))
+            if (pricing?.Models is { } configModels)
             {
-                configEntry = ce;
+                configModels.TryGetValue(norm, out configEntry);
+
+                // Target-scoped config override: the SAME normalized PricingOptions.Models
+                // dictionary, plain "{target}:{model}" composite key (OrdinalIgnoreCase
+                // comparer; keys are whole-normalized by OllamaRouterOptions.Normalize, and
+                // NormalizeForLookup commutes with target+":"+model composition — decision D6).
+                if (targetKey is not null)
+                {
+                    configModels.TryGetValue(targetKey + ":" + norm, out configTargetEntry);
+                }
             }
 
             var externalTable = GetExternalTable();
@@ -103,25 +136,37 @@ public sealed class ModelPricingService : IModelPricingService
             {
                 embeddedEntry = be;
             }
+
+            if (targetKey is not null)
+            {
+                discoveredEntry = _pricingDiscovery?.TryGet(targetKey, norm);
+            }
         }
 
-        // Per-field cascade: the first non-null source in the chain wins. offPeak is never
-        // consulted (peak rates are the conservative baseline — decision 1).
+        // Per-field cascade: the first non-null source in the chain wins (task #177 extends
+        // the #176 chain with the target-scoped config entry and the discovered source;
+        // offPeak is never consulted — peak rates are the conservative baseline, decision 1).
         var input = FirstNonNull(
+                configTargetEntry?.InputPricePerMillion,
                 configEntry?.InputPricePerMillion,
+                discoveredEntry?.InputPricePerMillion,
                 externalEntry?.InputPricePerMillion,
                 embeddedEntry?.InputPricePerMillion)
             ?? globalInput;
 
         var cached = FirstNonNull(
+                configTargetEntry?.CachedInputPricePerMillion,
                 configEntry?.CachedInputPricePerMillion,
+                discoveredEntry?.CachedInputPricePerMillion,
                 externalEntry?.CachedInputPricePerMillion,
                 embeddedEntry?.CachedInputPricePerMillion,
                 globalCached)
             ?? input; // an unset cached rate values cached tokens at the resolved input rate
 
         var output = FirstNonNull(
+                configTargetEntry?.OutputPricePerMillion,
                 configEntry?.OutputPricePerMillion,
+                discoveredEntry?.OutputPricePerMillion,
                 externalEntry?.OutputPricePerMillion,
                 embeddedEntry?.OutputPricePerMillion)
             ?? globalOutput;

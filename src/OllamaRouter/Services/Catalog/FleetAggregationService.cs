@@ -30,7 +30,12 @@ public sealed class FleetAggregationService(
     ITargetAvailabilityService targetAvailability,
     IMemoryCache memoryCache,
     ILogger<FleetAggregationService> logger,
-    ModelCapabilityEngine capabilityEngine) : IFleetAggregationService
+    ModelCapabilityEngine capabilityEngine,
+    // Task #177: live-discovered per-model pricing for non-Ollama targets. Optional so the
+    // existing 8-argument direct constructions (unit tests) keep compiling; MS.DI resolves
+    // the optional parameter as an optional service when registered. Null → no discovery
+    // recording (the fleet behavior is otherwise unchanged).
+    IModelPricingDiscoveryService? pricingDiscovery = null) : IFleetAggregationService
 {
     // During the first 10 s after the liveness prober started, an unresolved (Unknown)
     // target is treated as fan-out-eligible (identical to the middleware's routable
@@ -577,6 +582,12 @@ public sealed class FleetAggregationService(
 
         if (ok && data is not null)
         {
+            // Task #177: discovery is a pure side effect of this EXISTING live harvest —
+            // record the provider-reported per-model pricing BEFORE the canonical-array
+            // building (read-only JsonNode walk; never on the roster-only or stale fallback
+            // branches). Never throws inside (never-clear upsert semantics).
+            pricingDiscovery?.RecordModels(target.Name, data);
+
             var tags = new JsonArray();
             foreach (var modelNode in data)
             {
@@ -619,6 +630,11 @@ public sealed class FleetAggregationService(
 
         if (ok && data is not null)
         {
+            // Task #177: record the provider-reported per-model pricing from the live data
+            // (same hook as FetchOpenAiTagsAsync; the response array is deep-cloned for the
+            // wire below — the record walk is read-only and sees the original nodes).
+            pricingDiscovery?.RecordModels(target.Name, data);
+
             var models = new JsonArray();
             foreach (var node in data)
             {

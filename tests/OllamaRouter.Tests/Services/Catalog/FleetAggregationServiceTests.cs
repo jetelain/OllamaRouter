@@ -599,6 +599,13 @@ public class FleetAggregationServiceTests : IDisposable
 
     private MixedFleet CreateMixedFleet(params (string Name, int? Ctx, string? Quant)[] roster)
     {
+        return CreateMixedFleet(roster, discovery: null);
+    }
+
+    private MixedFleet CreateMixedFleet(
+        (string Name, int? Ctx, string? Quant)[] roster,
+        ModelPricingDiscoveryService? discovery)
+    {
         var provider = new OllamaTargetOptions
         {
             Name = "Provider",
@@ -633,7 +640,8 @@ public class FleetAggregationServiceTests : IDisposable
             _availability.Object,
             memoryCache,
             NullLogger<FleetAggregationService>.Instance,
-            _capabilityEngine);
+            _capabilityEngine,
+            discovery);
         return new MixedFleet { MemoryCache = memoryCache, Service = service };
     }
 
@@ -905,5 +913,184 @@ public class FleetAggregationServiceTests : IDisposable
         var names = merged.Select(m => m?["name"]?.GetValue<string>()).ToList();
         Assert.Contains("llama3", names);
         Assert.Contains("gpt-4o", names); // roster fallback kept the target visible
+    }
+
+    // ------------------------------------------------------------------
+    //  Task #177: live-discovered per-model pricing from OpenAI /models
+    // ------------------------------------------------------------------
+
+    // OpenRouter-style /models body: per-token STRING pricing (incl. the unknown properties
+    // OpenRouter sends), a free "0" model, and a model that omits pricing entirely.
+    // NOTE: completion "0.0000015" → 1.5 per 1M (the AC1 fixture rates: 0.5 / 0.125 / 1.5).
+    private const string OpenRouterModelsBody = """
+        {
+          "object": "list",
+          "data": [
+            {
+              "id": "openai/gpt-4o",
+              "name": "GPT-4o",
+              "created": 1715558400,
+              "owned_by": "openai",
+              "pricing": {
+                "prompt": "0.0000005",
+                "completion": "0.0000015",
+                "request": "0",
+                "image": "null",
+                "input_cache_read": "0.000000125",
+                "input_cache_write": "0.000000625"
+              }
+            },
+            {
+              "id": "free-model",
+              "name": "Free",
+              "created": 1715558401,
+              "owned_by": "someone",
+              "pricing": { "prompt": "0", "completion": "0" }
+            },
+            { "id": "no-pricing-model", "name": "NoPricing", "created": 1715558402 }
+          ]
+        }
+        """;
+
+    private static ModelPricingService PricingService(IModelPricingDiscoveryService discovery)
+    {
+        return new ModelPricingService(
+            new TestOptionsMonitor<OllamaRouterOptions>(new OllamaRouterOptions()),
+            externalPricingFilePath: null,
+            NullLogger<ModelPricingService>.Instance,
+            discovery);
+    }
+
+    [Fact]
+    public async Task MixedFleet_GetTagsFleet_OpenRouterPricing_DiscoveredAndResolved()
+    {
+        SeedTags(DesktopAuthority, ("llama3", 100));
+        _handler.ForAuthority(ProviderAuthority, new FakeOllamaHttpHandler.TargetBehavior
+        {
+            Responses = { ["GET /models"] = OpenRouterModelsBody }
+        });
+        var discovery = new ModelPricingDiscoveryService();
+        var fleet = CreateMixedFleet([], discovery: discovery);
+
+        var merged = await fleet.Service.GetTagsFleetAsync(null);
+
+        // AC1: the fleet fetch recorded the provider-reported rates (per-token → per-1M)...
+        var gpt = discovery.TryGet("Provider", "openai/gpt-4o");
+        Assert.NotNull(gpt);
+        Assert.Equal(0.5, gpt!.InputPricePerMillion);
+        Assert.Equal(0.125, gpt.CachedInputPricePerMillion);
+        Assert.Equal(1.5, gpt.OutputPricePerMillion);
+        // ...AC3: the free model's exact-0 rates were stored...
+        var free = discovery.TryGet("Provider", "free-model");
+        Assert.NotNull(free);
+        Assert.Equal(0.0, free!.InputPricePerMillion);
+        Assert.Equal(0.0, free.OutputPricePerMillion);
+        // ...and the no-pricing model yielded no entry (AC5 clean fallback).
+        Assert.Null(discovery.TryGet("Provider", "no-pricing-model"));
+
+        // The resolved cascade sees the discovered rates end-to-end (fetch → record → resolve).
+        var rates = PricingService(discovery).ResolveModel("Provider", "openai/gpt-4o");
+        Assert.Equal(0.5, rates.Input);
+        Assert.Equal(0.125, rates.Cached);
+        Assert.Equal(1.5, rates.Output);
+
+        // The fleet catalog itself is unchanged: all live ids still present.
+        var names = merged.Select(m => m?["name"]?.GetValue<string>()).ToList();
+        Assert.Equal(new[] { "llama3", "openai/gpt-4o", "free-model", "no-pricing-model" }, names);
+    }
+
+    [Fact]
+    public async Task MixedFleet_GetTagsFleet_ProviderDownAfterSuccess_StaleRetention_ThenUpsert()
+    {
+        // AC7: a FAILED fetch after a success never touches the recorded table (stale
+        // retention); a later successful fetch with changed rates overwrites (upsert).
+        SeedTags(DesktopAuthority, ("llama3", 100));
+        _handler.ForAuthority(ProviderAuthority, new FakeOllamaHttpHandler.TargetBehavior
+        {
+            Responses = { ["GET /models"] = OpenRouterModelsBody }
+        });
+        var discovery = new ModelPricingDiscoveryService();
+        var fleet = CreateMixedFleet([], discovery: discovery); // permissive (empty) roster
+
+        var first = await fleet.Service.GetTagsFleetAsync(null);
+        Assert.Contains("openai/gpt-4o", first.Select(m => m?["name"]?.GetValue<string>()));
+        Assert.Equal(0.5, discovery.TryGet("Provider", "openai/gpt-4o")!.InputPricePerMillion);
+
+        // The provider now fails (401): with an empty roster the fetch degrades to
+        // (null, false) → the stale slot serves; NOTHING new is recorded.
+        _handler.ForAuthority(ProviderAuthority, new FakeOllamaHttpHandler.TargetBehavior
+        {
+            Responses = { ["GET /models"] = "401 {\"error\":\"unauthorized\"}" }
+        });
+        var second = await fleet.Service.GetTagsFleetAsync(null);
+        Assert.Contains("openai/gpt-4o", second.Select(m => m?["name"]?.GetValue<string>())); // stale slot
+        Assert.Equal(0.5, discovery.TryGet("Provider", "openai/gpt-4o")!.InputPricePerMillion); // retained
+
+        // A later successful fetch with a re-priced model overwrites the entry.
+        var rePriced = OpenRouterModelsBody.Replace("\"prompt\": \"0.0000005\"", "\"prompt\": \"0.0000010\"");
+        _handler.ForAuthority(ProviderAuthority, new FakeOllamaHttpHandler.TargetBehavior
+        {
+            Responses = { ["GET /models"] = rePriced }
+        });
+        await fleet.Service.GetTagsFleetAsync(null);
+        Assert.Equal(1.0, discovery.TryGet("Provider", "openai/gpt-4o")!.InputPricePerMillion); // upserted
+        // A model absent from the newer response keeps its last recorded rates.
+        Assert.Equal(0.0, discovery.TryGet("Provider", "free-model")!.InputPricePerMillion);
+    }
+
+    [Fact]
+    public async Task MixedFleet_GetTagsFleet_RosterOnlyFallback_RecordsNothing()
+    {
+        // A provider that is down from the start (roster-only catalog fallback) must record
+        // NOTHING — the fallback branches never touch the discovery store.
+        SeedTags(DesktopAuthority, ("llama3", 100));
+        _handler.ForAuthority(ProviderAuthority, new FakeOllamaHttpHandler.TargetBehavior
+        {
+            Responses = { ["GET /models"] = "401 {\"error\":\"unauthorized\"}" }
+        });
+        var discovery = new ModelPricingDiscoveryService();
+        var fleet = CreateMixedFleet([("gpt-4o", 98_304, "none")], discovery: discovery);
+
+        var merged = await fleet.Service.GetTagsFleetAsync(null);
+
+        Assert.Contains("gpt-4o", merged.Select(m => m?["name"]?.GetValue<string>())); // roster serves
+        Assert.Empty(discovery.TargetsWithPricing);
+        Assert.Null(discovery.TryGet("Provider", "gpt-4o"));
+    }
+
+    [Fact]
+    public async Task MixedFleet_GetV1Models_OpenRouterPricing_PassedThroughVerbatim_AndDiscovered()
+    {
+        // D5: the merged OpenAI-shape endpoint passes the provider payload VERBATIM (the
+        // pricing object is already visible there), and the /v1/models hook records the same
+        // discovered rates.
+        SeedTags(DesktopAuthority, ("llama3", 100));
+        _handler.ForAuthority(DesktopAuthority, new FakeOllamaHttpHandler.TargetBehavior
+        {
+            Responses =
+            {
+                ["GET /v1/models"] = """{"object":"list","data":[{"id":"llama3","object":"model","created":5,"owned_by":"desktop"}]}""",
+                ["GET /api/tags"] = """{"models":[{"name":"llama3"}]}"""
+            }
+        });
+        _handler.ForAuthority(ProviderAuthority, new FakeOllamaHttpHandler.TargetBehavior
+        {
+            Responses = { ["GET /models"] = OpenRouterModelsBody }
+        });
+        var discovery = new ModelPricingDiscoveryService();
+        var fleet = CreateMixedFleet([], discovery: discovery);
+
+        var merged = await fleet.Service.GetOpenAIModelsFleetAsync(null);
+
+        // Verbatim pass-through: the provider's pricing object is untouched on the wire.
+        var gpt = merged.Single(m => m?["id"]?.GetValue<string>() == "openai/gpt-4o")!;
+        Assert.Equal("0.0000005", gpt["pricing"]!["prompt"]?.GetValue<string>());
+        Assert.Equal("0.000000125", gpt["pricing"]!["input_cache_read"]?.GetValue<string>());
+        Assert.Equal("null", gpt["pricing"]!["image"]?.GetValue<string>()); // unknown props verbatim too
+
+        // And the hook recorded the converted per-1M rates.
+        Assert.Equal(0.5, discovery.TryGet("Provider", "openai/gpt-4o")!.InputPricePerMillion);
+        Assert.Equal(0.125, discovery.TryGet("Provider", "openai/gpt-4o")!.CachedInputPricePerMillion);
+        Assert.Equal(1.5, discovery.TryGet("Provider", "openai/gpt-4o")!.OutputPricePerMillion);
     }
 }

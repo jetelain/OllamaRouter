@@ -297,6 +297,11 @@ public static class OllamaRouterServiceCollectionExtensions
         // pattern above (IHostEnvironment.ContentRootPath → AppContext.BaseDirectory fallback),
         // so a bare test host without a host environment still resolves (embedded + config
         // sources only). The embedded baseline requires no external network access.
+        // Task #177: the OpenAI-compatible /models pricing discovery store (in-memory,
+        // upsert-only, never-clear) feeds the target-scoped ResolveModel(target, model)
+        // cascade; populated as a side effect of the fleet aggregation's existing /models
+        // harvests. Registered BEFORE the pricing service so the factory below can resolve it.
+        services.AddSingleton<IModelPricingDiscoveryService, ModelPricingDiscoveryService>();
         services.AddSingleton<IModelPricingService>(sp =>
         {
             var environment = sp.GetService<IHostEnvironment>();
@@ -306,7 +311,8 @@ public static class OllamaRouterServiceCollectionExtensions
             return new ModelPricingService(
                 sp.GetRequiredService<IOptionsMonitor<OllamaRouterOptions>>(),
                 Path.Combine(contentRoot, "config", "ollama-cloud-pricing.json"),
-                sp.GetService<ILoggerFactory>()?.CreateLogger<ModelPricingService>());
+                sp.GetService<ILoggerFactory>()?.CreateLogger<ModelPricingService>(),
+                sp.GetRequiredService<IModelPricingDiscoveryService>());
         });
 
         // Effective fleet targets plus the Cloud pseudo-target; used by the availability and statistics

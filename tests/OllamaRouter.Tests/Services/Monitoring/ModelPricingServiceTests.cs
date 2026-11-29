@@ -1,3 +1,4 @@
+using System.Text.Json.Nodes;
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Logging.Abstractions;
 using OllamaRouter.Options;
@@ -49,13 +50,15 @@ public class ModelPricingServiceTests : IDisposable
     private static ModelPricingService Service(
         OllamaRouterOptions options,
         string? externalPath,
-        CapturingLogger? logger = null)
+        CapturingLogger? logger = null,
+        IModelPricingDiscoveryService? discovery = null)
     {
         ILogger<ModelPricingService>? log = logger;
         return new ModelPricingService(
             new TestOptionsMonitor<OllamaRouterOptions>(options),
             externalPath,
-            log ?? NullLogger<ModelPricingService>.Instance);
+            log ?? NullLogger<ModelPricingService>.Instance,
+            discovery);
     }
 
     private void WriteExternal(string json) => File.WriteAllText(_externalPath, json);
@@ -594,6 +597,226 @@ public class ModelPricingServiceTests : IDisposable
         Assert.Equal(0.0, rates.Input);
         Assert.Equal(0.0, rates.Cached);
         Assert.Equal(0.0, rates.Output);
+    }
+
+    // ------------------------------------------------------------------
+    //  Task #177: target-scoped resolution (config target:model > config model >
+    //  discovered > external > embedded > global, per-field)
+    // ------------------------------------------------------------------
+
+    /// <summary>
+    /// Records the canonical OpenRouter-style rates for (target, "beam") — beam is ALSO in
+    /// the embedded table (input 0.125 / cached 0.015 / output 0.4), so discovered-vs-embedded
+    /// precedence is observable on the same model.
+    /// </summary>
+    private static IModelPricingDiscoveryService DiscoveryWithBeam(string target = "openrouter")
+    {
+        var svc = new ModelPricingDiscoveryService();
+        svc.RecordModels(target, (JsonArray)JsonNode.Parse("""
+            [ {"id": "beam", "pricing": {"prompt": "0.0000015", "completion": "0.0000030", "input_cache_read": "0.00000075"}} ]
+            """)!);
+        return svc;
+    }
+
+    [Fact]
+    public void ResolveModel_TargetScoped_ConfigTargetModelKey_WinsOverEverything()
+    {
+        // AC6: Pricing:Models["target:model"] beats config model > discovered > external >
+        // embedded > global — per field. config "openrouter:beam" input = 11.1.
+        WriteExternal(ExternalBeam); // external beam input = 8.8
+        var options = new OllamaRouterOptions
+        {
+            Pricing = new PricingOptions
+            {
+                PromptPricePerMillion = 7.7,
+                Models = new Dictionary<string, ModelPricingOptions>
+                {
+                    ["beam"] = new ModelPricingOptions { InputPricePerMillion = 9.9 },
+                    ["openrouter:beam"] = new ModelPricingOptions { InputPricePerMillion = 11.1 }
+                }
+            }
+        };
+
+        var svc = Service(options, _externalPath, discovery: DiscoveryWithBeam()); // discovered input = 1.5
+        var rates = svc.ResolveModel("openrouter", "beam");
+
+        Assert.Equal(11.1, rates.Input);
+    }
+
+    [Fact]
+    public void ResolveModel_TargetScoped_NoTargetKey_ConfigModelKeyWinsOverDiscovered()
+    {
+        // AC6: config Pricing:Models[model] beats discovered for the same field.
+        var options = new OllamaRouterOptions
+        {
+            Pricing = new PricingOptions
+            {
+                Models = new Dictionary<string, ModelPricingOptions>
+                {
+                    ["beam"] = new ModelPricingOptions { InputPricePerMillion = 9.9 }
+                }
+            }
+        };
+
+        var svc = Service(options, externalPath: null, discovery: DiscoveryWithBeam()); // discovered input = 1.5
+
+        Assert.Equal(9.9, svc.ResolveModel("openrouter", "beam").Input);
+    }
+
+    [Fact]
+    public void ResolveModel_TargetScoped_NoConfig_DiscoveredWinsOverExternalAndEmbedded()
+    {
+        // AC6: with no config overrides, the discovered (1.5, 0.75, 3.0) beats external
+        // (8.8, -, -) and embedded (0.125, 0.015, 0.4) for every field.
+        WriteExternal(ExternalBeam);
+        var options = new OllamaRouterOptions { Pricing = new PricingOptions { PromptPricePerMillion = 7.7 } };
+
+        var svc = Service(options, _externalPath, discovery: DiscoveryWithBeam());
+        var rates = svc.ResolveModel("openrouter", "beam");
+
+        Assert.Equal(1.5, rates.Input);
+        Assert.Equal(0.75, rates.Cached);
+        Assert.Equal(3.0, rates.Output);
+    }
+
+    [Fact]
+    public void ResolveModel_TargetScoped_NoDiscoveredEntry_FallsToExternalThenEmbedded()
+    {
+        // AC6/AC5: the target was recorded but has NO entry for this model → external wins
+        // (8.8); with no external → embedded (0.125).
+        WriteExternal(ExternalBeam);
+        var options = new OllamaRouterOptions { Pricing = new PricingOptions { PromptPricePerMillion = 7.7 } };
+        var emptyDiscovery = new ModelPricingDiscoveryService(); // nothing recorded
+
+        Assert.Equal(8.8, Service(options, _externalPath, discovery: emptyDiscovery).ResolveModel("openrouter", "beam").Input);
+        Assert.Equal(0.125, Service(options, externalPath: null, discovery: emptyDiscovery).ResolveModel("openrouter", "beam").Input);
+    }
+
+    [Fact]
+    public void ResolveModel_TargetScoped_PartialTargetConfig_OtherFieldsGoToLowerSources()
+    {
+        // AC6: a target:model override of ONLY input leaves cached + output to the lower
+        // sources — here the discovered entry (input 1.5 is overridden; cached 0.75 +
+        // output 3.0 apply).
+        var options = new OllamaRouterOptions
+        {
+            Pricing = new PricingOptions
+            {
+                PromptPricePerMillion = 7.7,
+                Models = new Dictionary<string, ModelPricingOptions>
+                {
+                    ["openrouter:beam"] = new ModelPricingOptions { InputPricePerMillion = 11.1 }
+                }
+            }
+        };
+
+        var svc = Service(options, externalPath: null, discovery: DiscoveryWithBeam());
+        var rates = svc.ResolveModel("openrouter", "beam");
+
+        Assert.Equal(11.1, rates.Input); // config target:model
+        Assert.Equal(0.75, rates.Cached); // discovered (config cached null)
+        Assert.Equal(3.0, rates.Output);  // discovered (config output null)
+    }
+
+    [Fact]
+    public void ResolveModel_TargetScoped_TargetNameNull_TargetSourcesNotConsulted()
+    {
+        // Both the "target:model" config key and the discovered entry exist, but a null
+        // targetName must ignore BOTH (the #176 cascade is unchanged): embedded beam wins.
+        var options = new OllamaRouterOptions
+        {
+            Pricing = new PricingOptions
+            {
+                Models = new Dictionary<string, ModelPricingOptions>
+                {
+                    ["openrouter:beam"] = new ModelPricingOptions { InputPricePerMillion = 11.1 }
+                }
+            }
+        };
+
+        var svc = Service(options, externalPath: null, discovery: DiscoveryWithBeam());
+
+        Assert.Equal(0.125, svc.ResolveModel(null, "beam").Input);   // 2-arg, null target
+        Assert.Equal(0.125, svc.ResolveModel("beam").Input);        // 1-arg delegation
+    }
+
+    [Fact]
+    public void ResolveModel_Delegation_1ArgIsByteIdenticalWithDiscoveryPresent()
+    {
+        // AC8: with discovery + target config keys present, the 1-arg overload must produce
+        // exactly the same (Input, Cached, Output) as the 2-arg call with a null target —
+        // for models with AND without discovered entries.
+        var options = new OllamaRouterOptions { Pricing = new PricingOptions { PricePerMillion = 2.5 } };
+        var svc = Service(options, externalPath: null, discovery: DiscoveryWithBeam());
+
+        var oneArg = svc.ResolveModel("beam");
+        var twoArg = svc.ResolveModel(null, "beam");
+        Assert.Equal(oneArg, twoArg);
+
+        // A model with NO discovered entry resolves identically through both overloads.
+        var plain = svc.ResolveModel("zzz-unknown");
+        Assert.Equal(plain, svc.ResolveModel(null, "zzz-unknown"));
+        Assert.Equal(2.5, plain.Input);
+    }
+
+    [Fact]
+    public void ResolveModel_TargetScoped_OllamaTargetName_NoDiscoveredEntries_FallsThrough()
+    {
+        // An Ollama target name has no discovered entries (discovery records only non-Ollama
+        // /models harvests) and no config keys → the unchanged #176 cascade applies.
+        var discovery = DiscoveryWithBeam();
+        var svc = Service(new OllamaRouterOptions(), externalPath: null, discovery: discovery);
+
+        var rates = svc.ResolveModel("Desktop", "beam");
+        Assert.Equal(0.125, rates.Input);   // embedded
+        Assert.Equal(0.015, rates.Cached);  // embedded
+        Assert.Equal(0.4, rates.Output);    // embedded
+        Assert.Null(discovery.TryGet("Desktop", "beam")); // nothing recorded for the Ollama target
+    }
+
+    [Fact]
+    public void ResolveModel_TargetScoped_TargetName_CaseInsensitiveAndTrimmed()
+    {
+        // The target is recorded as "OpenRouter" and the config key normalized as
+        // "OPENROUTER:beam"; a padded, differently-cased target name resolves both sources.
+        WriteExternal(ExternalBeam); // external beam input = 8.8 (the discovered-free check)
+        var options = new OllamaRouterOptions
+        {
+            Pricing = new PricingOptions
+            {
+                Models = new Dictionary<string, ModelPricingOptions>
+                {
+                    ["OPENROUTER:beam"] = new ModelPricingOptions { OutputPricePerMillion = 42.0 }
+                }
+            }
+        };
+        options.Normalize(); // whole-key normalization as the options binder would do
+
+        var svc = Service(options, _externalPath, discovery: DiscoveryWithBeam("OpenRouter"));
+        var rates = svc.ResolveModel(" openrouter ", "beam");
+
+        Assert.Equal(42.0, rates.Output);  // config "openrouter:beam" (case-insensitive)
+        Assert.Equal(1.5, rates.Input);    // discovered ("OpenRouter" table, case-insensitive)
+        Assert.Equal(0.75, rates.Cached);  // discovered
+    }
+
+    [Fact]
+    public void ResolveModel_TargetScoped_DiscoveredCachedFallsBackToResolvedInput()
+    {
+        // A discovered entry with only an input rate: the cached field falls back through
+        // (no external / embedded entry for this unlisted model) to the resolved INPUT,
+        // mirroring the #176 semantics.
+        var svc = new ModelPricingDiscoveryService();
+        svc.RecordModels("provider", (JsonArray)JsonNode.Parse("""
+            [ {"id": "free-model", "pricing": {"prompt": "0.0000015"}} ]
+            """)!);
+        var service = Service(new OllamaRouterOptions(), externalPath: null, discovery: svc);
+
+        var rates = service.ResolveModel("provider", "free-model");
+
+        Assert.Equal(1.5, rates.Input);
+        Assert.Equal(1.5, rates.Cached); // unresolved cached values cached tokens at the input rate
+        Assert.Equal(0.0, rates.Output); // every source null → global fallback (unset = 0)
     }
 
     // ------------------------------------------------------------------

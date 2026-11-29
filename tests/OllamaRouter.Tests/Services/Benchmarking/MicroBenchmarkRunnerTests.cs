@@ -1935,8 +1935,14 @@ public sealed class MicroBenchmarkRunnerTests : IDisposable
         }
 
         await WaitUntilAsync(
-            () => runner.GetAllResults().FirstOrDefault() is { } r && r.Status != BenchmarkRunStatus.Running,
-            "the terminal state");
+            // The terminal in-memory state is set BEFORE the runner thread writes
+            // benchmarks.json (PersistStateSafe runs after the state write), so the wait must
+            // cover the FULL transaction — terminal state AND the persisted "Cancelled" row —
+            // or the final unguarded File.ReadAllText below can race the write under
+            // full-suite parallel load (flake observed 2026-11-29).
+            () => runner.GetAllResults().FirstOrDefault() is { } r && r.Status != BenchmarkRunStatus.Running &&
+                  File.Exists(statePath) && File.ReadAllText(statePath).Contains("\"Cancelled\""),
+            "the terminal state and its persisted benchmarks.json");
 
         var result = runner.GetAllResults().Single();
         Assert.Equal(BenchmarkRunStatus.Cancelled, result.Status);

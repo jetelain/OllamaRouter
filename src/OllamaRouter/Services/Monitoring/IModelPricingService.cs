@@ -21,9 +21,13 @@ public sealed record ModelPricingRates(double Input, double Cached, double Outpu
 /// resolves to its own rates from the embedded baseline table, overridable by an external file
 /// and <c>Pricing:Models</c>, with a global <c>PricingOptions</c> fallback for unpriced models.
 /// <para>
-/// The service is target-agnostic by design: the per-model cloud rates are identical regardless
-/// of which target serves the request (local execution costs electricity, not tokens; the
-/// "cloud value" of model M's tokens is M's cloud price).
+/// The single-argument resolution is target-agnostic by design: the per-model cloud rates are
+/// identical regardless of which target serves the request (local execution costs electricity,
+/// not tokens; the "cloud value" of model M's tokens is M's cloud price). The
+/// <see cref="ResolveModel(string?, string?)"/> overload (task #177) ADDITIONALLY consults the
+/// provider-reported pricing discovered from the named OpenAI-compatible target's live
+/// <c>/models</c> endpoint (see <see cref="IModelPricingDiscoveryService"/>) — for that target
+/// the provider's own rates are the correct provider prices.
 /// </para>
 /// </summary>
 public interface IModelPricingService
@@ -32,9 +36,31 @@ public interface IModelPricingService
     /// Resolves the (Input, Cached, Output) per-1M-token USD rates for <paramref name="modelName"/>
     /// (normalized: <c>:cloud</c> / <c>-cloud</c> suffixes stripped case-insensitively, other tags
     /// like <c>gpt-oss:20b</c> preserved; <c>null</c> / whitespace / unpriced → the global
-    /// <c>PricingOptions</c> fallback rates). Never throws.
+    /// <c>PricingOptions</c> fallback rates). Target-agnostic (delegates to
+    /// <see cref="ResolveModel(string?, string?)"/> with a null target). Never throws.
     /// </summary>
     ModelPricingRates ResolveModel(string? modelName);
+
+    /// <summary>
+    /// Resolves the (Input, Cached, Output) per-1M-token USD rates for
+    /// <paramref name="modelName"/> on <paramref name="targetName"/> (task #177) through the
+    /// EXTENDED per-field precedence cascade (each field independently; a <c>null</c> field in a
+    /// source means "not overridden" for that field):
+    /// <c>PricingOptions.Models["{targetName}:{model}"]</c> &gt;
+    /// <c>PricingOptions.Models[model]</c> &gt; discovered pricing for (target, model) from the
+    /// target's live <c>/models</c> endpoint &gt; external
+    /// <c>config/ollama-cloud-pricing.json</c> &gt; embedded
+    /// <c>Resources/ollama-cloud-pricing.json</c> &gt; global <c>PricingOptions</c> fallback.
+    /// <para>
+    /// <paramref name="targetName"/> is trimmed and matched case-insensitively; when it is
+    /// <c>null</c> / blank the cascade is exactly the target-agnostic
+    /// <see cref="ResolveModel(string?)"/> cascade (the <c>target:model</c> config keys and the
+    /// discovered source are simply not consulted). A target with no discovered entries (e.g.
+    /// an Ollama target, or a provider whose <c>/models</c> omits <c>pricing</c>) falls through
+    /// to the unchanged lower sources. Never throws.
+    /// </para>
+    /// </summary>
+    ModelPricingRates ResolveModel(string? targetName, string? modelName);
 
     /// <summary>
     /// Resolves the "cloud value" baseline rates from <c>CloudOverflow.DefaultModel</c> (the
