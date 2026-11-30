@@ -146,6 +146,8 @@ public class RecommendationEngineTests
         Assert.Null(server.BaselineContext);                 // dense: no baseline bucket
         Assert.Equal(22.5, server.TokensPerSecond);          // tps of the 262 144 row
         Assert.Equal(98_304, server.VramMB);
+        // Task #181: the dense per-node alias = the ceiling-row context (262 144 → 256k).
+        Assert.Equal("jetelain/Qwen3.8-27B:latest-256k", server.Alias);
     }
 
     [Fact]
@@ -170,6 +172,43 @@ public class RecommendationEngineTests
         Assert.Equal(262_144, node.ContextCeiling);      // the model's native context (single extensible bucket)
         Assert.Equal(131_072, node.BaselineContext);     // largest viable row, ≥ floor by construction
         Assert.Equal(38.0, node.TokensPerSecond);
+        // Task #181: the MoE per-node alias = the BASELINE context (131 072 → 128k), NOT the
+        // 262 144 native ceiling (the native length is deliberately not pinned).
+        Assert.Equal("jetelain/Flint:q4-128k", node.Alias);
+    }
+
+    [Fact]
+    public void Generate_DenseMultiNodeWinner_PerNodeAliasesDiffer_RoleAliasIsMostCapableNode()
+    {
+        // Task #181: a dense model eligible on BOTH nodes with DIFFERENT ceilings (Desktop
+        // 131 072, Aiserver 262 144) → the per-node aliases differ (-128k / -256k) while the
+        // ROLE alias is the most-capable node's alias (-256k), so it always exists on at
+        // least one target after the wizard run.
+        var denseCatalog = new[]
+        {
+            CandidateModelCatalogOptions.DefaultModels.First(m => m.Name == "jetelain/Qwen3.8-27B:latest")
+        };
+        var results = new List<BenchmarkTargetResult>
+        {
+            new(Desktop, BenchmarkRunStatus.Succeeded, FixedStamp, FixedStamp,
+            [
+                Row("jetelain/Qwen3.8-27B:latest", 131_072, 40.0)
+            ]),
+            new(AiServer, BenchmarkRunStatus.Succeeded, FixedStamp, FixedStamp,
+            [
+                Row("jetelain/Qwen3.8-27B:latest", 262_144, 22.5)
+            ])
+        };
+
+        var matrix = new RecommendationEngine().Generate(results, denseCatalog, generatedAt: FixedStamp);
+
+        var role = matrix.Roles["senior_developer"];
+        Assert.Equal("jetelain/Qwen3.8-27B:latest", role.Model);
+        Assert.Equal(262_144, role.RecommendedContextWindow);
+        Assert.Equal("jetelain/Qwen3.8-27B:latest-256k", role.Alias);   // max-ceiling node alias
+        var byTarget = role.Nodes.ToDictionary(n => n.Target, StringComparer.Ordinal);
+        Assert.Equal("jetelain/Qwen3.8-27B:latest-128k", byTarget[Desktop].Alias);
+        Assert.Equal("jetelain/Qwen3.8-27B:latest-256k", byTarget[AiServer].Alias);
     }
 
     [Fact]
@@ -188,16 +227,23 @@ public class RecommendationEngineTests
         Assert.Equal("jetelain/Qwen3.6-35B-A3B:q4", matrix.Roles["basic"].Model);
         Assert.Equal(262_144, matrix.Roles["basic"].RecommendedContextWindow);
         Assert.Equal([Desktop, AiServer], matrix.Roles["basic"].Nodes.Select(n => n.Target).ToList());
+        // Task #181: role-level aliases — basic (MoE winner) = the max baseline alias
+        // (131 072 → 128k on both nodes, identical per-node aliases).
+        Assert.Equal("jetelain/Qwen3.6-35B-A3B:q4-128k", matrix.Roles["basic"].Alias);
+        Assert.All(matrix.Roles["basic"].Nodes, n => Assert.Equal("jetelain/Qwen3.6-35B-A3B:q4-128k", n.Alias));
 
         Assert.Equal("jetelain/Flint:q4", matrix.Roles["junior_developer"].Model);
         Assert.Equal(262_144, matrix.Roles["junior_developer"].RecommendedContextWindow);
         Assert.Equal([AiServer], matrix.Roles["junior_developer"].Nodes.Select(n => n.Target).ToList());
+        Assert.Equal("jetelain/Flint:q4-128k", matrix.Roles["junior_developer"].Alias);
 
         foreach (var alias in new[] { "agentic_chat", "software_architect", "senior_developer" })
         {
             Assert.Equal("jetelain/Qwen3.8-27B:latest", matrix.Roles[alias].Model);
             Assert.Equal(262_144, matrix.Roles[alias].RecommendedContextWindow);
             Assert.Equal([AiServer], matrix.Roles[alias].Nodes.Select(n => n.Target).ToList());
+            // The dense expert winner's role alias = its (single) ceiling-row context.
+            Assert.Equal("jetelain/Qwen3.8-27B:latest-256k", matrix.Roles[alias].Alias);
         }
 
         // The Models index covers exactly the three winners.
@@ -710,17 +756,18 @@ public class RecommendationEngineTests
             ["senior_developer"] = new RoleRecommendation(
                 "senior_developer", "qwen3.8:27b", 262_144, "desc",
                 [
-                    new NodeRoleProfile(Desktop, 49_152, null, 33.0, 16_384),
-                    new NodeRoleProfile(AiServer, 262_144, null, 22.5, 98_304)
-                ])
+                    new NodeRoleProfile(Desktop, 49_152, null, 33.0, 16_384, "qwen3.8:27b-48k"),
+                    new NodeRoleProfile(AiServer, 262_144, null, 22.5, 98_304, "qwen3.8:27b-256k")
+                ],
+                Alias: "qwen3.8:27b-256k")
         },
         new Dictionary<string, ModelNodeProfile>(StringComparer.OrdinalIgnoreCase)
         {
             ["qwen3.8:27b"] = new ModelNodeProfile(
                 "qwen3.8:27b", "Dense", 131_072, "q4",
                 [
-                    new NodeRoleProfile(Desktop, 49_152, null, 33.0, 16_384),
-                    new NodeRoleProfile(AiServer, 262_144, null, 22.5, 98_304)
+                    new NodeRoleProfile(Desktop, 49_152, null, 33.0, 16_384, "qwen3.8:27b-48k"),
+                    new NodeRoleProfile(AiServer, 262_144, null, 22.5, 98_304, "qwen3.8:27b-256k")
                 ])
         });
 
@@ -842,6 +889,9 @@ public class RecommendationEngineTests
                 Assert.Equal(role.Nodes[i].BaselineContext, parsed.Nodes[i].BaselineContext);
                 Assert.Equal(role.Nodes[i].TokensPerSecond, parsed.Nodes[i].TokensPerSecond);
                 Assert.Equal(role.Nodes[i].VramMB, parsed.Nodes[i].VramMB);
+                // Task #181: the alias field survives the round-trip (role + per-node).
+                Assert.Equal(role.Alias, parsed.Alias);
+                Assert.Equal(role.Nodes[i].Alias, parsed.Nodes[i].Alias);
             }
         }
 
@@ -854,5 +904,53 @@ public class RecommendationEngineTests
             Assert.Equal(profile.Quantization, parsed.Quantization);
             Assert.Equal(profile.Nodes.Count, parsed.Nodes.Count);
         }
+    }
+
+    [Fact]
+    public void FleetRecommendations_LegacyJsonWithoutAlias_DeserializesWithNullAliases()
+    {
+        // Task #181 (backward compatibility): a pre-existing recommended.json written BEFORE
+        // the alias fields existed (no "alias" properties anywhere, baselineContext omitted)
+        // still loads cleanly through the source-generated context with Alias == null.
+        const string legacyJson =
+            """
+            {
+              "generatedAt": "2026-11-11T12:00:00+00:00",
+              "roles": {
+                "senior_developer": {
+                  "role": "senior_developer",
+                  "model": "qwen3.8:27b",
+                  "recommendedContextWindow": 262144,
+                  "description": "desc",
+                  "nodes": [
+                    { "target": "Desktop", "contextCeiling": 49152, "tokensPerSecond": 33.0, "vramMB": 16384 }
+                  ]
+                }
+              },
+              "models": {
+                "qwen3.8:27b": {
+                  "model": "qwen3.8:27b",
+                  "architecture": "Dense",
+                  "nativeContext": 131072,
+                  "quantization": "q4",
+                  "nodes": [
+                    { "target": "Desktop", "contextCeiling": 49152, "tokensPerSecond": 33.0, "vramMB": 16384 }
+                  ]
+                }
+              }
+            }
+            """;
+
+        var matrix = JsonSerializer.Deserialize(legacyJson, OllamaRouterJsonSerializerContext.Default.FleetRecommendations);
+
+        Assert.NotNull(matrix);
+        Assert.NotNull(matrix!.GeneratedAt);
+        var role = matrix.Roles["senior_developer"];
+        Assert.Equal("qwen3.8:27b", role.Model);
+        Assert.Null(role.Alias);
+        Assert.Null(role.Nodes[0].Alias);
+        Assert.Null(role.Nodes[0].BaselineContext);
+        Assert.Equal(49_152, role.Nodes[0].ContextCeiling);
+        Assert.Null(matrix.Models["qwen3.8:27b"].Nodes[0].Alias);
     }
 }

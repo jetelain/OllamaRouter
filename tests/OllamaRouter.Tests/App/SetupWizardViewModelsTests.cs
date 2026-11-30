@@ -158,6 +158,21 @@ public sealed class SetupWizardViewModelsTests
         Assert.True(holds, $"condition not met after {maxBeats} cooperative yields: {what}");
     }
 
+    /// <summary>
+    /// A SynchronizationContext that runs Post/Send callbacks INLINE on the calling thread
+    /// (task #181): <see cref="Progress{T}"/> captures the ambient context at construction and
+    /// posts its Report callbacks onto it — .NET falls back to the thread pool when there is
+    /// no context, which leaves the delivery order versus the terminal update a race. With an
+    /// inline context the wizard's live progress events (the wizard builds its Progress inside
+    /// the UI-marshaled action, headless → on the test thread) run synchronously in order,
+    /// making the intermediate-state assertions deterministic.
+    /// </summary>
+    private sealed class InlineSynchronizationContext : SynchronizationContext
+    {
+        public override void Post(SendOrPostCallback d, object? state) => d(state);
+        public override void Send(SendOrPostCallback d, object? state) => d(state);
+    }
+
     private sealed class TempDir : IAsyncDisposable
     {
         public TempDir() => Path = Directory.CreateTempSubdirectory("ollamarouter-wiz-").FullName;
@@ -4102,6 +4117,297 @@ public sealed class SetupWizardViewModelsTests
         Assert.Equal(2, vm.ModelRows.Count);
         Assert.Equal([flint, qwen], vm.ModelRows.Select(m => m.Model).ToArray());
         Assert.All(vm.ModelRows, m => Assert.Equal("MoE", m.Architecture));
+        await vm.DisposeAsync();
+    }
+
+    [Fact]
+    public async Task Step5_GenerateAndApply_CreatesContextAliasesPerTarget()
+    {
+        // Task #181: Generate & Apply creates the context-sized alias for every (model,
+        // target) of the generated matrix — dense context = ceiling (262 144), MoE context =
+        // baseline (131 072, NOT the 262 144 native ceiling).
+        var dense = "jetelain/Qwen3.8-27B:latest";
+        var moe = "jetelain/Flint:q4";
+        var roles = new Dictionary<string, RoleRecommendation>
+        {
+            ["senior_developer"] = new RoleRecommendation(
+                "senior_developer", dense, 262_144, "senior developer",
+                [new NodeRoleProfile("Desktop", 262_144, null, 22.5, 98_304, "jetelain/Qwen3.8-27B:latest-256k")],
+                Alias: "jetelain/Qwen3.8-27B:latest-256k"),
+            ["junior_developer"] = new RoleRecommendation(
+                "junior_developer", moe, 262_144, "junior developer",
+                [
+                    new NodeRoleProfile("Desktop", 262_144, 131_072, 42.0, 98_304, "jetelain/Flint:q4-128k"),
+                    new NodeRoleProfile("Aiserver", 262_144, 131_072, 38.0, 98_304, "jetelain/Flint:q4-128k")
+                ],
+                Alias: "jetelain/Flint:q4-128k"),
+        };
+        var models = new Dictionary<string, ModelNodeProfile>
+        {
+            [dense] = new ModelNodeProfile(
+                dense, "Dense", 262_144, "Q4",
+                [new NodeRoleProfile("Desktop", 262_144, null, 22.5, 98_304, "jetelain/Qwen3.8-27B:latest-256k")]),
+            [moe] = new ModelNodeProfile(
+                moe, "MoE", 262_144, "UD-Q4_K_XL",
+                [
+                    new NodeRoleProfile("Desktop", 262_144, 131_072, 42.0, 98_304, "jetelain/Flint:q4-128k"),
+                    new NodeRoleProfile("Aiserver", 262_144, 131_072, 38.0, 98_304, "jetelain/Flint:q4-128k")
+                ]),
+        };
+        var fake = new FakeRouterApiClient
+        {
+            GenerateResponse = new RouterRecommendationsGeneratedResponse(
+                true, DateTimeOffset.UtcNow, 2, 2, ["Desktop", "Aiserver"],
+                new FleetRecommendations(DateTimeOffset.UtcNow, roles, models))
+        };
+        var vm = new WizardRecommendationsStepViewModel(() => fake);
+        await vm.GenerateAndApplyCommand.ExecuteAsync(CancellationToken.None);
+
+        // Exactly ONE pull per (model, target) — the dense node uses the CEILING context,
+        // the MoE nodes use the BASELINE context (never the 262 144 native ceiling).
+        Assert.Equal(
+            [
+                (dense, "Desktop", 262_144),
+                (moe, "Desktop", 131_072),
+                (moe, "Aiserver", 131_072)
+            ],
+            fake.PullCalls.Select(c => (c.Model, c.Target, c.AliasContext)).ToList());
+
+        // Role rows expose the alias; the node rows show the CREATED alias + terminal text
+        // (the fake's default success computes the alias via ModelPullNaming, matching the
+        // wire seed).
+        var senior = vm.RoleRows.Single(r => r.Role == "senior_developer");
+        Assert.Equal("jetelain/Qwen3.8-27B:latest-256k", senior.Alias);
+        var seniorNode = Assert.Single(senior.Nodes);
+        Assert.Equal("jetelain/Qwen3.8-27B:latest-256k", seniorNode.Alias);
+        Assert.Equal("alias jetelain/Qwen3.8-27B:latest-256k created (ctx 262144)", seniorNode.StatusText);
+        var junior = vm.RoleRows.Single(r => r.Role == "junior_developer");
+        Assert.Equal("jetelain/Flint:q4-128k", junior.Alias);
+        Assert.All(junior.Nodes, n =>
+        {
+            Assert.Equal("jetelain/Flint:q4-128k", n.Alias);
+            Assert.Equal("alias jetelain/Flint:q4-128k created (ctx 131072)", n.StatusText);
+        });
+
+        // Success banner with the created-alias suffix (the applied ceilings are reported too).
+        Assert.False(vm.MessageIsError);
+        Assert.Contains("applied ceilings (Local → 4096)", vm.Message);
+        Assert.Contains("created 3 context alias(es)", vm.Message);
+        await vm.DisposeAsync();
+    }
+
+    [Fact]
+    public async Task Step5_Apply_FetchesLiveMatrixAndCreatesAliases()
+    {
+        // Task #181: the apply response carries only per-target max ceilings, so Apply
+        // re-fetches the just-activated matrix (GET AFTER the apply call) and creates the
+        // aliases from it — the MoE context is the BASELINE 131 072, NOT the 262 144 ceiling.
+        var moe = "jetelain/Flint:q4";
+        var roles = new Dictionary<string, RoleRecommendation>
+        {
+            ["junior_developer"] = new RoleRecommendation(
+                "junior_developer", moe, 262_144, "junior developer",
+                [new NodeRoleProfile("Aiserver", 262_144, 131_072, 38.0, 98_304, "jetelain/Flint:q4-128k")],
+                Alias: "jetelain/Flint:q4-128k"),
+        };
+        var models = new Dictionary<string, ModelNodeProfile>
+        {
+            [moe] = new ModelNodeProfile(
+                moe, "MoE", 262_144, "UD-Q4_K_XL",
+                [new NodeRoleProfile("Aiserver", 262_144, 131_072, 38.0, 98_304, "jetelain/Flint:q4-128k")]),
+        };
+        var fake = new FakeRouterApiClient
+        {
+            Recommendations = new FleetRecommendations(DateTimeOffset.UtcNow, roles, models)
+        };
+        var vm = new WizardRecommendationsStepViewModel(() => fake);
+        // Seed the rows from the live matrix (Apply does NOT rebuild rows — in the wizard the
+        // user has already generated on step entry), so the alias run has rows to update.
+        await vm.RefreshAsync();
+        await vm.ApplyCommand.ExecuteAsync(CancellationToken.None);
+
+        Assert.Equal(
+            [(moe, "Aiserver", 131_072)],
+            fake.PullCalls.Select(c => (c.Model, c.Target, c.AliasContext)).ToList());
+        // The GET happens AFTER the apply (it reads the just-activated matrix).
+        var applyIndex = fake.Calls.IndexOf("ApplyRecommendationsAsync");
+        Assert.True(applyIndex >= 0);
+        Assert.True(fake.Calls.IndexOf("GetRecommendationsAsync", applyIndex + 1) > applyIndex);
+
+        Assert.False(vm.MessageIsError);
+        Assert.Contains("created 1 context alias(es)", vm.Message);
+        var node = Assert.Single(vm.RoleRows.Single(r => r.Role == "junior_developer").Nodes);
+        Assert.Equal("jetelain/Flint:q4-128k", node.Alias);
+        await vm.DisposeAsync();
+    }
+
+    [Fact]
+    public async Task Step5_GenerateAndApply_AliasFailureSurfacesError_KeepsAppliedTargets()
+    {
+        // Task #181: one failing (model, target) does NOT stop the rest (the Install Model
+        // Wizard contract); the partial failure surfaces the error banner while the applied
+        // ceilings stay reported.
+        var dense = "jetelain/Qwen3.8-27B:latest";
+        var roles = new Dictionary<string, RoleRecommendation>
+        {
+            ["senior_developer"] = new RoleRecommendation(
+                "senior_developer", dense, 262_144, "senior developer",
+                [
+                    new NodeRoleProfile("Desktop", 262_144, null, 22.5, 98_304, "jetelain/Qwen3.8-27B:latest-256k"),
+                    new NodeRoleProfile("Aiserver", 262_144, null, 22.0, 98_304, "jetelain/Qwen3.8-27B:latest-256k")
+                ],
+                Alias: "jetelain/Qwen3.8-27B:latest-256k"),
+        };
+        var models = new Dictionary<string, ModelNodeProfile>
+        {
+            [dense] = new ModelNodeProfile(
+                dense, "Dense", 262_144, "Q4",
+                [
+                    new NodeRoleProfile("Desktop", 262_144, null, 22.5, 98_304, "jetelain/Qwen3.8-27B:latest-256k"),
+                    new NodeRoleProfile("Aiserver", 262_144, null, 22.0, 98_304, "jetelain/Qwen3.8-27B:latest-256k")
+                ]),
+        };
+        var fake = new FakeRouterApiClient
+        {
+            GenerateResponse = new RouterRecommendationsGeneratedResponse(
+                true, DateTimeOffset.UtcNow, 1, 1, ["Desktop", "Aiserver"],
+                new FleetRecommendations(DateTimeOffset.UtcNow, roles, models)),
+            PullFailTargets = { "Desktop" },
+            PullFailError = "boom",
+        };
+        var vm = new WizardRecommendationsStepViewModel(() => fake);
+        await vm.GenerateAndApplyCommand.ExecuteAsync(CancellationToken.None);
+
+        // Both pairs were attempted (the failure did not stop the rest)...
+        Assert.Equal(2, fake.PullCalls.Count);
+        // ...the failed pair renders danger on its node rows, the other was still created.
+        var senior = vm.RoleRows.Single(r => r.Role == "senior_developer");
+        var desktopNode = senior.Nodes.Single(n => n.Target == "Desktop");
+        var aiserverNode = senior.Nodes.Single(n => n.Target == "Aiserver");
+        Assert.True(desktopNode.IsErrorState);
+        Assert.Equal("boom", desktopNode.StatusText);
+        Assert.False(aiserverNode.IsErrorState);
+        Assert.Equal("alias jetelain/Qwen3.8-27B:latest-256k created (ctx 262144)", aiserverNode.StatusText);
+
+        // Error banner (the FIRST failure in run order) + the applied ceilings still reported.
+        Assert.True(vm.MessageIsError);
+        Assert.Contains("alias creation failed on 1 target(s): Desktop: boom", vm.Message);
+        Assert.Contains("applied ceilings (Local → 4096)", vm.Message);
+        Assert.NotEmpty(vm.AppliedTargets);
+        await vm.DisposeAsync();
+    }
+
+    [Fact]
+    public async Task Step5_GenerateAndApply_AliasProgress_UpdatesNodeRows()
+    {
+        // Task #181: the live row state mirrors the Install Model Wizard — the row shows the
+        // RUNNING state while the pull is in flight (deterministic via PullDelayMs: the fake
+        // suspends INSIDE the first PullModelAsync, so the rebuild + SetRunning have already
+        // run synchronously when the command task suspends), then the pull-progress and
+        // alias-stage texts, and finally the ACTUAL created alias from the result (distinct
+        // from the wire seed here: "custom-alias").
+        var dense = "jetelain/Qwen3.8-27B:latest";
+        var roles = new Dictionary<string, RoleRecommendation>
+        {
+            ["senior_developer"] = new RoleRecommendation(
+                "senior_developer", dense, 262_144, "senior developer",
+                [new NodeRoleProfile("Desktop", 262_144, null, 22.5, 98_304, "jetelain/Qwen3.8-27B:latest-256k")],
+                Alias: "jetelain/Qwen3.8-27B:latest-256k"),
+        };
+        var models = new Dictionary<string, ModelNodeProfile>
+        {
+            [dense] = new ModelNodeProfile(
+                dense, "Dense", 262_144, "Q4",
+                [new NodeRoleProfile("Desktop", 262_144, null, 22.5, 98_304, "jetelain/Qwen3.8-27B:latest-256k")]),
+        };
+        var fake = new FakeRouterApiClient
+        {
+            GenerateResponse = new RouterRecommendationsGeneratedResponse(
+                true, DateTimeOffset.UtcNow, 1, 1, ["Desktop"],
+                new FleetRecommendations(DateTimeOffset.UtcNow, roles, models)),
+            PullDelayMs = 200,
+            PullResult = new OllamaRouterModelPullResult(true, "Desktop", dense, "custom-alias", 262_144, null, 1_000),
+        };
+        fake.PullProgressEvents.Add(new OllamaRouterModelPullProgress("pull", "pulling", 104_857_600, 41_943_040, null, null));
+        fake.PullProgressEvents.Add(new OllamaRouterModelPullProgress("alias", "started", null, null, "jetelain/Qwen3.8-27B:latest-256k", 262_144));
+        fake.PullProgressEvents.Add(new OllamaRouterModelPullProgress("alias", "created", null, null, "jetelain/Qwen3.8-27B:latest-256k", 262_144));
+        var vm = new WizardRecommendationsStepViewModel(() => fake);
+
+        // Progress<T> captures the AMBIENT SynchronizationContext at construction and posts its
+        // Report callbacks onto it — .NET falls back to the THREAD POOL when there is no
+        // context, which leaves the delivery order versus the terminal update a race. Install
+        // an INLINE context on the test thread: the wizard builds the Progress inside its
+        // UI-marshaled action (headless → runs here), so every Report runs synchronously in
+        // order and the intermediate + terminal sequence is deterministic.
+        var previousContext = SynchronizationContext.Current;
+        SynchronizationContext.SetSynchronizationContext(new InlineSynchronizationContext());
+        try
+        {
+            var commandTask = vm.GenerateAndApplyCommand.ExecuteAsync(CancellationToken.None);
+
+            // Synchronously: generate + rebuild + apply have run; the (single) pull is in
+            // flight (the 200 ms delay gate inside the fake), the row shows the RUNNING state.
+            var node = Assert.Single(vm.RoleRows.Single(r => r.Role == "senior_developer").Nodes);
+            Assert.Equal($"Checking {dense}…", node.StatusText);
+            Assert.True(node.HasProgress);
+            Assert.True(node.ProgressIndeterminate);
+            Assert.Equal("jetelain/Qwen3.8-27B:latest-256k", node.Alias); // the wire seed so far
+
+            var observed = new List<string>();
+            node.PropertyChanged += (_, e) =>
+            {
+                if (e.PropertyName == nameof(RecommendationNodeRow.StatusText))
+                {
+                    observed.Add(node.StatusText ?? string.Empty);
+                }
+            };
+
+            await commandTask;
+
+            // The intermediate + terminal sequence in the fake's event order.
+            Assert.Equal(
+                [
+                    $"Downloading {dense}: pulling — 40 MB / 100 MB (40%)",
+                    "creating alias jetelain/Qwen3.8-27B:latest-256k (ctx 262144)…",
+                    "alias jetelain/Qwen3.8-27B:latest-256k created (ctx 262144)",
+                    "alias custom-alias created (ctx 262144)"
+                ],
+                observed);
+            // Terminal row state: the ACTUAL created alias (result.Alias) replaces the wire seed.
+            Assert.Equal("custom-alias", node.Alias);
+            Assert.False(node.HasProgress);
+            Assert.False(node.IsErrorState);
+            Assert.False(vm.MessageIsError);
+        }
+        finally
+        {
+            SynchronizationContext.SetSynchronizationContext(previousContext);
+        }
+
+        await vm.DisposeAsync();
+    }
+
+    [Fact]
+    public async Task Step5_EmptyMatrix_GenerateAndApply_MakesNoPullCalls()
+    {
+        // Task #181: an empty matrix (no roles, no models) → the alias run has nothing to do
+        // (zero pulls) and the banner carries no created-alias segment.
+        var fake = new FakeRouterApiClient
+        {
+            GenerateResponse = new RouterRecommendationsGeneratedResponse(
+                true, DateTimeOffset.UtcNow, 0, 0, [],
+                new FleetRecommendations(
+                    DateTimeOffset.UtcNow,
+                    new Dictionary<string, RoleRecommendation>(),
+                    new Dictionary<string, ModelNodeProfile>()))
+        };
+        var vm = new WizardRecommendationsStepViewModel(() => fake);
+        await vm.GenerateAndApplyCommand.ExecuteAsync(CancellationToken.None);
+
+        Assert.Empty(fake.PullCalls);
+        Assert.False(vm.MessageIsError);
+        Assert.DoesNotContain("created", vm.Message);
+        Assert.Empty(vm.ModelRows);
         await vm.DisposeAsync();
     }
 

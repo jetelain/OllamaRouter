@@ -1,3 +1,4 @@
+using OllamaRouter.Endpoints.RouterApi.Models;
 using OllamaRouter.Options;
 using OllamaRouter.Services.Benchmarking;
 using OllamaRouter.Services.Hardware;
@@ -47,6 +48,16 @@ namespace OllamaRouter.Services.Recommendations;
 /// <item><b>Models index:</b> one <see cref="ModelNodeProfile"/> per distinct native model
 /// that won at least one role (union node rows, catalog declaration order). A role with no
 /// eligible candidate anywhere is ABSENT from <see cref="FleetRecommendations.Roles"/>.</item>
+/// <item><b>Context aliases (task #181):</b> every <see cref="NodeRoleProfile"/> carries the
+/// alias name the Setup Wizard creates on that target, computed with the shared
+/// <see cref="ModelPullNaming.TryComputeAliasName"/> rules (the same source of truth the
+/// server's <c>POST /api/router/models/pull</c> endpoint uses): the per-node alias context
+/// is <c>BaselineContext ?? ContextCeiling</c> — the largest viable row for dense models
+/// (their ceiling) and for MoE models (their baseline; the native <c>ContextCeiling</c> is
+/// deliberately NOT pinned). The <see cref="RoleRecommendation.Alias"/> is the alias of the
+/// role's MOST CAPABLE winning node (max of that expression across the winner's nodes), so
+/// it equals an alias actually created on at least one target. Null (JSON-omitted) when the
+/// name cannot be computed.</item>
 /// </list>
 /// </summary>
 public sealed class RecommendationEngine : IRecommendationEngine
@@ -113,12 +124,23 @@ public sealed class RecommendationEngine : IRecommendationEngine
                 }
 
                 var isMoe = string.Equals(model.Architecture, "MoE", StringComparison.OrdinalIgnoreCase);
+                // Task #181: the per-node alias context = the largest viable row's NumCtx.
+                // That equals profile.BaselineContext ?? profile.ContextCeiling in BOTH the
+                // dense branch (its ceiling) and the MoE branch (its baseline; the native
+                // ContextCeiling is deliberately NOT pinned), so no Architecture check is
+                // needed — hoisted because a record initializer cannot reference its own
+                // target expression.
+                var nodeAliasContext = ceilingRow.NumCtx;
                 var profile = new NodeRoleProfile(
                     Target: target,
-                    ContextCeiling: isMoe ? model.NativeContext : ceilingRow.NumCtx,
-                    BaselineContext: isMoe ? ceilingRow.NumCtx : null,
+                    ContextCeiling: isMoe ? model.NativeContext : nodeAliasContext,
+                    BaselineContext: isMoe ? nodeAliasContext : null,
                     TokensPerSecond: ceilingRow.DecodeTokensPerSecond,
-                    VramMB: vramMB);
+                    VramMB: vramMB,
+                    // The context-sized alias the Setup Wizard creates on this target.
+                    Alias: ModelPullNaming.TryComputeAliasName(model.Name, nodeAliasContext, out var nodeAlias)
+                        ? nodeAlias
+                        : null);
 
                 if (!modelNodes.TryGetValue(model.Name, out var nodes))
                 {
@@ -185,12 +207,20 @@ public sealed class RecommendationEngine : IRecommendationEngine
                 continue; // No eligible candidate anywhere → role absent from the matrix.
             }
 
+            // Task #181: the role-level alias is the alias of the most capable winning node
+            // (dense ⇒ the max ceiling, i.e. RecommendedContextWindow; MoE ⇒ the max
+            // baseline) — it always exists on at least one target after the wizard run.
+            var roleAliasContext = winnerNodes.Max(n => n.BaselineContext ?? n.ContextCeiling);
+            var roleAlias = ModelPullNaming.TryComputeAliasName(winner.Name, roleAliasContext, out var computedRoleAlias)
+                ? computedRoleAlias
+                : null;
             roles[RoleAlias.ToAlias(usageRole)] = new RoleRecommendation(
                 Role: RoleAlias.ToAlias(usageRole),
                 Model: winner.Name,
                 RecommendedContextWindow: winnerNodes.Max(n => n.ContextCeiling),
                 Description: RoleDescription(usageRole),
-                Nodes: winnerNodes);
+                Nodes: winnerNodes,
+                Alias: roleAlias);
 
             // Models index: catalog declaration order (first role win registers the model).
             if (!models.ContainsKey(winner.Name))

@@ -233,11 +233,15 @@ public sealed class RouterRecommendationEndpointsTests : IDisposable
         {
             Assert.Equal("jetelain/Qwen3.6-35B-A3B:q4", roles[alias]?["model"]?.GetValue<string>());
             Assert.Equal(262_144, roles[alias]?["recommendedContextWindow"]!.GetValue<int>());
+            // Task #181: role-level alias = the most capable node's alias (MoE baseline 131 072 → 128k).
+            Assert.Equal("jetelain/Qwen3.6-35B-A3B:q4-128k", roles[alias]?["alias"]?.GetValue<string>());
         }
         foreach (var alias in new[] { "agentic_chat", "software_architect", "senior_developer" })
         {
             Assert.Equal("jetelain/Qwen3.8-27B:latest", roles[alias]?["model"]?.GetValue<string>());
             Assert.Equal(262_144, roles[alias]?["recommendedContextWindow"]!.GetValue<int>());
+            // Task #181: dense winner → the ceiling-row context alias (262 144 → 256k).
+            Assert.Equal("jetelain/Qwen3.8-27B:latest-256k", roles[alias]?["alias"]?.GetValue<string>());
         }
 
         // MoE node shape for the basic/junior winner: ceiling = NativeContext (262 144),
@@ -252,6 +256,9 @@ public sealed class RouterRecommendationEndpointsTests : IDisposable
         Assert.Equal(262_144, basicNodes[1]?["contextCeiling"]!.GetValue<int>());
         Assert.Equal(131_072, basicNodes[1]?["baselineContext"]!.GetValue<int>());
         Assert.Equal(61.0, basicNodes[1]?["tokensPerSecond"]!.GetValue<double>());
+        // Task #181: node-level aliases = the baseline context on BOTH nodes (131 072 → 128k).
+        Assert.Equal("jetelain/Qwen3.6-35B-A3B:q4-128k", basicNodes[0]?["alias"]?.GetValue<string>());
+        Assert.Equal("jetelain/Qwen3.6-35B-A3B:q4-128k", basicNodes[1]?["alias"]?.GetValue<string>());
 
         // Dense node shape for the expert-role winner: single eligible node, no baseline.
         var seniorNodes = roles["senior_developer"]?["nodes"]?.AsArray()!;
@@ -260,6 +267,8 @@ public sealed class RouterRecommendationEndpointsTests : IDisposable
         Assert.Equal(262_144, seniorNodes[0]?["contextCeiling"]!.GetValue<int>());
         Assert.Null(seniorNodes[0]?["baselineContext"]);
         Assert.Equal(22.5, seniorNodes[0]?["tokensPerSecond"]!.GetValue<double>());
+        // Task #181: the dense node alias = the ceiling context (no baseline).
+        Assert.Equal("jetelain/Qwen3.8-27B:latest-256k", seniorNodes[0]?["alias"]?.GetValue<string>());
 
         var models = body?["models"]?.AsObject()!;
         Assert.Equal(2, models.Count);
@@ -288,10 +297,16 @@ public sealed class RouterRecommendationEndpointsTests : IDisposable
         Assert.Equal(2, body?["modelCount"]?.GetValue<int>());
         Assert.Equal(["Desktop", "Aiserver"], body?["targets"]?.AsArray().Select(n => n.ToString()).ToList());
         Assert.Equal("jetelain/Qwen3.8-27B:latest", body?["recommendations"]["roles"]["senior_developer"]["model"]?.GetValue<string>());
+        // Task #181: role + node aliases in the generate response...
+        Assert.Equal("jetelain/Qwen3.8-27B:latest-256k", body?["recommendations"]?["roles"]?["senior_developer"]?["alias"]?.GetValue<string>());
+        var generatedSeniorNodes = body?["recommendations"]?["roles"]?["senior_developer"]?["nodes"]?.AsArray()!;
+        Assert.Equal("jetelain/Qwen3.8-27B:latest-256k", generatedSeniorNodes[0]?["alias"]?.GetValue<string>());
 
-        // recommended.json exists in the state directory.
+        // recommended.json exists in the state directory and persists the task #181 aliases.
         var filePath = Path.Combine(_stateDirectory, "recommended.json");
         Assert.True(File.Exists(filePath));
+        var persistedText = await File.ReadAllTextAsync(filePath);
+        Assert.Contains("\"alias\"", persistedText);
 
         // Activation happened: a subsequent GET returns the new matrix.
         using var get = await harness.Client.GetAsync("/api/router/recommendations");

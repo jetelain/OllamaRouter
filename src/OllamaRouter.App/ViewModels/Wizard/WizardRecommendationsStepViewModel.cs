@@ -4,7 +4,9 @@ using CommunityToolkit.Mvvm.ComponentModel;
 using CommunityToolkit.Mvvm.Input;
 using OllamaRouter.App.Logging;
 using OllamaRouter.Client;
+using OllamaRouter.Endpoints.RouterApi.Models;
 using OllamaRouter.Endpoints.RouterApi.Recommendations;
+using OllamaRouter.Services.Benchmarking;
 using OllamaRouter.Services.Recommendations;
 using Serilog;
 
@@ -12,20 +14,194 @@ namespace OllamaRouter.App.ViewModels.Wizard;
 
 /// <summary>
 /// One node row of a role's recommendation of Step 5 (task #103): the per-target context
-/// ceiling, the measured throughput and the VRAM.
+/// ceiling, the measured throughput and the VRAM. Task #181: the row is OBSERVABLE — the
+/// Generate &amp; Apply / Apply run creates the context-sized alias (<see cref="Alias"/>)
+/// for the role model on this target and mirrors the Install Model Wizard's live row state
+/// (checking / downloading / already present / creating alias / created / failed).
+/// <see cref="Model"/> is the role's winning NATIVE model (the engine shares one node list
+/// across all roles that won it) and keys the (model, target) row matching of the alias run.
 /// </summary>
-public sealed class RecommendationNodeRow
+public sealed partial class RecommendationNodeRow : ObservableObject
 {
-    public required string Target { get; init; }
+    public RecommendationNodeRow(
+        string model,
+        string target,
+        int contextCeiling,
+        double tokensPerSecond,
+        int? vramMib,
+        string? alias)
+    {
+        Model = model;
+        Target = target;
+        ContextCeiling = contextCeiling;
+        TokensPerSecond = tokensPerSecond;
+        VramMib = vramMib;
+        Alias = alias;
+    }
+
+    /// <summary>The role's winning NATIVE model (never an alias). The constructor (the only
+    /// way to build a row) guarantees assignment — a <c>required</c> member would be unusable
+    /// here because required members must be set in an object initializer, which cannot seed
+    /// the observable <see cref="Alias"/> (private set).</summary>
+    public string Model { get; init; }
+
+    public string Target { get; init; }
+
     public int ContextCeiling { get; init; }
+
     public double TokensPerSecond { get; init; }
+
     public int? VramMib { get; init; }
+
+    /// <summary>The context-sized alias: seeded with the engine/wire-computed name at
+    /// rebuild, replaced by the ACTUAL created alias reported by the pull result on success.</summary>
+    [ObservableProperty]
+    private string? _alias;
+
+    /// <summary>The live one-line state (the Install Model Wizard row convention).</summary>
+    [ObservableProperty]
+    private string _statusText = string.Empty;
+
+    /// <summary>The progress bar value 0–100 (or &lt; 0 = indeterminate: the alias stage,
+    /// or a pull line with no daemon byte totals).</summary>
+    [ObservableProperty]
+    private double _progressValue = -1;
+
+    /// <summary>Whether the slim progress bar is visible at all.</summary>
+    [ObservableProperty]
+    private bool _hasProgress;
+
+    /// <summary>Whether the row is in a FAILED state (the status renders danger-colored).</summary>
+    [ObservableProperty]
+    private bool _isErrorState;
+
+    /// <summary>The node summary line (target, alias, ceiling, throughput).</summary>
+    public string NodeLine => $"{Target}: {Alias ?? "\u2014"} {ContextCeiling} ctx @ {TokensPerSecond:0.0} t/s";
+
+    /// <summary>Whether a status line is present (the right-hand status TextBlock gate).</summary>
+    public bool HasStatus => StatusText.Length > 0;
+
+    /// <summary>The danger-color status gate (failed rows only).</summary>
+    public bool ShowErrorStatus => HasStatus && IsErrorState;
+
+    /// <summary>The normal-color status gate (non-failed rows with a status).</summary>
+    public bool ShowNormalStatus => HasStatus && !IsErrorState;
+
+    /// <summary>Indeterminate bar (visible but no byte percent yet).</summary>
+    public bool ProgressIndeterminate => HasProgress && ProgressValue < 0;
+
+    partial void OnAliasChanged(string? value) => OnPropertyChanged(nameof(NodeLine));
+
+    partial void OnStatusTextChanged(string value)
+    {
+        OnPropertyChanged(nameof(HasStatus));
+        OnPropertyChanged(nameof(ShowErrorStatus));
+        OnPropertyChanged(nameof(ShowNormalStatus));
+    }
+
+    partial void OnIsErrorStateChanged(bool value)
+    {
+        OnPropertyChanged(nameof(ShowErrorStatus));
+        OnPropertyChanged(nameof(ShowNormalStatus));
+    }
+
+    partial void OnHasProgressChanged(bool value) => OnPropertyChanged(nameof(ProgressIndeterminate));
+
+    partial void OnProgressValueChanged(double value) => OnPropertyChanged(nameof(ProgressIndeterminate));
+
+    /// <summary>Starts the (model, target) alias run for this row (indeterminate bar).</summary>
+    public void SetRunning(string model, string? alias)
+    {
+        if (alias is not null)
+        {
+            Alias = alias;
+        }
+
+        StatusText = $"Checking {model}…";
+        HasProgress = true;
+        ProgressValue = -1;
+        IsErrorState = false;
+    }
+
+    /// <summary>
+    /// Maps one <see cref="OllamaRouterModelPullProgress"/> event onto the row (the Install
+    /// Model Wizard <c>InstallRunRowVm.ApplyProgress</c> convention).
+    /// </summary>
+    public void ApplyProgress(OllamaRouterModelPullProgress progress)
+    {
+        if (progress.Stage == "alias")
+        {
+            StatusText = progress.Status == "created"
+                ? $"alias {progress.Alias} created (ctx {progress.Context})"
+                : $"creating alias {progress.Alias} (ctx {progress.Context})…";
+            HasProgress = true;
+            ProgressValue = -1;
+            return;
+        }
+
+        if (progress.Status == "present")
+        {
+            // Presence short-circuit: the daemon pull is skipped entirely (fast re-runs).
+            StatusText = "already present";
+            HasProgress = false;
+            return;
+        }
+
+        var totalBytes = progress.TotalBytes;
+        var completedBytes = progress.CompletedBytes;
+        if (totalBytes is { } total and > 0 && completedBytes is { } completed)
+        {
+            StatusText = $"Downloading {Model}: {progress.Status} — {BenchmarkProgressText.FormatBytes(completed)} / {BenchmarkProgressText.FormatBytes(total)} ({Math.Min(100, (long)Math.Floor(completed * 100.0 / total))}%)";
+            HasProgress = true;
+            ProgressValue = Math.Min(100.0, completed * 100.0 / total);
+        }
+        else
+        {
+            StatusText = $"Downloading {Model}: {progress.Status}";
+            HasProgress = true;
+            ProgressValue = -1;
+        }
+    }
+
+    /// <summary>Terminal success: the ACTUAL created alias (result.Alias ?? wire alias).
+    /// <paramref name="context"/> is the alias context the pull carried (num_ctx).</summary>
+    public void SetSucceeded(string? alias, int context)
+    {
+        if (alias is not null)
+        {
+            Alias = alias;
+        }
+
+        StatusText = alias is null ? "alias created" : $"alias {alias} created (ctx {context})";
+        HasProgress = false;
+        ProgressValue = -1;
+        IsErrorState = false;
+    }
+
+    /// <summary>Terminal failure: the error text renders danger-colored.</summary>
+    public void SetFailed(string error)
+    {
+        StatusText = error;
+        HasProgress = false;
+        IsErrorState = true;
+    }
+
+    /// <summary>Terminal cancellation (symmetry with the Install Model Wizard rows; the
+    /// wizard-wide nav lock makes this unreachable from Step 5 — kept for row parity).</summary>
+    public void SetCancelled()
+    {
+        StatusText = "cancelled";
+        HasProgress = false;
+        IsErrorState = false;
+    }
 }
 
 /// <summary>
 /// One role's recommendation row of Step 5 (task #103). <see cref="Benchmarked"/> is
 /// <c>false</c> when the role is ABSENT from the matrix (no viable candidate benchmarked yet) —
-/// the UI then shows the "run Step 4 benchmark" hint.
+/// the UI then shows the "run Step 4 benchmark" hint. Task #181: <see cref="Alias"/> carries
+/// the context-sized alias the run creates for the winning model on the role's most capable
+/// node (set once at rebuild — the row itself is not observable).
 /// </summary>
 public sealed class RecommendationRoleRow
 {
@@ -35,6 +211,10 @@ public sealed class RecommendationRoleRow
     public string? Description { get; init; }
     public bool Benchmarked { get; init; }
     public IReadOnlyList<RecommendationNodeRow> Nodes { get; init; } = [];
+    public string? Alias { get; init; }
+
+    /// <summary>Whether the alias column is visible (benchmarked roles only).</summary>
+    public bool HasAlias => Alias is not null;
 
     public string ContextText => RecommendedContextWindow is { } c ? $"{c} ctx" : "\u2014";
     public string NodesText => Nodes.Count == 0
@@ -225,12 +405,31 @@ public sealed partial class WizardRecommendationsStepViewModel : ObservableObjec
                 OnPropertyChanged(nameof(IsGenerateAndApplyPrimary));
             });
 
-            MessageIsError = false;
             var ceilingSummary = appliedList is null || appliedList.Count == 0
                 ? "no per-target ceilings"
                 : string.Join(", ", appliedList.Select(t => $"{t.Target} → {t.MaxContextCeiling}"));
-            Message = $"Generated {RolesAssigned} role assignment(s) and applied ceilings ({ceilingSummary}).";
-            _logger.Information("Wizard step 5: recommendations applied ({Summary})", Message);
+
+            // Task #181: create the context-sized aliases on every (model, target) of the
+            // freshly generated matrix (no extra round-trip); one failing pair does NOT stop
+            // the rest, and the wizard-wide IsAnyStepBusy nav lock gates the run.
+            var (aliasesCreated, aliasesFailed, aliasFailures) =
+                await CreateAliasesForMatrixAsync(generated.Recommendations).ConfigureAwait(false);
+            if (aliasesFailed > 0)
+            {
+                MessageIsError = true;
+                Message = $"Generated {RolesAssigned} role assignment(s) and applied ceilings ({ceilingSummary}), " +
+                          $"but alias creation failed on {aliasesFailed} target(s): {aliasFailures[0]}.";
+                _logger.Warning(
+                    "Wizard step 5: alias creation failed on {Failed} target(s) (first: {FirstFailure})",
+                    aliasesFailed, aliasFailures[0]);
+            }
+            else
+            {
+                var aliasSuffix = aliasesCreated > 0 ? $"; created {aliasesCreated} context alias(es)" : string.Empty;
+                MessageIsError = false;
+                Message = $"Generated {RolesAssigned} role assignment(s) and applied ceilings ({ceilingSummary}).{aliasSuffix}";
+                _logger.Information("Wizard step 5: recommendations applied ({Summary})", Message);
+            }
         }
         catch (OllamaRouterApiException ex) when (ex.Status == HttpStatusCode.Conflict)
         {
@@ -348,11 +547,58 @@ public sealed partial class WizardRecommendationsStepViewModel : ObservableObjec
                 OnPropertyChanged(nameof(HasAppliedTargets));
             });
 
-            MessageIsError = false;
-            Message = response.Targets is null || response.Targets.Count == 0
+            var baseMessage = response.Targets is null || response.Targets.Count == 0
                 ? "Applied (no per-target ceilings)."
                 : "Applied: " + string.Join(", ", response.Targets.Select(t => $"{t.Target} → {t.MaxContextCeiling}"));
-            _logger.Information("Wizard step 5: recommendations applied ({Summary})", Message);
+
+            // Task #181: the apply response only carries per-target MAX ceilings (no per-node
+            // contexts), so the just-activated live matrix is re-fetched (keyless GET — the
+            // store reloads recommended.json at startup, so it reflects what apply activated)
+            // and the context-sized aliases are created on every (model, target). FAIL-SOFT:
+            // a GET failure logs a warning and SKIPS the loop (apply itself succeeded; clicking
+            // Apply again retries — same as the 409 paths, which never reach this code).
+            FleetRecommendations? liveMatrix = null;
+            try
+            {
+                liveMatrix = await _clientAccessor().GetRecommendationsAsync().ConfigureAwait(false);
+            }
+            catch (OllamaRouterApiException ex)
+            {
+                _logger.Warning("Wizard step 5: post-apply matrix fetch failed — alias creation skipped: {Message}", ex.Message);
+            }
+            catch (System.Net.Http.HttpRequestException ex)
+            {
+                _logger.Warning("Wizard step 5: post-apply matrix fetch failed — alias creation skipped: {Message}", ex.Message);
+            }
+
+            if (liveMatrix is null)
+            {
+                MessageIsError = false;
+                Message = baseMessage;
+                _logger.Information("Wizard step 5: recommendations applied ({Summary})", Message);
+            }
+            else
+            {
+                var (aliasesCreated, aliasesFailed, aliasFailures) = await CreateAliasesForMatrixAsync(liveMatrix).ConfigureAwait(false);
+                if (aliasesFailed > 0)
+                {
+                    var lead = response.Targets is null || response.Targets.Count == 0
+                        ? "Applied (no per-target ceilings)"
+                        : "Applied: " + string.Join(", ", response.Targets.Select(t => $"{t.Target} → {t.MaxContextCeiling}"));
+                    MessageIsError = true;
+                    Message = $"{lead}, but alias creation failed on {aliasesFailed} target(s): {aliasFailures[0]}.";
+                    _logger.Warning(
+                        "Wizard step 5: alias creation failed on {Failed} target(s) (first: {FirstFailure})",
+                        aliasesFailed, aliasFailures[0]);
+                }
+                else
+                {
+                    var aliasSuffix = aliasesCreated > 0 ? $"; created {aliasesCreated} context alias(es)" : string.Empty;
+                    MessageIsError = false;
+                    Message = baseMessage + aliasSuffix;
+                    _logger.Information("Wizard step 5: recommendations applied ({Summary})", Message);
+                }
+            }
         }
         catch (OllamaRouterApiException ex) when (ex.Status == HttpStatusCode.Conflict)
         {
@@ -405,13 +651,10 @@ public sealed partial class WizardRecommendationsStepViewModel : ObservableObjec
                     RecommendedContextWindow = rec.RecommendedContextWindow,
                     Description = rec.Description,
                     Benchmarked = true,
-                    Nodes = rec.Nodes.Select(n => new RecommendationNodeRow
-                    {
-                        Target = n.Target,
-                        ContextCeiling = n.ContextCeiling,
-                        TokensPerSecond = n.TokensPerSecond,
-                        VramMib = n.VramMB,
-                    }).ToList(),
+                    Alias = rec.Alias,
+                    Nodes = rec.Nodes.Select(n => new RecommendationNodeRow(
+                            rec.Model, n.Target, n.ContextCeiling, n.TokensPerSecond, n.VramMB, n.Alias))
+                        .ToList(),
                 });
             }
             else
@@ -441,6 +684,137 @@ public sealed partial class WizardRecommendationsStepViewModel : ObservableObjec
             });
         }
         OnPropertyChanged(nameof(HasModels));
+    }
+
+    /// <summary>
+    /// Task #181 — the SEQUENTIAL context-alias run over the matrix: for every (model,
+    /// target) pair of every <see cref="ModelNodeProfile"/> (matrix insertion order, fleet
+    /// order per model) the run calls
+    /// <c>PullModelAsync(model, target, context)</c> with <c>context = BaselineContext ??
+    /// ContextCeiling</c> — the shared <c>ModelPullService</c> skips the daemon pull when the
+    /// native model is ALREADY present (the Step 4 models were pulled there) and idempotently
+    /// creates (or adopts) the <c>{name}:{tag}-{ctx}k</c> alias with
+    /// <c>parameters.num_ctx = context</c>. One failing pair does NOT stop the rest (the
+    /// Install Model Wizard contract); the wizard-wide <c>IsAnyStepBusy</c> nav lock gates the
+    /// run (no cancel button — consistent with the other Step 5 commands). Returns the
+    /// (created, failed) counts and the per-target failure lines
+    /// (<c>"{target}: {error}"</c>, run order).
+    /// </summary>
+    private async Task<(int Created, int Failed, List<string> Failures)> CreateAliasesForMatrixAsync(FleetRecommendations matrix)
+    {
+        // Plan: the engine guarantees unique (model, node) pairs within a model's list, so
+        // no de-duplication is needed. The (model, target, context) triple is exactly what
+        // the server-side POST /api/router/models/pull handler names the created alias from
+        // (ModelPullNaming), so the wire-reported name equals the created name.
+        var plan = new List<(string Model, string Target, int Context, string? Alias)>();
+        foreach (var profile in matrix.Models.Values)
+        {
+            foreach (var node in profile.Nodes)
+            {
+                plan.Add((profile.Model, node.Target, node.BaselineContext ?? node.ContextCeiling, node.Alias));
+            }
+        }
+
+        _logger.Information(
+            "Wizard step 5: creating context aliases for {Count} (model, target) pair(s)", plan.Count);
+
+        var client = _clientAccessor();
+        var created = 0;
+        var failed = 0;
+        var failures = new List<string>();
+        foreach (var (model, target, context, alias) in plan)
+        {
+            // Every role that won this model renders its OWN row for the same (model, target)
+            // (the engine shares one node list) — the run broadcasts the live state to all of
+            // them (OrdinalIgnoreCase match, like the server-side target matching).
+            var rows = RoleRows.SelectMany(r => r.Nodes)
+                .Where(n => string.Equals(n.Model, model, StringComparison.OrdinalIgnoreCase)
+                             && string.Equals(n.Target, target, StringComparison.OrdinalIgnoreCase))
+                .ToList();
+
+            IProgress<OllamaRouterModelPullProgress> progress = null!;
+            await RunOnUiAsync(() =>
+            {
+                foreach (var row in rows)
+                {
+                    row.SetRunning(model, alias);
+                }
+
+                // Progress<T> captures the AMBIENT SynchronizationContext at construction and
+                // posts its Report callbacks onto it — hence the construction INSIDE this
+                // UI-marshaled action (the Install Model Wizard pattern): on the UI thread it
+                // posts to the dispatcher (thread-safe row updates), in headless tests .NET
+                // falls back to the thread pool (the tests install an inline context for
+                // deterministic ordering).
+                progress = new Progress<OllamaRouterModelPullProgress>(item =>
+                {
+                    foreach (var row in rows)
+                    {
+                        row.ApplyProgress(item);
+                    }
+                });
+            });
+
+            try
+            {
+                var result = await client.PullModelAsync(model, target, context, progress, CancellationToken.None)
+                    .ConfigureAwait(false);
+                if (result.Succeeded)
+                {
+                    created++;
+                    await RunOnUiAsync(() =>
+                    {
+                        foreach (var row in rows)
+                        {
+                            row.SetSucceeded(result.Alias ?? alias, context);
+                        }
+                    });
+                }
+                else
+                {
+                    var error = result.Error ?? "alias creation failed";
+                    failed++;
+                    failures.Add($"{target}: {error}");
+                    await RunOnUiAsync(() =>
+                    {
+                        foreach (var row in rows)
+                        {
+                            row.SetFailed(error);
+                        }
+                    });
+                }
+            }
+            catch (OllamaRouterApiException ex)
+            {
+                var error = $"Router error {(int)ex.Status}: {ex.Error ?? "(no error body)"}";
+                failed++;
+                failures.Add($"{target}: {error}");
+                await RunOnUiAsync(() =>
+                {
+                    foreach (var row in rows)
+                    {
+                        row.SetFailed(error);
+                    }
+                });
+            }
+            catch (Exception ex)
+            {
+                var error = ex.Message;
+                failed++;
+                failures.Add($"{target}: {error}");
+                await RunOnUiAsync(() =>
+                {
+                    foreach (var row in rows)
+                    {
+                        row.SetFailed(error);
+                    }
+                });
+            }
+        }
+
+        _logger.Information(
+            "Wizard step 5: context-alias run finished ({Created} created, {Failed} failed)", created, failed);
+        return (created, failed, failures);
     }
 
     /// <summary>Step lifecycle: refresh the matrix on entry, then auto-generate &amp; apply when reachable.</summary>
