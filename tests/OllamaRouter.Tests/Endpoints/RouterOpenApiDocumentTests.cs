@@ -117,12 +117,13 @@ public class RouterOpenApiDocumentTests
     }
 
     /// <summary>
-    /// The approved 39 router operations: (method, document path) pairs — 35 path items.
+    /// The approved 41 router operations: (method, document path) pairs — 37 path items.
     /// NOTE: the generator emits the catch-all templates with the leading <c>*</c> stripped
     /// (the framework's documented template normalization: the registered
     /// <c>/api/router/models/{*modelName}</c> / <c>POST /api/router/models/{*tail}</c> /
-    /// <c>GET /api/router/monitor/sessions/{*sessionId}</c> are documented as <c>{modelName}</c> /
-    /// <c>{tail}</c> / <c>{sessionId}</c>) — the assertions use the EMITTED form. The task-#126
+    /// <c>GET /api/router/monitor/sessions/{*sessionId}</c> /
+    /// <c>GET /api/router/monitor/agents/{*agentId}</c> are documented as <c>{modelName}</c> /
+    /// <c>{tail}</c> / <c>{sessionId}</c> / <c>{agentId}</c>) — the assertions use the EMITTED form. The task-#126
     /// literal <c>POST /api/router/models/uninstall</c> is its OWN path item (literal segments
     /// never merge with the <c>models</c> catch-alls).
     /// </summary>
@@ -162,6 +163,8 @@ public class RouterOpenApiDocumentTests
         ("POST", "/api/router/api-keys/default/rotate"),
         ("GET", "/api/router/monitor/sessions"),
         ("GET", "/api/router/monitor/sessions/{sessionId}"),
+        ("GET", "/api/router/monitor/agents"),
+        ("GET", "/api/router/monitor/agents/{agentId}"),
         ("POST", "/api/router/sessions/affinity/release"),
         ("GET", "/api/router/recommendations"),
         ("POST", "/api/router/recommendations/generate"),
@@ -180,6 +183,7 @@ public class RouterOpenApiDocumentTests
         "Setup & Configuration",
         "API Key Security",
         "Session Usage & Savings",
+        "Agent Usage & Savings",
         "Session Affinity",
         "Admin & Lifecycle",
         "Recommendations"
@@ -225,6 +229,8 @@ public class RouterOpenApiDocumentTests
             { ("POST", "/api/router/api-keys/default/rotate"), "PostRotateRouterDefaultApiKey" },
             { ("GET", "/api/router/monitor/sessions"), "GetRouterSessionUsageList" },
             { ("GET", "/api/router/monitor/sessions/{sessionId}"), "GetRouterSessionUsageDetail" },
+            { ("GET", "/api/router/monitor/agents"), "GetRouterAgentUsageList" },
+            { ("GET", "/api/router/monitor/agents/{agentId}"), "GetRouterAgentUsageDetail" },
             { ("POST", "/api/router/sessions/affinity/release"), "PostRouterSessionAffinityRelease" },
             { ("GET", "/api/router/recommendations"), "GetRouterRecommendations" },
             { ("POST", "/api/router/recommendations/generate"), "PostRouterRecommendationsGenerate" },
@@ -296,6 +302,9 @@ public class RouterOpenApiDocumentTests
             { ("GET", "/api/router/monitor/sessions"), [("200", "RouterSessionUsageListResponse")] },
             { ("GET", "/api/router/monitor/sessions/{sessionId}"),
                 [("200", "RouterSessionUsageDetailResponse"), ("404", "OllamaErrorResponse")] },
+            { ("GET", "/api/router/monitor/agents"), [("200", "RouterAgentUsageListResponse")] },
+            { ("GET", "/api/router/monitor/agents/{agentId}"),
+                [("200", "RouterAgentUsageDetailResponse"), ("404", "OllamaErrorResponse")] },
             { ("POST", "/api/router/sessions/affinity/release"),
                 [("200", "RouterSessionAffinityReleaseResponse"), ("400", "OllamaErrorResponse")] },
             { ("GET", "/api/router/recommendations"), [("200", "FleetRecommendations")] },
@@ -330,7 +339,8 @@ public class RouterOpenApiDocumentTests
             { ("DELETE", "/api/router/targets/{name}"), [("name", "string")] },
             { ("POST", "/api/router/targets/{name}/reset-streak"), [("name", "string")] },
             { ("DELETE", "/api/router/api-keys/{name}"), [("name", "string")] },
-            { ("GET", "/api/router/monitor/sessions/{sessionId}"), [("sessionId", "string")] }
+            { ("GET", "/api/router/monitor/sessions/{sessionId}"), [("sessionId", "string")] },
+            { ("GET", "/api/router/monitor/agents/{agentId}"), [("agentId", "string")] }
         };
 
     private static string[] JsonObjectKeys(JsonObject obj) =>
@@ -408,14 +418,14 @@ public class RouterOpenApiDocumentTests
     }
 
     [Fact]
-    public async Task Document_ContainsExactlyThe39RouterOperations_AndExcludesEverythingElse()
+    public async Task Document_ContainsExactlyThe41RouterOperations_AndExcludesEverythingElse()
     {
         await using var harness = await DocHarness.StartAsync(requireKeyForAllEndpoints: false);
         var document = await FetchDocumentAsync(harness);
         var paths = (JsonObject)document["paths"]!;
 
-        // Exactly the 39 approved (method, path) pairs (35 path items).
-        Assert.Equal(35, paths.Count);
+        // Exactly the 41 approved (method, path) pairs (37 path items).
+        Assert.Equal(37, paths.Count);
         var pathKeys = JsonObjectKeys(paths);
         var actualOperations = pathKeys
             .Select(path => (Path: path, Item: (JsonObject)paths[path]!))
@@ -569,7 +579,7 @@ public class RouterOpenApiDocumentTests
         await using var harness = await DocHarness.StartAsync(requireKeyForAllEndpoints: false);
         var document = await FetchDocumentAsync(harness);
 
-        // The body-accepting endpoints carry the typed request body; the other 26 do not
+        // The body-accepting endpoints carry the typed request body; the other 29 do not
         // (the plan's body list plus POST /api/router/api-keys from task #50 and the #125 pull).
         foreach (var (method, path) in ApprovedOperations)
         {
@@ -610,7 +620,7 @@ public class RouterOpenApiDocumentTests
         Assert.False(string.IsNullOrWhiteSpace(scheme["description"]?.GetValue<string>()));
 
         // The requirement is applied to EXACTLY the operations the production policy protects
-        // (20 of the 39), each with a documented 401 OllamaErrorResponse.
+        // (20 of the 41), each with a documented 401 OllamaErrorResponse.
         var protectedCount = 0;
         foreach (var (method, path) in ApprovedOperations)
         {

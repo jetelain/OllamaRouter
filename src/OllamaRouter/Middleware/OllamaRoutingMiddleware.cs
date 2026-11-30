@@ -58,7 +58,8 @@ public sealed class OllamaRoutingMiddleware(
     ITargetChatClientProvider? targetChatClientProvider = null,
     ISessionUsageStore? sessionUsage = null,
     ILocalClientIdentityResolver? localClientIdentity = null,
-    IRecommendationStore? recommendations = null)
+    IRecommendationStore? recommendations = null,
+    IAgentStatisticsService? agentStatistics = null)
     {
     // During the first 10 s after the liveness prober started, an unresolved (Unknown)
     // target is treated as routable rather than offline, so a request arriving before the
@@ -1547,6 +1548,9 @@ public sealed class OllamaRoutingMiddleware(
             activityMonitor.CompleteRequest(requestId, entry);
             activityStatistics.Add(entry);
             sessionUsage?.Record(entry);
+            // Task #179: durable per-agent daily statistics (success-only; the entry's
+            // AgentId already carries the header value or the process:<Name> local fallback).
+            agentStatistics?.Add(entry);
             inferenceRequestRecorder.Record(entry, endpoint, body);
 
             // Token metrics CSV export (dispatch-path only — pre-dispatch 503 short-circuits

@@ -176,6 +176,7 @@ When running interactively, OllamaRouter renders a **0-VRAM Terminal UI** direct
 Clients passing `X-OllamaRouter-Session-Id` (or the fallback `X-OllamaRouter-Agent-Id` header) get:
 
 - **Per-session usage & savings:** tracked in a bounded LRU (`session-usage.json`, capped by `SessionUsageMaxSessions`) and queryable via `GET /api/router/monitor/sessions` and `GET /api/router/monitor/sessions/{sessionId}`. Untagged loopback requests are automatically attributed to their owning local process (`process:<Name>`) for monitoring and session usage visibility.
+- **Per-agent usage & savings:** durable per-day counters keyed by `X-OllamaRouter-Agent-Id` (or the resolved `process:<Name>` local-client identity; unattributable requests land in the well-known `_unattributed` row) in `agent-statistics.json` — raw token/elapsed counters per day, agent, target and model that survive restarts, with usage and cost reported per agent via `GET /api/router/monitor/agents` and `GET /api/router/monitor/agents/{agentId}` (per-day breakdown, nested per-target → per-model counters, lifetime cost figures computed at read time).
 - **Sticky routing (KV-cache affinity):** pins explicit sessions to their serving target (`SessionAffinityTtlMinutes`, default 30-min sliding TTL) and reserves that node against contention from other sessions during inter-turn tool/compile gaps (`SessionReservationWindowSeconds`, default 30 s) to maximize prompt-prefix cache hits. Release a session's lease explicitly when done or compacted:
 
 ```bash

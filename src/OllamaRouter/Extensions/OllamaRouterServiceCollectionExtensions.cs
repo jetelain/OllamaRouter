@@ -567,6 +567,19 @@ public static class OllamaRouterServiceCollectionExtensions
                 fleetTargets,
                 sp.GetRequiredService<IHostApplicationLifetime>(),
                 sp.GetRequiredService<ILogger<ActivityStatisticsService>>()));
+        // Durable per-agent daily statistics (task #179): the same success-only counting
+        // semantics as IActivityStatisticsService, additionally keyed by the request's agent
+        // identity (X-OllamaRouter-Agent-Id / the process:<Name> local fallback). Best-effort
+        // persisted to <state>/agent-statistics.json (RAW counters only — cost figures are
+        // computed at read time) with throttled ~30 s background saves + a graceful-shutdown
+        // flush (the SessionUsageStore atomic temp-file write variant; in-memory only in
+        // tests without a state file path). Singleton: the read models (snapshot / window
+        // totals) are fast in-memory reads also consumed by the future budget-enforcement
+        // middleware (no disk I/O).
+        services.AddSingleton<IAgentStatisticsService>(sp => new AgentStatisticsService(
+            Path.Combine(effectiveStateDirectory, "agent-statistics.json"),
+            sp.GetService<IHostApplicationLifetime>() ?? NullHostApplicationLifetime.Instance,
+            sp.GetRequiredService<ILogger<AgentStatisticsService>>()));
         services.AddSingleton<ITargetAvailabilityService>(sp =>
             new TargetAvailabilityService(
                 Path.Combine(effectiveStateDirectory, "targets.json"),

@@ -6,6 +6,7 @@ using System.Text.Json;
 using OllamaRouter.Client;
 using OllamaRouter.Client.Process;
 using OllamaRouter.Endpoints;
+using OllamaRouter.Endpoints.RouterApi.Agents;
 using OllamaRouter.Endpoints.RouterApi.ApiKeys;
 using OllamaRouter.Endpoints.RouterApi.Benchmark;
 using OllamaRouter.Endpoints.RouterApi.Cartography;
@@ -958,6 +959,10 @@ public sealed class OllamaRouterDaemonLauncherTests : IDisposable
             => Unavailable<RouterSessionUsageDetailResponse>();
         public Task<RouterSessionAffinityReleaseResponse> ReleaseSessionAffinityAsync(string sessionId, CancellationToken ct = default)
             => Unavailable<RouterSessionAffinityReleaseResponse>();
+        public Task<RouterAgentUsageListResponse> GetAgentsAsync(CancellationToken ct = default)
+            => Unavailable<RouterAgentUsageListResponse>();
+        public Task<RouterAgentUsageDetailResponse> GetAgentDetailAsync(string agentId, CancellationToken ct = default)
+            => Unavailable<RouterAgentUsageDetailResponse>();
         public Task<ApiKeysListResponse> GetApiKeysAsync(CancellationToken ct = default) => Unavailable<ApiKeysListResponse>();
         public Task<ApiKeyCreatedResponse> CreateApiKeyAsync(ApiKeyCreateRequest request, CancellationToken ct = default) => Unavailable<ApiKeyCreatedResponse>();
         public Task<ApiKeyDeletedResponse> DeleteApiKeyAsync(string name, CancellationToken ct = default) => Unavailable<ApiKeyDeletedResponse>();

@@ -1,5 +1,6 @@
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.OpenApi;
+using OllamaRouter.Endpoints.RouterApi.Agents;
 using OllamaRouter.Endpoints.RouterApi.ApiKeys;
 using OllamaRouter.Endpoints.RouterApi.Benchmark;
 using OllamaRouter.Endpoints.RouterApi.Cartography;
@@ -599,6 +600,19 @@ internal static class RouterOpenApiDocumentTransformer
                 [
                     ("200", typeof(RouterSessionUsageDetailResponse), "The session's totals (including the top-level actualCloudCost — the Cloud target's own token value / actual cloud spend — and cost = actualCloudCost + electricityCost, the total actual spend) plus the per-target breakdown (configured fleet order, Cloud last, historical targets appended after; cost figures computed at read time from the currently configured Pricing; the Cloud row carries electricityCost 0 and savings 0)."),
                     ("404", typeof(OllamaErrorResponse), "session not found: {sessionId}")
+                ]),
+
+            ["GET /api/router/monitor/agents"] = new(typeof(RouterAgentUsageListResponse),
+                responses:
+                [
+                    ("200", typeof(RouterAgentUsageListResponse), "All known agents, most-recently-active first (tie-break agentId ordinal). Each row carries the today/last7Days/total RAW-counter blocks (token totals always present) plus LIFETIME cost figures — computed over ALL stored days at read time (re-pricing safe): cloudValue/electricityCost/savings/actualCloudCost/cost omitted when no usable pricing source is configured; actualCloudCost = the paid-cloud rows' token value (0.0 when none); cost = actualCloudCost + electricityCost.")
+                ]),
+
+            ["GET /api/router/monitor/agents/*"] = new(typeof(RouterAgentUsageDetailResponse),
+                responses:
+                [
+                    ("200", typeof(RouterAgentUsageDetailResponse), "The agent's lifetime totals (token totals always present) and lifetime cost figures (all stored days, computed at read time: currency/cloudValue/electricityCost/savings omitted when no usable pricing source is configured; actualCloudCost = the paid-cloud rows' token value, 0.0 when none; cost = actualCloudCost + electricityCost), plus the per-day breakdown (all stored days, ascending) and the NESTED per-target → per-model breakdown (configured fleet order, Cloud last, historical targets appended after; the per-target rows carry cloudValue/electricityCost/savings and the nested model rows carry raw counters only; the Cloud target row carries electricityCost 0 and savings 0)."),
+                    ("404", typeof(OllamaErrorResponse), "agent not found: {agentId}")
                 ]),
 
             ["POST /api/router/sessions/affinity/release"] = new(typeof(RouterSessionAffinityReleaseResponse),

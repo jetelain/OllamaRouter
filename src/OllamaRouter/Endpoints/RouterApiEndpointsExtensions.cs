@@ -1,4 +1,5 @@
 using System.Reflection;
+using OllamaRouter.Endpoints.RouterApi.Agents;
 using OllamaRouter.Endpoints.RouterApi.Admin;
 using OllamaRouter.Endpoints.RouterApi.ApiKeys;
 using OllamaRouter.Endpoints.RouterApi.Benchmark;
@@ -27,6 +28,7 @@ namespace OllamaRouter.Endpoints;
 /// <see cref="RouterApi.Preload.RouterPreloadEndpoints"/>, <see cref="RouterApi.Config.RouterConfigEndpoints"/>,
 /// <see cref="RouterApi.Targets.RouterTargetsEndpoints"/>, <see cref="RouterApi.ApiKeys.RouterApiKeysEndpoints"/>,
 /// <see cref="RouterApi.Sessions.RouterSessionUsageEndpoints"/>,
+/// <see cref="RouterApi.Agents.RouterAgentUsageEndpoints"/>,
 /// <see cref="RouterApi.SessionAffinity.RouterSessionAffinityEndpoints"/>,
 /// <see cref="RouterApi.Admin.RouterAdminEndpoints"/>,
 /// <see cref="RouterApi.Recommendations.RouterRecommendationEndpoints"/>)
@@ -40,7 +42,7 @@ namespace OllamaRouter.Endpoints;
 public static class RouterApiEndpointsExtensions
 {
     /// <summary>
-    /// Maps the full OllamaRouter management API: the 39 operations of the 16 per-area
+    /// Maps the full OllamaRouter management API: the 41 operations of the 17 per-area
     /// endpoint groups, registered in the original order (the admin & lifecycle and the
     /// role-recommendation areas are appended last — append-last preserves the global
     /// route-matching order documented in the class summary; the literal
@@ -64,6 +66,7 @@ public static class RouterApiEndpointsExtensions
         app.MapRouterTargetsEndpoints();
         app.MapRouterApiKeysEndpoints();
         app.MapRouterSessionUsageEndpoints();
+        app.MapRouterAgentUsageEndpoints();
         app.MapRouterSessionAffinityEndpoints();
         app.MapRouterAdminEndpoints();
         app.MapRouterRecommendationEndpoints();

@@ -397,6 +397,10 @@ public static partial class MonitorEndpointsExtensions
         /// <summary>Adapter from the session-store totals shape (already long elapsed).</summary>
         internal static ModelUsageCounters From(SessionUsageTotals totals) =>
             new(totals.Requests, totals.InputTokens, totals.CachedInputTokens, totals.OutputTokens, totals.ElapsedMilliseconds);
+
+        /// <summary>Adapter from the per-agent daily statistics totals shape (task #179; already long elapsed).</summary>
+        internal static ModelUsageCounters From(AgentUsageTotals totals) =>
+            new(totals.Requests, totals.InputTokens, totals.CachedInputTokens, totals.OutputTokens, totals.ElapsedMilliseconds);
     }
 
     /// <summary>

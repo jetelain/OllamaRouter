@@ -50,8 +50,9 @@ public class OllamaRoutingMiddlewareTests
         ITokenMetricsRecorder? tokenMetricsRecorder = null,
         ILocalClientIdentityResolver? localClientIdentity = null,
         ISessionUsageStore? sessionUsage = null,
-        IRecommendationStore? recommendations = null) =>
-        CreateSut(next, tokenEstimator.Object, routingDecisionService, modelCatalogCache, activityMonitor, activityStatistics, inferenceRequestRecorder, targetAvailability, targetLiveness, capabilityEngine, forwarder, streakTracker, sessionAffinity, tokenMetricsRecorder, localClientIdentity, sessionUsage, recommendations);
+        IRecommendationStore? recommendations = null,
+        IAgentStatisticsService? agentStatistics = null) =>
+        CreateSut(next, tokenEstimator.Object, routingDecisionService, modelCatalogCache, activityMonitor, activityStatistics, inferenceRequestRecorder, targetAvailability, targetLiveness, capabilityEngine, forwarder, streakTracker, sessionAffinity, tokenMetricsRecorder, localClientIdentity, sessionUsage, recommendations, agentStatistics);
 
     private static OllamaRoutingMiddleware CreateSut(
         RequestDelegate next,
@@ -70,7 +71,8 @@ public class OllamaRoutingMiddlewareTests
         ITokenMetricsRecorder? tokenMetricsRecorder = null,
         ILocalClientIdentityResolver? localClientIdentity = null,
         ISessionUsageStore? sessionUsage = null,
-        IRecommendationStore? recommendations = null)
+        IRecommendationStore? recommendations = null,
+        IAgentStatisticsService? agentStatistics = null)
         {
         var effectiveTargetAvailability = targetAvailability ?? new Mock<ITargetAvailabilityService>();
         if (targetAvailability is null)
@@ -132,7 +134,8 @@ public class OllamaRoutingMiddlewareTests
             tokenMetricsRecorder,
             localClientIdentity: localClientIdentity,
             sessionUsage: sessionUsage,
-            recommendations: recommendations);
+            recommendations: recommendations,
+            agentStatistics: agentStatistics);
     }
 
             // Builds the forwarder used by the middleware. When the caller does not supply an explicit
@@ -4428,6 +4431,79 @@ public class OllamaRoutingMiddlewareTests
         Assert.Equal(1, snapshot!.ByTarget.Values.Sum(t => t.Requests));
         Assert.Equal(100, snapshot.ByTarget.Values.Sum(t => t.InputTokens));
         Assert.Equal(50, snapshot.ByTarget.Values.Sum(t => t.OutputTokens));
+    }
+
+    // Task #179: the middleware forwards every COMPLETED entry (success and failure alike —
+    // the same call site as activityStatistics.Add) to the durable per-agent store; the
+    // store's success-only gate then counts successes and contributes NOTHING for failures.
+    [Fact]
+    public async Task CompletedEntries_AreForwardedToAgentStatistics_StoreCountsSuccessOnly()
+    {
+        var context = BuildContext("/api/chat", """{ "model": "qwen", "stream": true }""");
+        SetLoopbackConnection(context);
+        context.Request.Headers["X-OllamaRouter-Agent-Id"] = "my-agent";
+        context.Response.Body = new MemoryStream();
+
+        // A successful NDJSON completion tail with daemon-reported usage.
+        const string ndjsonResponse =
+            """{"model":"qwen","done":true,"prompt_eval_count":100,"eval_count":50}""" + "\n";
+        RequestDelegate next = c =>
+        {
+            c.Response.WriteAsync(ndjsonResponse);
+            return Task.CompletedTask;
+        };
+
+        var tokenEstimator = new Mock<ITokenEstimator>();
+        tokenEstimator.Setup(t => t.EstimateTokens(It.IsAny<IReadOnlyList<string>>())).Returns(100);
+
+        var routingDecisionService = new Mock<IRoutingDecisionService>();
+        routingDecisionService
+            .Setup(r => r.DecideAsync(It.IsAny<int>(), It.IsAny<string>(), It.IsAny<int?>(), It.IsAny<CancellationToken>()))
+            .ReturnsAsync(RoutingTarget.Local);
+
+        // In-memory store (null stateFile) — the real counting semantics, no disk.
+        var store = new AgentStatisticsService(null, null, NullLogger<AgentStatisticsService>.Instance);
+        var sut = CreateSut(
+            next,
+            tokenEstimator,
+            routingDecisionService,
+            agentStatistics: store);
+
+        await sut.InvokeAsync(context);
+
+        // The header-resolved agent ID is forwarded and counted (success).
+        var agent = Assert.Single(store.GetSnapshot().Agents);
+        Assert.Equal("my-agent", agent.AgentId);
+        Assert.Equal(1, agent.Total.Requests);
+        Assert.Equal(100, agent.Total.InputTokens);
+        Assert.Equal(50, agent.Total.OutputTokens);
+
+        // A failed completion is forwarded too, but contributes NOTHING (the store's
+        // success-only gate — the exact IActivityStatisticsService.Add semantics).
+        var failedContext = BuildContext("/api/chat", """{ "model": "qwen", "prompt": "Hello" }""");
+        SetLoopbackConnection(failedContext);
+        failedContext.Request.Headers["X-OllamaRouter-Agent-Id"] = "my-agent";
+        failedContext.Response.Body = new MemoryStream();
+        RequestDelegate failingNext = c =>
+        {
+            c.Response.StatusCode = 500;
+            c.Response.WriteAsync("""{ "error": "boom" }""");
+            return Task.CompletedTask;
+        };
+
+        var failedSut = CreateSut(
+            failingNext,
+            tokenEstimator,
+            routingDecisionService,
+            agentStatistics: store);
+
+        await failedSut.InvokeAsync(failedContext);
+
+        Assert.True(failedContext.Response.StatusCode >= 400, "the second request must fail");
+        var failedAgent = store.GetSnapshot().Agents.Single(a => a.AgentId == "my-agent");
+        Assert.Equal(1, failedAgent.Total.Requests); // unchanged — the failure counted nothing
+        Assert.Equal(100, failedAgent.Total.InputTokens);
+        Assert.Equal(50, failedAgent.Total.OutputTokens);
     }
 
     [Fact]

@@ -5,6 +5,7 @@ using System.Text.Json;
 using System.Text.Json.Nodes;
 using OllamaRouter.Client;
 using OllamaRouter.Endpoints;
+using OllamaRouter.Endpoints.RouterApi.Agents;
 using OllamaRouter.Endpoints.RouterApi.ApiKeys;
 using OllamaRouter.Endpoints.RouterApi.Benchmark;
 using OllamaRouter.Endpoints.RouterApi.Cartography;
@@ -34,7 +35,7 @@ namespace OllamaRouter.Tests.Client;
 /// <c>POST /targets</c> dictionary, the always-<c>residentModels</c>-array monitor contract,
 /// non-2xx error mapping (<see cref="OllamaRouterApiException"/> <c>Status</c> + <c>Error</c>
 /// with a 512-char raw-body fallback), the single automatic 401 default-key re-read-and-retry,
-/// and a table-driven round-trip of ALL 37 route-table methods against the source-generated
+/// and a table-driven round-trip of ALL 39 route-table methods against the source-generated
 /// <see cref="OllamaRouterClientJsonContext"/>.
 /// Self-contained: a fake <see cref="HttpMessageHandler"/> captures method/path/body/headers and
 /// serves canned responses; a temp-dir <c>OllamaRouterDefaultKeyReader</c> with
@@ -499,6 +500,8 @@ public sealed class OllamaRouterApiClientTests : IDisposable
     [InlineData("GetSessionsAsync")]
     [InlineData("GetSessionDetailAsync")]
     [InlineData("ReleaseSessionAffinityAsync")]
+    [InlineData("GetAgentsAsync")]
+    [InlineData("GetAgentDetailAsync")]
     [InlineData("GetApiKeysAsync")]
     [InlineData("CreateApiKeyAsync")]
     [InlineData("DeleteApiKeyAsync")]
@@ -977,6 +980,34 @@ public sealed class OllamaRouterApiClientTests : IDisposable
                 Assert.Equal("sess-123", r.SessionId);
             }),
 
+        ["GetAgentsAsync"] = new(
+            "GET", "/api/router/monitor/agents", null, null, HttpStatusCode.OK, AgentUsageListJson,
+            async client => await client.GetAgentsAsync(),
+            result =>
+            {
+                var r = (RouterAgentUsageListResponse)result!;
+                Assert.Equal(1, r.Count);
+                Assert.Equal("my-agent", r.Agents[0].AgentId);
+                Assert.Equal(0.006, r.Agents[0].Cost);
+                Assert.Equal(1200.25, r.Agents[0].Today.ElapsedMs);
+            }),
+
+        ["GetAgentDetailAsync"] = new(
+            "GET", "/api/router/monitor/agents/org/agent-1", null, null, HttpStatusCode.OK, AgentUsageDetailJson,
+            async client => await client.GetAgentDetailAsync("org/agent-1"),
+            result =>
+            {
+                // The catch-all keeps '/' inside the agent ID working (EscapeDataSegment
+                // deliberately does NOT escape slashes); the nested perTarget[].models[]
+                // (decision D3) round-trips.
+                var r = (RouterAgentUsageDetailResponse)result!;
+                Assert.Equal("org/agent-1", r.AgentId);
+                Assert.Equal("Desktop", r.PerTarget[0].Target);
+                Assert.Equal("llama3:8b", r.PerTarget[0].Models[0].Model);
+                Assert.Equal(2000, r.PerTarget[0].Models[0].InputTokens);
+                Assert.Single(r.PerDay);
+            }),
+
         ["GetApiKeysAsync"] = new(
             "GET", "/api/router/api-keys", null, null, HttpStatusCode.OK, ApiKeysListJson,
             async client => await client.GetApiKeysAsync(),
@@ -1346,6 +1377,36 @@ public sealed class OllamaRouterApiClientTests : IDisposable
 
     private const string AffinityReleaseJson =
         """{"sessionId":"sess-123","released":true}""";
+
+    private const string AgentUsageListJson = """
+        {"currency":"$","count":1,
+         "agents":[{"agentId":"my-agent","lastSeenAt":"2026-11-10T12:30:00.000Z",
+          "today":{"requests":4,"inputTokens":2000,"cachedInputTokens":500,
+           "outputTokens":800,"elapsedMs":1200.25},
+          "last7Days":{"requests":4,"inputTokens":2000,"cachedInputTokens":500,
+           "outputTokens":800,"elapsedMs":1200.25},
+          "total":{"requests":4,"inputTokens":2000,"cachedInputTokens":500,
+           "outputTokens":800,"elapsedMs":1200.25},
+          "cloudValue":0.012,"electricityCost":0.004,"savings":0.008,"actualCloudCost":0.002,"cost":0.006}]}
+        """;
+
+    private const string AgentUsageDetailJson = """
+        {"currency":"$","agentId":"org/agent-1","lastSeenAt":"2026-11-10T12:30:00.000Z",
+         "requests":4,"inputTokens":2000,"cachedInputTokens":500,"outputTokens":800,"elapsedMs":1200.25,
+         "today":{"requests":4,"inputTokens":2000,"cachedInputTokens":500,
+          "outputTokens":800,"elapsedMs":1200.25},
+         "last7Days":{"requests":4,"inputTokens":2000,"cachedInputTokens":500,
+          "outputTokens":800,"elapsedMs":1200.25},
+         "total":{"requests":4,"inputTokens":2000,"cachedInputTokens":500,
+          "outputTokens":800,"elapsedMs":1200.25},
+         "cloudValue":0.012,"electricityCost":0.004,"savings":0.008,"actualCloudCost":0.002,"cost":0.006,
+         "perDay":[{"date":"2026-11-10T00:00:00","requests":4,"inputTokens":2000,"cachedInputTokens":500,
+          "outputTokens":800,"elapsedMs":1200.25}],
+         "perTarget":[{"target":"Desktop","requests":4,"inputTokens":2000,"cachedInputTokens":500,
+          "outputTokens":800,"elapsedMs":1200.25,"cloudValue":0.012,"electricityCost":0.004,"savings":0.008,
+          "models":[{"model":"llama3:8b","requests":4,"inputTokens":2000,"cachedInputTokens":500,
+           "outputTokens":800,"elapsedMs":1200.25}]}]}
+        """;
 
     private const string ApiKeysListJson =
         """{"keys":[{"name":"cli","createdAt":"2026-11-01T09:00:00.000Z","expiresAt":null}]}""";

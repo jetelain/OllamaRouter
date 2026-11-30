@@ -5,6 +5,7 @@ using System.Net.Http.Json;
 using System.Text.Json;
 using System.Text.Json.Serialization.Metadata;
 using OllamaRouter.Endpoints;
+using OllamaRouter.Endpoints.RouterApi.Agents;
 using OllamaRouter.Endpoints.RouterApi.ApiKeys;
 using OllamaRouter.Endpoints.RouterApi.Benchmark;
 using OllamaRouter.Endpoints.RouterApi.Cartography;
@@ -229,6 +230,29 @@ public interface IOllamaRouterApiClient
     /// affinity lease (identified by the <c>X-OllamaRouter-Session-Id</c> request header).
     /// </summary>
     Task<RouterSessionAffinityReleaseResponse> ReleaseSessionAffinityAsync(string sessionId, CancellationToken ct = default);
+
+    // ------------------------------------------------------------------
+    //  Agents (per-agent daily usage + cost, task #179)
+    // ------------------------------------------------------------------
+
+    /// <summary>
+    /// <c>GET /api/router/monitor/agents</c> (task #179): every known agent with its
+    /// today / last-7-days / lifetime raw-counter blocks and lifetime cost figures, most-
+    /// recently-active first. The store is durable (<c>agent-statistics.json</c>), so the
+    /// figures survive router restarts; cost is computed at read time from the current
+    /// pricing.
+    /// </summary>
+    Task<RouterAgentUsageListResponse> GetAgentsAsync(CancellationToken ct = default);
+
+    /// <summary>
+    /// <c>GET /api/router/monitor/agents/{*agentId}</c> (task #179): one agent's detail —
+    /// lifetime totals + today/last-7-days/lifetime blocks, the per-day breakdown (ascending)
+    /// and the nested per-target → per-model breakdown. The segment is escaped per part
+    /// (<see cref="Uri.EscapeDataSegment"/>), so agent IDs containing slashes resolve
+    /// against the server's catch-all route; the lookup itself is case-insensitive.
+    /// Unknown agent → <see cref="OllamaRouterApiException"/> (404, parsed <c>Error</c>).
+    /// </summary>
+    Task<RouterAgentUsageDetailResponse> GetAgentDetailAsync(string agentId, CancellationToken ct = default);
 
     // ------------------------------------------------------------------
     //  API keys
@@ -742,6 +766,20 @@ public sealed class OllamaRouterApiClient : IOllamaRouterApiClient, IDisposable
             OllamaRouterClientJsonContext.Default.RouterSessionAffinityReleaseResponse,
             ct,
             configure: message => message.Headers.Add(SessionIdHeader, sessionId));
+
+    // ------------------------------------------------------------------
+    //  IOllamaRouterApiClient — agents (task #179)
+    // ------------------------------------------------------------------
+
+    /// <inheritdoc />
+    public Task<RouterAgentUsageListResponse> GetAgentsAsync(CancellationToken ct = default) =>
+        SendAsync(HttpMethod.Get, "api/router/monitor/agents",
+            OllamaRouterClientJsonContext.Default.RouterAgentUsageListResponse, ct);
+
+    /// <inheritdoc />
+    public Task<RouterAgentUsageDetailResponse> GetAgentDetailAsync(string agentId, CancellationToken ct = default) =>
+        SendAsync(HttpMethod.Get, BuildPath("api/router/monitor/agents", agentId),
+            OllamaRouterClientJsonContext.Default.RouterAgentUsageDetailResponse, ct);
 
     // ------------------------------------------------------------------
     //  IOllamaRouterApiClient — API keys

@@ -1,6 +1,7 @@
 using System.Text.Json;
 using System.Text.Json.Serialization;
 using OllamaRouter.Endpoints;
+using OllamaRouter.Endpoints.RouterApi.Agents;
 using OllamaRouter.Endpoints.RouterApi.ApiKeys;
 using OllamaRouter.Endpoints.RouterApi.Benchmark;
 using OllamaRouter.Endpoints.RouterApi.Cartography;
@@ -141,6 +142,14 @@ namespace OllamaRouter.Client;
 [JsonSerializable(typeof(RouterSessionUsageDetailResponse))]
 [JsonSerializable(typeof(RouterSessionUsageTargetItem))]
 [JsonSerializable(typeof(RouterSessionAffinityReleaseResponse))]
+// Agents (per-agent daily usage + cost, task #179).
+[JsonSerializable(typeof(RouterAgentUsageListResponse))]
+[JsonSerializable(typeof(RouterAgentUsageItem))]
+[JsonSerializable(typeof(RouterAgentUsageTotals))]
+[JsonSerializable(typeof(RouterAgentUsageDetailResponse))]
+[JsonSerializable(typeof(RouterAgentUsageDayItem))]
+[JsonSerializable(typeof(RouterAgentUsageModelItem))]
+[JsonSerializable(typeof(RouterAgentUsageTargetItem))]
 // API key management.
 [JsonSerializable(typeof(ApiKeysListResponse))]
 [JsonSerializable(typeof(ApiKeyInfoResponse))]

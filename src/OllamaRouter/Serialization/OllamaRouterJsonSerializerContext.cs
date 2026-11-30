@@ -2,6 +2,7 @@ using System.Text.Json;
 using System.Text.Json.Serialization;
 using OllamaRouter.Converters.Dtos;
 using OllamaRouter.Endpoints;
+using OllamaRouter.Endpoints.RouterApi.Agents;
 using OllamaRouter.Endpoints.RouterApi.ApiKeys;
 using OllamaRouter.Endpoints.RouterApi.Benchmark;
 using OllamaRouter.Endpoints.RouterApi.Cartography;
@@ -176,6 +177,15 @@ namespace OllamaRouter.Serialization;
  [JsonSerializable(typeof(RouterSessionUsageDetailResponse))]
  [JsonSerializable(typeof(RouterSessionUsageTargetItem))]
  [JsonSerializable(typeof(List<SessionUsageStateEntry>))] // task #105: session-usage.json root
+ // Per-agent daily usage & cost router API DTOs + persistence root (task #179).
+ [JsonSerializable(typeof(RouterAgentUsageListResponse))]
+ [JsonSerializable(typeof(RouterAgentUsageItem))]
+ [JsonSerializable(typeof(RouterAgentUsageTotals))]
+ [JsonSerializable(typeof(RouterAgentUsageDetailResponse))]
+ [JsonSerializable(typeof(RouterAgentUsageDayItem))]
+ [JsonSerializable(typeof(RouterAgentUsageModelItem))]
+ [JsonSerializable(typeof(RouterAgentUsageTargetItem))]
+ [JsonSerializable(typeof(List<AgentStatisticsDate>))] // task #179: agent-statistics.json root
  // Session-affinity lease release router API DTO (task #86).
  [JsonSerializable(typeof(RouterSessionAffinityReleaseResponse))]
  // Ollama Cloud per-model pricing table (task #176): the embedded baseline resource + the

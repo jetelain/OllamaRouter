@@ -1,6 +1,7 @@
 using System.Net;
 using OllamaRouter.Client;
 using OllamaRouter.Endpoints;
+using OllamaRouter.Endpoints.RouterApi.Agents;
 using OllamaRouter.Endpoints.RouterApi.ApiKeys;
 using OllamaRouter.Endpoints.RouterApi.Benchmark;
 using OllamaRouter.Endpoints.RouterApi.Cartography;
@@ -928,6 +929,16 @@ internal sealed class FakeRouterApiClient : IOllamaRouterApiClient, IDisposable
     public Task<RouterSessionAffinityReleaseResponse> ReleaseSessionAffinityAsync(
         string sessionId, CancellationToken ct = default) =>
         NotImplemented<RouterSessionAffinityReleaseResponse>(nameof(ReleaseSessionAffinityAsync));
+
+    // Task #179: the per-agent usage endpoints are not exercised by the desktop-app view
+    // models — the interface completeness stubs only (no in-memory state).
+    /// <inheritdoc />
+    public Task<RouterAgentUsageListResponse> GetAgentsAsync(CancellationToken ct = default) =>
+        NotImplemented<RouterAgentUsageListResponse>(nameof(GetAgentsAsync));
+
+    /// <inheritdoc />
+    public Task<RouterAgentUsageDetailResponse> GetAgentDetailAsync(string agentId, CancellationToken ct = default) =>
+        NotImplemented<RouterAgentUsageDetailResponse>(nameof(GetAgentDetailAsync));
 
     /// <inheritdoc />
     public Task<ApiKeysListResponse> GetApiKeysAsync(CancellationToken ct = default)
