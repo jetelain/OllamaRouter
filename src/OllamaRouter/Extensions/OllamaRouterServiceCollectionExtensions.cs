@@ -113,6 +113,11 @@ public static class OllamaRouterServiceCollectionExtensions
             sp.GetService<ICredentialStore>(),
             sp.GetService<ILoggerFactory>()?.CreateLogger<TargetApiKeyUnwrapPostProcessor>()));
 
+        if (HasExplicitNullModelCatalogUrl(configuration))
+        {
+            services.PostConfigure<OllamaRouterOptions>(opt => opt.ModelCatalog.Url = null);
+        }
+
         if (!enableTui)
         {
             services.PostConfigure<OllamaRouterOptions>(opt => opt.TerminalMonitoring.Enabled = false);
@@ -122,6 +127,10 @@ public static class OllamaRouterServiceCollectionExtensions
         // YARP memory config, keyed stores, TokenEstimator engine, probe timeout) - see above.
         var startupOptions = configuration.GetSection(OllamaRouterOptions.SectionName).Get<OllamaRouterOptions>()
             ?? new OllamaRouterOptions();
+        if (HasExplicitNullModelCatalogUrl(configuration))
+        {
+            startupOptions.ModelCatalog.Url = null;
+        }
         startupOptions.Normalize();
         startupOptions.DynamicContext.Normalize();
         startupOptions.StateDirectory = ResolveEffectiveStateDirectory(startupOptions, stateDirectory);
@@ -189,6 +198,22 @@ public static class OllamaRouterServiceCollectionExtensions
         }
 
         return AddOllamaRouterCore(services, options, stateDirectory, reprobeInterval, onlineCacheTtl, probeTimeout);
+    }
+
+    private static bool HasExplicitNullModelCatalogUrl(IConfiguration configuration)
+    {
+        var section = configuration.GetSection($"{OllamaRouterOptions.SectionName}:ModelCatalog");
+        foreach (var child in section.GetChildren())
+        {
+            if (string.Equals(child.Key, nameof(ModelCatalogOptions.Url), StringComparison.OrdinalIgnoreCase) &&
+                child.Value is null &&
+                !child.GetChildren().Any())
+            {
+                return true;
+            }
+        }
+
+        return false;
     }
 
     /// <summary>
@@ -446,13 +471,44 @@ public static class OllamaRouterServiceCollectionExtensions
             sp.GetService<ITargetAvailabilityService>(),
             sp.GetRequiredService<ILogger<ModelUninstallService>>()));
 
-        // Micro-benchmark engine (task #28): the candidate catalog is code-defined in v1
-        // (a config.json binding hook is out of scope), the "Benchmark" client carries no
+        // Externalized candidate model catalog (remote-first with AppData cache / air-gapped
+        // override and embedded fallback): Startup loads synchronously from AppData or embedded;
+        // the hosted background service fetches the remote catalog non-blockingly and refreshes
+        // periodically. Custom/test stateDirectory isolates models.json inside effectiveStateDirectory.
+        var defaultProductionStateDir = Path.Combine(
+            Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
+            "OllamaRouter",
+            "state");
+        var defaultCatalogFilePath = !string.IsNullOrWhiteSpace(stateDirectory) ||
+            !string.Equals(effectiveStateDirectory, defaultProductionStateDir, StringComparison.OrdinalIgnoreCase)
+            ? Path.Combine(effectiveStateDirectory, "models.json")
+            : Path.Combine(
+                Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
+                "OllamaRouter",
+                "models.json");
+
+        services.AddHttpClient("ModelCatalog", client =>
+        {
+            // Per-request timeout is enforced live via ModelCatalogOptions.HttpTimeoutSeconds
+            // inside CandidateModelCatalogService so runtime config reloads take effect immediately.
+            client.Timeout = System.Threading.Timeout.InfiniteTimeSpan;
+        })
+        .ConfigurePrimaryHttpMessageHandler(_ => new SocketsHttpHandler { PooledConnectionLifetime = TimeSpan.FromSeconds(10) });
+
+        services.AddSingleton<CandidateModelCatalogService>(sp => new CandidateModelCatalogService(
+            sp.GetRequiredService<IOptionsMonitor<OllamaRouterOptions>>(),
+            sp.GetRequiredService<IHttpClientFactory>().CreateClient("ModelCatalog"),
+            sp.GetRequiredService<ILogger<CandidateModelCatalogService>>(),
+            defaultCatalogFilePath));
+        services.AddSingleton<ICandidateModelCatalogProvider>(sp => sp.GetRequiredService<CandidateModelCatalogService>());
+        services.AddSingleton<IHostedService>(sp => sp.GetRequiredService<CandidateModelCatalogService>());
+        services.AddSingleton<IOptions<CandidateModelCatalogOptions>>(sp =>
+            new LiveCandidateModelCatalogOptions(sp.GetRequiredService<ICandidateModelCatalogProvider>()));
+
+        // Micro-benchmark engine (task #28): the "Benchmark" client carries no
         // client-level timeout (pulls are legitimately long; per-request CTS budgets apply)
         // and the runner persists <state>/benchmarks.json + <state>/targets-speed.json next
         // to targets-hardware.json (machine-generated state, never config/).
-        services.AddSingleton<IOptions<CandidateModelCatalogOptions>>(
-            MsOptions.Create(new CandidateModelCatalogOptions()));
         services.AddHttpClient("Benchmark", client =>
         {
             client.Timeout = System.Threading.Timeout.InfiniteTimeSpan;

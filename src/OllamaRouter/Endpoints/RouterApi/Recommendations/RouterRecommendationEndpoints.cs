@@ -52,10 +52,12 @@ public static class RouterRecommendationEndpoints
             // the curated 7-model DefaultModels in production; task #168) + the persisted
             // benchmark results (the runner is already backed by <state>/benchmarks.json) +
             // the fleet hardware profiles (<state>/targets-hardware.json).
+            var currentCatalog = catalog.Value;
             var matrix = engine.Generate(
                 benchmarkRunner.GetAllResults(),
-                catalog.Value.Models,
-                hardwareProfileLookup: name => fleetHardware.GetProfile(name));
+                currentCatalog.Models,
+                hardwareProfileLookup: name => fleetHardware.GetProfile(name),
+                roleFamilyPreference: currentCatalog.RoleFamilyPreference);
 
             if (matrix.Models.Count == 0 && matrix.Roles.Count == 0)
             {

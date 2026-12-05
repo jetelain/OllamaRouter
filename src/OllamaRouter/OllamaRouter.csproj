@@ -110,5 +110,8 @@
          at runtime via Assembly.GetManifestResourceStream (AOT-safe; no build-output
          file access). -->
     <EmbeddedResource Include="Services\Hardware\linux-hardware-probe.sh" />
+    <!-- Embedded fallback candidate model catalog (AOT-safe; consumed when remote and
+         AppData models.json are unavailable). -->
+    <EmbeddedResource Include="Options\models.json" />
   </ItemGroup>
 </Project>

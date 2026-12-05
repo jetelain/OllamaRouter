@@ -863,12 +863,125 @@ public class ModelCapabilityEngineTests
         public void SetStalePs(string url, JsonArray models) { }
     }
 
-    private static ModelCapabilityEngine CreateEngine(Mock<IOllamaModelCatalogClient>? catalogClient = null, IMemoryCache? memoryCache = null)
+    private static ModelCapabilityEngine CreateEngine(
+        Mock<IOllamaModelCatalogClient>? catalogClient = null,
+        IMemoryCache? memoryCache = null,
+        ICandidateModelCatalogProvider? candidateCatalog = null)
     {
         return new ModelCapabilityEngine(
             catalogClient?.Object ?? new Mock<IOllamaModelCatalogClient>().Object,
             memoryCache ?? new MemoryCache(new MemoryCacheOptions()),
             NullLogger<ModelCapabilityEngine>.Instance,
-            null);
+            null,
+            null,
+            null,
+            candidateCatalog);
+    }
+
+    private sealed class StubCatalogProvider : ICandidateModelCatalogProvider
+    {
+        public StubCatalogProvider(CandidateModelCatalogOptions catalog)
+        {
+            Current = catalog;
+        }
+
+        public CandidateModelCatalogOptions Current { get; }
+        public CandidateCatalogSnapshot GetSnapshot() => new(Current, CandidateCatalogSource.Embedded, DateTimeOffset.UtcNow);
+        public CandidateModel? FindModel(string? modelName) => Current.Models.FirstOrDefault(m => string.Equals(m.Name, modelName, StringComparison.OrdinalIgnoreCase));
+        public bool TryResolveCpuOffload(string? modelName, out bool allowCpuOffload, out CandidateModel? matchedModel)
+        {
+            var match = FindModel(modelName);
+            if (match is not null)
+            {
+                allowCpuOffload = match.AllowCpuOffload;
+                matchedModel = match;
+                return true;
+            }
+
+            allowCpuOffload = false;
+            matchedModel = null;
+            return false;
+        }
+        public Task<bool> RefreshAsync(CancellationToken cancellationToken = default) => Task.FromResult(false);
+    }
+
+    [Fact]
+    public void DeriveCapability_CatalogNonOffloadableMoe_IsVetoedOn8GbAndAllowedOn16GbWithoutElasticOffload()
+    {
+        var catalog = new CandidateModelCatalogOptions
+        {
+            Models =
+            [
+                new CandidateModel(
+                    "jetelain/Inkling-2-Mini:q4",
+                    [UsageRole.AgenticChat],
+                    "MoE", 26_200_000_000, 5_400_000_000, "UD-Q4_K_XL", 4, 24, 2, 128, 262_144, 16_384,
+                    CandidateModelClass.MoE, AllowCpuOffload: false, Family: "Inkling-2-Mini"),
+                new CandidateModel(
+                    "jetelain/Qwen4-35B-A3B:q4",
+                    [UsageRole.BasicModel],
+                    "MoE", 35_000_000_000, 3_000_000_000, "UD-Q4_K_XL", 4, 40, 2, 256, 262_144, 114_688,
+                    CandidateModelClass.MoE, AllowCpuOffload: true, Family: "Qwen4-35B-A3B")
+            ]
+        };
+
+        var engine = CreateEngine(candidateCatalog: new StubCatalogProvider(catalog));
+        var inklingMeta = new ModelMetadata("jetelain/Inkling-2-Mini:q4", 0, 26_200_000_000, 128, "inkling2_loop", 16_384, true, null, 262_144, null);
+        var qwen4Meta = new ModelMetadata("jetelain/Qwen4-35B-A3B:q4", 0, 35_000_000_000, 256, "qwen4moe", 114_688, true, null, 262_144, null);
+        var unknownMoeMeta = new ModelMetadata("custom-moe:latest", 0, 30_000_000_000, 64, "mixtral", 32_768, true, null, 131_072, null);
+
+        var inkling8gb = engine.DeriveCapability(inklingMeta, "laptop", Target("8gb"), null);
+        var inkling16gb = engine.DeriveCapability(inklingMeta, "desktop", Target("16gb"), null);
+        var inklingPinnedMoe = engine.DeriveCapability(inklingMeta, "laptop", Target("8gb"), "Moe");
+        var qwen4_8gb = engine.DeriveCapability(qwen4Meta, "laptop", Target("8gb"), null);
+        var unknown8gb = engine.DeriveCapability(unknownMoeMeta, "laptop", Target("8gb"), null);
+
+        Assert.Equal(ModelArchitectureKind.Moe, inkling8gb.Architecture);
+        Assert.False(inkling8gb.AllowCpuOffload);
+        Assert.False(inkling8gb.IsCpuOffloadCapable);
+        Assert.False(inkling8gb.HardwareCapable);
+
+        Assert.True(inkling16gb.HardwareCapable);
+        Assert.False(inkling16gb.IsCpuOffloadCapable);
+
+        // Explicit Moe pin overrides catalog restriction.
+        Assert.True(inklingPinnedMoe.IsCpuOffloadCapable);
+        Assert.True(inklingPinnedMoe.HardwareCapable);
+
+        // Cataloged offloadable MoE remains 8 GB capable.
+        Assert.True(qwen4_8gb.AllowCpuOffload);
+        Assert.True(qwen4_8gb.IsCpuOffloadCapable);
+        Assert.True(qwen4_8gb.HardwareCapable);
+
+        // Uncataloged MoE falls back to permissive CPU-offload capability.
+        Assert.Null(unknown8gb.AllowCpuOffload);
+        Assert.True(unknown8gb.IsCpuOffloadCapable);
+        Assert.True(unknown8gb.HardwareCapable);
+    }
+
+    [Fact]
+    public void DeriveCapability_LargeDenseWithCatalogAllowCpuOffloadTrue_IsHardwareCapableAndOffloadCapable()
+    {
+        var catalog = new CandidateModelCatalogOptions
+        {
+            Models =
+            [
+                new CandidateModel(
+                    "jetelain/Flint:q4",
+                    [UsageRole.AgenticChat],
+                    "MoE", 39_800_000_000, 2_500_000_000, "UD-Q4_K_XL", 4, 49, 2, 128, 262_144, 131_072,
+                    CandidateModelClass.MoE, AllowCpuOffload: true, Family: "Flint")
+            ]
+        };
+
+        var engine = CreateEngine(candidateCatalog: new StubCatalogProvider(catalog));
+        // Metadata missing expert_count and "moe" family -> classified as LargeDense, yet catalog says AllowCpuOffload = true.
+        var denseLikeMeta = new ModelMetadata("jetelain/Flint:q4", 0, 39_800_000_000, 0, "gemma3", 131_072, true, null, 262_144, null);
+
+        var cap8gb = engine.DeriveCapability(denseLikeMeta, "laptop", Target("8gb"), null);
+        Assert.Equal(ModelArchitectureKind.LargeDense, cap8gb.Architecture);
+        Assert.True(cap8gb.AllowCpuOffload);
+        Assert.True(cap8gb.IsCpuOffloadCapable);
+        Assert.True(cap8gb.HardwareCapable);
     }
 }

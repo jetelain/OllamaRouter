@@ -109,6 +109,31 @@ Example `config/config.json`:
 | `TerminalMonitoring:RefreshIntervalSeconds` | Refresh interval in seconds for the in-terminal live monitor. Defaults to `2.0` (**live**). |
 | `ApiSecurity:RequireKeyForAllEndpoints` | When `true`, extends API key enforcement to **every** endpoint (reads, `/monitor*`, proxy paths, runtime actions). Defaults to `false` (**live**). See [API key security](#api-key-security). |
 | `ApiSecurity:DefaultKeyRotationHours` | Auto-rotation interval (in hours) for the auto-generated default key. Defaults to `24` (**live**). |
+| `ModelCatalog:Url` | Remote curated candidate model catalog JSON URL used by benchmarking, role recommendations, and per-model CPU-offload checks. Defaults to `https://nightcodeforge.dev/models.json`. Valid remote responses are cached atomically to `ModelCatalog:LocalFilePath` (`%LOCALAPPDATA%\OllamaRouter\models.json` by default). Set to `""` (empty string) or `null` to disable remote fetching for strict air-gapped deployments. |
+| `ModelCatalog:LocalFilePath` | Optional override path for the local AppData `models.json` cache / air-gapped catalog file. Defaults to `%LOCALAPPDATA%\OllamaRouter\models.json` (`<stateDirectory>\models.json` when an explicit state directory is configured). Used when offline, when `Url` is empty, or at startup before the background refresh completes; falls back to the embedded `models.json` if missing or invalid. |
+| `ModelCatalog:RefreshIntervalHours` | Periodic background refresh interval (in hours) for fetching `ModelCatalog:Url`. Defaults to `24`. Values `<= 0` disable periodic background refreshes (startup fetch still runs if `Url` is set). |
+| `ModelCatalog:HttpTimeoutSeconds` | HTTP request timeout (in seconds) when fetching `ModelCatalog:Url`. Defaults to `10`. Values `<= 0` clamp to `10`. |
+
+### `models.json` optional `benchmarks` schema
+
+Each model entry in `models.json` may include an optional `benchmarks` array of reference benchmark scorecards (surfaced on `GET /api/router/benchmark/candidates` and consumed by `BenchmarkPerformancePredictor`):
+
+```json
+{
+  "name": "NightCodeForge-v1",
+  "score": 0.78,
+  "inputTokens": 120000,
+  "cachedInputTokens": 850000,
+  "outputTokens": 45000,
+  "durationSeconds": 1800.0,
+  "outputTokensPerSecond": 50.0,
+  "hardware": "Evo-X2 96GB ROCm",
+  "inputTokensPerSecond": 100.0
+}
+```
+
+- `name`, `score` (`>= 0`), `inputTokens` (uncached input tokens, `>= 0`), `cachedInputTokens` (`>= 0` or `null`), `outputTokens` (`>= 0`), `durationSeconds` (`> 0`), and `outputTokensPerSecond` (`> 0`) are required for each entry; `hardware` and `inputTokensPerSecond` (`> 0`) are optional.
+- `BenchmarkPerformancePredictor` separates reference LLM decode time (`outputTokens / outputTokensPerSecond`, and optionally prefill `inputTokens / inputTokensPerSecond`) from fixed harness/tool/verification overhead so duration scales realistically to the user's measured hardware throughput.
 
 ### Live vs. startup-scoped rebinding
 

@@ -50,7 +50,8 @@ public class RecommendationEngineTests
         [UsageRole.BasicModel, UsageRole.JuniorDeveloper, UsageRole.AgenticChat,
          UsageRole.SoftwareArchitect, UsageRole.SeniorDeveloper],
         "MoE", 35_000_000_000, 3_200_000_000, "q4", 4, 41, 2, 128, 262_144, 131_072,
-        ModelClass: CandidateModelClass.MoE);
+        ModelClass: CandidateModelClass.MoE,
+        AllowCpuOffload: true);
 
     private static NodeHardwareProfile Profile(string name, long totalFastMemoryMB) => new(
         name, "linux", "x64", false, 32_768, SystemRamType.Ddr5,
@@ -854,5 +855,80 @@ public class RecommendationEngineTests
             Assert.Equal(profile.Quantization, parsed.Quantization);
             Assert.Equal(profile.Nodes.Count, parsed.Nodes.Count);
         }
+    }
+
+    // ------------------------------------------------------------------
+    //  Non-offloadable MoE + externalized roleFamilyPreference
+    // ------------------------------------------------------------------
+
+    [Fact]
+    public void Generate_NonOffloadableMoe_UsesStrictCeilingAndNullBaseline()
+    {
+        var engine = new RecommendationEngine();
+        var nonOffloadMoe = new CandidateModel(
+            "jetelain/Inkling-2-Mini:q4",
+            [UsageRole.AgenticChat, UsageRole.SoftwareArchitect, UsageRole.SeniorDeveloper],
+            "MoE", 26_200_000_000, 5_400_000_000, "UD-Q4_K_XL", 4, 24, 2, 128, 262_144, 16_384,
+            ModelClass: CandidateModelClass.MoE,
+            AllowCpuOffload: false,
+            Family: "Inkling-2-Mini",
+            QualityRank: 4);
+
+        var results = new[]
+        {
+            new BenchmarkTargetResult(Desktop, BenchmarkRunStatus.Succeeded, FixedStamp, FixedStamp,
+            [
+                Row("jetelain/Inkling-2-Mini:q4", 131_072, 35.0),
+                Row("jetelain/Inkling-2-Mini:q4", 163_840, 12.0, viable: false, reason: "below-threshold")
+            ])
+        };
+
+        var matrix = engine.Generate(results, [nonOffloadMoe], generatedAt: FixedStamp);
+        var modelProfile = matrix.Models["jetelain/Inkling-2-Mini:q4"];
+        var node = Assert.Single(modelProfile.Nodes);
+        Assert.Equal(131_072, node.ContextCeiling); // strict ceiling — NOT 262,144 NativeContext
+        Assert.Null(node.BaselineContext);
+        Assert.Equal(131_072, matrix.Roles["agentic_chat"].RecommendedContextWindow);
+    }
+
+    [Fact]
+    public void Generate_CustomRoleFamilyPreference_OverridesDefaultTieBreak()
+    {
+        var engine = new RecommendationEngine();
+        var qwen36 = new CandidateModel(
+            "jetelain/Qwen3.6-35B-A3B:q4",
+            [UsageRole.BasicModel, UsageRole.AgenticChat],
+            "MoE", 35_000_000_000, 3_200_000_000, "UD-Q4_K_XL", 4, 41, 2, 128, 262_144, 65_536,
+            ModelClass: CandidateModelClass.MoE,
+            AllowCpuOffload: true,
+            Family: "Qwen3.6-35B-A3B",
+            QualityRank: 5);
+        var qwen4 = new CandidateModel(
+            "jetelain/Qwen4-35B-A3B:q4",
+            [UsageRole.BasicModel, UsageRole.AgenticChat],
+            "MoE", 35_000_000_000, 3_000_000_000, "UD-Q4_K_XL", 4, 40, 2, 256, 262_144, 114_688,
+            ModelClass: CandidateModelClass.MoE,
+            AllowCpuOffload: true,
+            Family: "Qwen4-35B-A3B",
+            QualityRank: 5);
+
+        var results = new[]
+        {
+            new BenchmarkTargetResult(Desktop, BenchmarkRunStatus.Succeeded, FixedStamp, FixedStamp,
+            [
+                Row("jetelain/Qwen3.6-35B-A3B:q4", 131_072, 45.0),
+                Row("jetelain/Qwen4-35B-A3B:q4", 131_072, 30.0)
+            ])
+        };
+
+        var customPref = new Dictionary<UsageRole, IReadOnlyList<string>>
+        {
+            [UsageRole.BasicModel] = ["Qwen4-35B-A3B", "Qwen3.6-35B-A3B"],
+            [UsageRole.AgenticChat] = ["Qwen3.6-35B-A3B", "Qwen4-35B-A3B"]
+        };
+
+        var matrix = engine.Generate(results, [qwen36, qwen4], generatedAt: FixedStamp, roleFamilyPreference: customPref);
+        Assert.Equal("jetelain/Qwen4-35B-A3B:q4", matrix.Roles["basic"].Model);
+        Assert.Equal("jetelain/Qwen3.6-35B-A3B:q4", matrix.Roles["agentic_chat"].Model);
     }
 }

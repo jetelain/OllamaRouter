@@ -823,7 +823,7 @@ public sealed class RoutingDecisionService : IRoutingDecisionService
     /// </summary>
     internal static int ContextCapacityForFit(TargetModelCapability capability, ModelThresholds? thresholds)
     {
-        return capability.Architecture == ModelArchitectureKind.Moe
+        return capability.IsCpuOffloadCapable
             ? ModelCapabilityEngine.GetMoeExtensibleCapacity(capability, thresholds?.MaxContextTokens)
             : capability.CMax;
     }
@@ -875,7 +875,9 @@ public sealed class RoutingDecisionService : IRoutingDecisionService
     {
         var targetClass = GetTargetClass(maxVramMB);
 
-        if (capability.Architecture == ModelArchitectureKind.LargeDense)
+        if ((capability.Architecture == ModelArchitectureKind.LargeDense ||
+             capability.Architecture == ModelArchitectureKind.Moe) &&
+            !capability.IsCpuOffloadCapable)
         {
             // The role is decided by the target's OWN pre-configured capacity (task #25):
             // the same additive margin-adjusted requirement used for Stage-1 qualification

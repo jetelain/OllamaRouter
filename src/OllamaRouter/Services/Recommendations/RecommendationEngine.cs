@@ -56,10 +56,12 @@ public sealed class RecommendationEngine : IRecommendationEngine
         IReadOnlyList<BenchmarkTargetResult> benchmarkResults,
         IReadOnlyList<CandidateModel> catalog,
         Func<string, NodeHardwareProfile?>? hardwareProfileLookup = null,
-        DateTimeOffset? generatedAt = null)
+        DateTimeOffset? generatedAt = null,
+        IReadOnlyDictionary<UsageRole, IReadOnlyList<string>>? roleFamilyPreference = null)
     {
         ArgumentNullException.ThrowIfNull(benchmarkResults);
         ArgumentNullException.ThrowIfNull(catalog);
+        var familyPreference = roleFamilyPreference ?? CandidateModelCatalogOptions.DefaultRoleFamilyPreference;
 
         // 1. Input gate: terminal-status targets only, in result (queue) order, deduplicated.
         var orderedTargets = new List<string>();
@@ -112,11 +114,11 @@ public sealed class RecommendationEngine : IRecommendationEngine
                     continue;
                 }
 
-                var isMoe = string.Equals(model.Architecture, "MoE", StringComparison.OrdinalIgnoreCase);
+                var isElasticOffload = model.AllowCpuOffload;
                 var profile = new NodeRoleProfile(
                     Target: target,
-                    ContextCeiling: isMoe ? model.NativeContext : ceilingRow.NumCtx,
-                    BaselineContext: isMoe ? ceilingRow.NumCtx : null,
+                    ContextCeiling: isElasticOffload ? model.NativeContext : ceilingRow.NumCtx,
+                    BaselineContext: isElasticOffload ? ceilingRow.NumCtx : null,
                     TokensPerSecond: ceilingRow.DecodeTokensPerSecond,
                     VramMB: vramMB);
 
@@ -174,7 +176,7 @@ public sealed class RecommendationEngine : IRecommendationEngine
             foreach (var model in pool)
             {
                 if (winner is null ||
-                    CompareForRole(model, modelNodes[model.Name], usageRole, winner!, winnerNodes) < 0)
+                    CompareForRole(model, modelNodes[model.Name], usageRole, winner!, winnerNodes, familyPreference) < 0)
                 {
                     (winner, winnerNodes) = (model, modelNodes[model.Name]);
                 }
@@ -211,22 +213,6 @@ public sealed class RecommendationEngine : IRecommendationEngine
     }
 
     /// <summary>
-    /// Role-specific MoE family preference (Ordinal match on <see cref="CandidateModel.Family"/>);
-    /// first entry = preferred. Families not in the list get position = list length (they sort
-    /// after the listed families, their relative order falling through to the ceiling / tps /
-    /// catalog-order keys — deterministic).
-    /// </summary>
-    private static readonly IReadOnlyDictionary<UsageRole, string[]> MoEFamilyPreference =
-        new Dictionary<UsageRole, string[]>
-        {
-            [UsageRole.BasicModel] = ["Qwen3.6-35B-A3B", "Flint"],
-            [UsageRole.AgenticChat] = ["Qwen3.6-35B-A3B", "Flint"],
-            [UsageRole.JuniorDeveloper] = ["Flint", "Qwen3.6-35B-A3B"],
-            [UsageRole.SoftwareArchitect] = ["Flint", "Qwen3.6-35B-A3B"],
-            [UsageRole.SeniorDeveloper] = ["Flint", "Qwen3.6-35B-A3B"],
-        };
-
-    /// <summary>
     /// The role comparator (task #168), first non-tie decides: (1) <c>QualityRank</c>
     /// ascending (catalog: Ornith 1 > Qwen3.8-27B:latest 2 > iq3 3; Q8 MoE 4 > Q4 MoE 5),
     /// (2) role-specific MoE family preference, (3) max-node <c>ContextCeiling</c> descending,
@@ -238,7 +224,8 @@ public sealed class RecommendationEngine : IRecommendationEngine
     /// </summary>
     private static int CompareForRole(
         CandidateModel candidate, IReadOnlyList<NodeRoleProfile> candidateNodes,
-        UsageRole usageRole, CandidateModel winner, IReadOnlyList<NodeRoleProfile> winnerNodes)
+        UsageRole usageRole, CandidateModel winner, IReadOnlyList<NodeRoleProfile> winnerNodes,
+        IReadOnlyDictionary<UsageRole, IReadOnlyList<string>> familyPreference)
     {
         var byQuality = candidate.QualityRank - winner.QualityRank;
         if (byQuality != 0)
@@ -246,7 +233,8 @@ public sealed class RecommendationEngine : IRecommendationEngine
             return byQuality;
         }
 
-        var byFamily = FamilyPosition(usageRole, candidate.Family) - FamilyPosition(usageRole, winner.Family);
+        var byFamily = FamilyPosition(usageRole, candidate.Family, familyPreference) -
+                       FamilyPosition(usageRole, winner.Family, familyPreference);
         if (byFamily != 0)
         {
             return byFamily;
@@ -266,11 +254,25 @@ public sealed class RecommendationEngine : IRecommendationEngine
     /// The family's index in the role's ordered preference list, or the list length for
     /// unknown families (sorts after the listed families).
     /// </summary>
-    private static int FamilyPosition(UsageRole role, string family)
+    private static int FamilyPosition(
+        UsageRole role,
+        string family,
+        IReadOnlyDictionary<UsageRole, IReadOnlyList<string>> familyPreference)
     {
-        var list = MoEFamilyPreference[role];
-        var index = list.AsSpan().IndexOf(family, StringComparer.Ordinal);
-        return index < 0 ? list.Length : index;
+        if (!familyPreference.TryGetValue(role, out var list) || list.Count == 0)
+        {
+            return 0;
+        }
+
+        for (var i = 0; i < list.Count; i++)
+        {
+            if (string.Equals(list[i], family, StringComparison.Ordinal))
+            {
+                return i;
+            }
+        }
+
+        return list.Count;
     }
 
     /// <summary>
