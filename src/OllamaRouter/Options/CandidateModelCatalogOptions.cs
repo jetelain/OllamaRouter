@@ -1,5 +1,8 @@
+using System.Reflection;
+using System.Text.Json;
 using System.Text.Json.Serialization;
-using Microsoft.Extensions.Options;
+using OllamaRouter.Serialization;
+using OllamaRouter.Services.Recommendations;
 
 namespace OllamaRouter.Options;
 
@@ -10,7 +13,7 @@ namespace OllamaRouter.Options;
 [JsonConverter(typeof(JsonStringEnumConverter<CandidateModelClass>))]
 public enum CandidateModelClass
 {
-    /// <summary>Lightweight-active MoE (CPU-offload-eligible tier).</summary>
+    /// <summary>Lightweight-active MoE tier (per-model CPU-offload eligibility via <see cref="CandidateModel.AllowCpuOffload"/>).</summary>
     MoE = 0,
 
     /// <summary>Flagship/expert tier (dense + hybrid frontiers; higher tier value).</summary>
@@ -44,12 +47,26 @@ public sealed record CandidateModel(
     [property: JsonPropertyName("estimatedWeightsMB")] double? EstimatedWeightsMB = null,
     [property: JsonPropertyName("kvBytesPerToken")] double? KvBytesPerToken = null,
     [property: JsonPropertyName("family")] string Family = "",
-    [property: JsonPropertyName("qualityRank")] int QualityRank = 0);
+    [property: JsonPropertyName("qualityRank")] int QualityRank = 0,
+    [property: JsonPropertyName("benchmarks")]
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    IReadOnlyList<CandidateModelBenchmark>? Benchmarks = null);
 
 /// <summary>
-/// Options for the candidate model catalog used by the micro-benchmark engine (task #28).
-/// Code-defined in v1 (not config-bound); the <see cref="Models"/> property carries the
-/// curated seed catalog and <see cref="BenchmarkContextLadder"/> the default context sizes.
+/// Wire/file schema v1 for an externalized candidate model catalog (<c>models.json</c> hosted
+/// remotely, cached in AppData for air-gapped deployments, or embedded as fallback).
+/// </summary>
+public sealed record CandidateModelCatalogDocument(
+    [property: JsonPropertyName("schemaVersion")] int SchemaVersion = 1,
+    [property: JsonPropertyName("updatedAt")] DateTimeOffset? UpdatedAt = null,
+    [property: JsonPropertyName("benchmarkContextLadder")] IReadOnlyList<int>? BenchmarkContextLadder = null,
+    [property: JsonPropertyName("roleFamilyPreference")] Dictionary<string, IReadOnlyList<string>>? RoleFamilyPreference = null,
+    [property: JsonPropertyName("models")] IReadOnlyList<CandidateModel>? Models = null);
+
+/// <summary>
+/// Options for the candidate model catalog used by the micro-benchmark engine (task #28) and
+/// hardware-aware capability/recommendation services. Loaded dynamically from the remote
+/// catalog URL (with AppData <c>models.json</c> cache/override and embedded fallback).
 /// </summary>
 public sealed class CandidateModelCatalogOptions
 {
@@ -70,187 +87,369 @@ public sealed class CandidateModelCatalogOptions
     /// Default benchmark context ladder (tokens), ascending — the empirical breakpoints of the
     /// curated <c>jetelain/*</c> catalog (task #167): 32k / 48k / 64k / 96k / 128k / 160k /
     /// 192k / 256k. <c>131072</c> (128k) is the downstream role-eligibility floor
-    /// (hardware-aware role selection requires ≥ 128k viable context). The Modelfile
-    /// <c>PARAMETER num_ctx</c> values are conservative defaults, NEVER a cap — all curated
-    /// models natively support 262,144 tokens when <c>options.num_ctx</c> is passed at runtime.
+    /// (hardware-aware role selection requires ≥ 128k viable context).
     /// </summary>
-    public IReadOnlyList<int> BenchmarkContextLadder { get; set; } =
+    public static readonly IReadOnlyList<int> DefaultBenchmarkContextLadder =
         new[] { 32768, 49152, 65536, 98304, 131072, 163840, 196608, 262144 };
 
     /// <summary>
-    /// The curated seed catalog. Code-defined in v1; a config.json binding hook is out of scope.
+    /// Default role-specific family preference used by <see cref="RecommendationEngine"/> when
+    /// tie-breaking equally ranked candidates.
     /// </summary>
-    public IReadOnlyList<CandidateModel> Models { get; set; } = DefaultModels;
+    public static readonly IReadOnlyDictionary<UsageRole, IReadOnlyList<string>> DefaultRoleFamilyPreference =
+        new Dictionary<UsageRole, IReadOnlyList<string>>
+        {
+            [UsageRole.BasicModel] = new[] { "Qwen3.6-35B-A3B", "Flint" },
+            [UsageRole.AgenticChat] = new[] { "Qwen3.6-35B-A3B", "Flint" },
+            [UsageRole.JuniorDeveloper] = new[] { "Flint", "Qwen3.6-35B-A3B" },
+            [UsageRole.SoftwareArchitect] = new[] { "Flint", "Qwen3.6-35B-A3B" },
+            [UsageRole.SeniorDeveloper] = new[] { "Flint", "Qwen3.6-35B-A3B" },
+        };
+
+    private static readonly Lazy<CandidateModelCatalogDocument> EmbeddedDocument = new(LoadEmbeddedDocumentCore);
+
+    public CandidateModelCatalogOptions()
+    {
+        BenchmarkContextLadder = DefaultBenchmarkContextLadder;
+        RoleFamilyPreference = DefaultRoleFamilyPreference;
+        Models = DefaultModels;
+    }
+
+    private CandidateModelCatalogOptions(bool _)
+    {
+    }
 
     /// <summary>
-    /// The curated default catalog (task #166): the 7 <c>jetelain/*</c> models, verified
-    /// against real Modelfiles and hardware benchmarks (8 GB + 64 GB RAM, 16 GB + 64 GB RAM,
-    /// 64 GB unified, 96 GB unified / 88 GB TTM). Two MoE families (Flint, Qwen3.6-35B-A3B)
-    /// stay CPU-offload-eligible and carry ALL five roles (junior/basic first per family);
-    /// the Qwen3.8-27B dense flagships and the Ornith-1.5-122b hybrid frontier are strict
-    /// (no CPU offload) and target the expert roles. Declaration order is the final
-    /// catalog-order tie-break (MoE first: junior/basic-primary, then the dense flagships,
-    /// then the frontier).
+    /// Default benchmark context ladder (tokens), ascending.
     /// </summary>
-    public static readonly IReadOnlyList<CandidateModel> DefaultModels = new CandidateModel[]
+    public IReadOnlyList<int> BenchmarkContextLadder { get; set; } = DefaultBenchmarkContextLadder;
+
+    /// <summary>
+    /// Role-specific family preference order (Ordinal match on <see cref="CandidateModel.Family"/>).
+    /// </summary>
+    public IReadOnlyDictionary<UsageRole, IReadOnlyList<string>> RoleFamilyPreference { get; set; } = DefaultRoleFamilyPreference;
+
+    /// <summary>
+    /// The curated candidate model list. Defaults to <see cref="DefaultModels"/> (loaded from the
+    /// embedded <c>Options/models.json</c> resource).
+    /// </summary>
+    public IReadOnlyList<CandidateModel> Models { get; set; } = Array.Empty<CandidateModel>();
+
+    /// <summary>
+    /// The curated default catalog loaded from the embedded <c>Options/models.json</c> resource
+    /// (7 verified <c>jetelain/*</c> models). CPU-offload eligibility is encoded per model via
+    /// <see cref="CandidateModel.AllowCpuOffload"/> rather than assumed for all MoE architectures.
+    /// </summary>
+    public static IReadOnlyList<CandidateModel> DefaultModels =>
+        EmbeddedDocument.Value.Models
+        ?? throw new InvalidOperationException("Embedded models.json resource contains no models.");
+
+    /// <summary>
+    /// Loads the embedded <c>Options/models.json</c> catalog document (AOT-safe via
+    /// <see cref="Assembly.GetManifestResourceStream(string)"/> and
+    /// <see cref="OllamaRouterJsonSerializerContext.Default"/>).
+    /// </summary>
+    public static CandidateModelCatalogOptions LoadEmbeddedCatalog(out DateTimeOffset? updatedAt)
     {
-        new CandidateModel(
-            Name: "jetelain/Flint:q4",
-            Roles: [UsageRole.JuniorDeveloper, UsageRole.BasicModel, UsageRole.AgenticChat,
-                UsageRole.SoftwareArchitect, UsageRole.SeniorDeveloper],
-            Architecture: "MoE",
-            TotalParams: 39_800_000_000,
-            ActiveParams: 2_500_000_000,
-            Quantization: "UD-Q4_K_XL",
-            BitsPerWeight: 4,
-            Layers: 49,
-            KvHeads: 2,
-            HeadDim: 128,
-            NativeContext: 262_144,
-            DefaultContext: 131_072,
-            ModelClass: CandidateModelClass.MoE,
-            AllowCpuOffload: true,
-            // Resident footprint of the UD-Q4_K_XL mixed-precision GGUF (23.3 GB ≈ 23,859 MiB;
-            // the parametric 39.8B × 4 bpw formula would understate the UD layout).
-            EstimatedWeightsMB: 23_859,
-            // Calibrated 2 KB/tok: 14 full-attention + 35 sliding-window (513 tok) layers;
-            // 2048 × 262 144 / 2^20 = 512 MiB @ 256k (the measured "0.5 GiB KV" anchor).
-            KvBytesPerToken: 2_048,
-            Family: "Flint",
-            QualityRank: 5),
-        new CandidateModel(
-            Name: "jetelain/Flint:q8",
-            Roles: [UsageRole.JuniorDeveloper, UsageRole.BasicModel, UsageRole.AgenticChat,
-                UsageRole.SoftwareArchitect, UsageRole.SeniorDeveloper],
-            Architecture: "MoE",
-            TotalParams: 39_800_000_000,
-            ActiveParams: 2_500_000_000,
-            Quantization: "Q8_0",
-            BitsPerWeight: 8,
-            Layers: 49,
-            KvHeads: 2,
-            HeadDim: 128,
-            NativeContext: 262_144,
-            DefaultContext: 131_072,
-            ModelClass: CandidateModelClass.MoE,
-            AllowCpuOffload: true,
-            // Resident footprint of the Q8_0 GGUF (39.4 GB ≈ 40,346 MiB).
-            EstimatedWeightsMB: 40_346,
-            KvBytesPerToken: 2_048,
-            Family: "Flint",
-            QualityRank: 4),
-        new CandidateModel(
-            Name: "jetelain/Qwen3.6-35B-A3B:q4",
-            Roles: [UsageRole.BasicModel, UsageRole.JuniorDeveloper, UsageRole.AgenticChat,
-                UsageRole.SoftwareArchitect, UsageRole.SeniorDeveloper],
-            Architecture: "MoE",
-            TotalParams: 35_000_000_000,
-            ActiveParams: 3_200_000_000,
-            Quantization: "UD-Q4_K_XL",
-            BitsPerWeight: 4,
-            Layers: 41,
-            KvHeads: 2,
-            HeadDim: 128,
-            NativeContext: 262_144,
-            DefaultContext: 65_536,
-            ModelClass: CandidateModelClass.MoE,
-            AllowCpuOffload: true,
-            // Resident footprint: 21.3 GB UD-Q4_K_XL model + bundled mmproj-BF16 (≈ 22,528 MiB).
-            EstimatedWeightsMB: 22_528,
-            // Calibrated 22 KB/tok (measured q8_0 KV, all 41 layers): 22 528 × 262 144 / 2^20 =
-            // 5 632 MiB @ 256k.
-            KvBytesPerToken: 22_528,
-            Family: "Qwen3.6-35B-A3B",
-            QualityRank: 5),
-        new CandidateModel(
-            Name: "jetelain/Qwen3.6-35B-A3B:code",
-            Roles: [UsageRole.BasicModel, UsageRole.JuniorDeveloper, UsageRole.AgenticChat,
-                UsageRole.SoftwareArchitect, UsageRole.SeniorDeveloper],
-            Architecture: "MoE",
-            TotalParams: 35_000_000_000,
-            ActiveParams: 3_200_000_000,
-            Quantization: "UD-Q8_K_XL",
-            BitsPerWeight: 8,
-            Layers: 41,
-            KvHeads: 2,
-            HeadDim: 128,
-            NativeContext: 262_144,
-            DefaultContext: 131_072,
-            ModelClass: CandidateModelClass.MoE,
-            AllowCpuOffload: true,
-            // Resident footprint: 36.4 GB UD-Q8_K_XL model + bundled mmproj-BF16 (≈ 40,960 MiB).
-            EstimatedWeightsMB: 40_960,
-            KvBytesPerToken: 22_528,
-            Family: "Qwen3.6-35B-A3B",
-            QualityRank: 4),
-        new CandidateModel(
-            Name: "jetelain/Qwen3.8-27B:iq3",
-            Roles: [UsageRole.AgenticChat, UsageRole.SoftwareArchitect, UsageRole.SeniorDeveloper],
-            Architecture: "Dense",
-            TotalParams: 27_800_000_000,
-            ActiveParams: null,
-            Quantization: "UD-IQ3_S",
-            BitsPerWeight: 3,
-            Layers: 65,
-            KvHeads: 4,
-            HeadDim: 256,
-            NativeContext: 262_144,
-            DefaultContext: 49_152,
-            ModelClass: CandidateModelClass.Expert,
-            AllowCpuOffload: false,
-            // Resident footprint: 11.2 GB UD-IQ3_S model + bundled mmproj-BF16 (≈ 12,288 MiB).
-            EstimatedWeightsMB: 12_288,
-            // Calibrated 65 KB/tok (measured q8_0 KV): 65 536 × 262 144 / 2^20 = 16 384 MiB @ 256k.
-            KvBytesPerToken: 65_536,
-            Family: "Qwen3.8-27B",
-            QualityRank: 3),
-        new CandidateModel(
-            Name: "jetelain/Qwen3.8-27B:latest",
-            Roles: [UsageRole.AgenticChat, UsageRole.SoftwareArchitect, UsageRole.SeniorDeveloper],
-            Architecture: "Dense",
-            TotalParams: 27_800_000_000,
-            ActiveParams: null,
-            Quantization: "UD-Q4_K_XL",
-            BitsPerWeight: 4,
-            Layers: 65,
-            KvHeads: 4,
-            HeadDim: 256,
-            NativeContext: 262_144,
-            DefaultContext: 131_072,
-            ModelClass: CandidateModelClass.Expert,
-            AllowCpuOffload: false,
-            // Resident footprint: 16.4 GB UD-Q4_K_XL model + bundled mmproj-BF16 (≈ 18,944 MiB).
-            EstimatedWeightsMB: 18_944,
-            KvBytesPerToken: 65_536,
-            Family: "Qwen3.8-27B",
-            QualityRank: 2),
-        new CandidateModel(
-            Name: "jetelain/Ornith-1.5-122b:latest",
-            Roles: [UsageRole.SoftwareArchitect, UsageRole.SeniorDeveloper],
-            Architecture: "Hybrid MoE",
-            TotalParams: 124_600_000_000,
-            ActiveParams: 10_000_000_000,
-            Quantization: "UD-Q4_K_XL",
-            BitsPerWeight: 4,
-            Layers: 49,
-            KvHeads: 2,
-            HeadDim: 128,
-            NativeContext: 262_144,
-            DefaultContext: 131_072,
-            ModelClass: CandidateModelClass.Expert,
-            // Architectural MoE, but the ~80.6 GB resident weights are NEVER CPU-offloaded
-            // (it requires ≥88 GB VRAM, 100% resident): strict dense sizing path.
-            AllowCpuOffload: false,
-            // MEASURED resident-footprint anchor (maintainer-confirmed, task #166 Q1):
-            // observed 82.04 GB total resident @ 256k (78 239 MiB) minus the 256k KV
-            // (6 656 MiB at 26 KB/tok). The on-disk figure is 82 534 MiB (80.6 GiB = 79.7 GB
-            // split GGUF + 0.91 GB mmproj-BF16) — kept as the file-size reference only.
-            // Ornith's ~0.6 GiB fixed SSM recurrent state is folded into this anchor.
-            EstimatedWeightsMB: 71_583,
-            // Calibrated 26 KB/tok: 12 full-attention layers + 36 SSM/recurrent layers;
-            // 26 624 × 262 144 / 2^20 = 6 656 MiB @ 256k (the measured "~6.5 GiB KV" anchor).
-            KvBytesPerToken: 26_624,
-            Family: "Ornith-1.5",
-            QualityRank: 1)
-    };
+        var doc = EmbeddedDocument.Value;
+        if (!TryValidateDocument(doc, out var catalog, out updatedAt, out var error) || catalog is null)
+        {
+            throw new InvalidOperationException($"Embedded models.json resource is invalid: {error}");
+        }
+
+        return catalog;
+    }
+
+    /// <summary>
+    /// Parses and validates a raw <c>models.json</c> payload using the source-generated AOT JSON
+    /// context. Returns false with a diagnostic message on invalid JSON or invariant violations.
+    /// </summary>
+    public static bool TryParseAndValidateDocument(
+        string json,
+        out CandidateModelCatalogOptions? catalog,
+        out DateTimeOffset? updatedAt,
+        out string? error)
+    {
+        catalog = null;
+        updatedAt = null;
+        error = null;
+
+        if (string.IsNullOrEmpty(json))
+        {
+            error = "Catalog JSON payload is empty.";
+            return false;
+        }
+
+        if (json[0] == '\uFEFF')
+        {
+            json = json[1..];
+        }
+
+        if (string.IsNullOrWhiteSpace(json))
+        {
+            error = "Catalog JSON payload is empty.";
+            return false;
+        }
+
+        CandidateModelCatalogDocument? doc;
+        try
+        {
+            doc = JsonSerializer.Deserialize(json, OllamaRouterJsonSerializerContext.Default.CandidateModelCatalogDocument);
+        }
+        catch (JsonException ex)
+        {
+            error = $"Invalid catalog JSON: {ex.Message}";
+            return false;
+        }
+
+        return TryValidateDocument(doc, out catalog, out updatedAt, out error);
+    }
+
+    internal static bool TryValidateDocument(
+        CandidateModelCatalogDocument? doc,
+        out CandidateModelCatalogOptions? catalog,
+        out DateTimeOffset? updatedAt,
+        out string? error)
+    {
+        catalog = null;
+        updatedAt = null;
+        error = null;
+
+        if (doc is null)
+        {
+            error = "Catalog document deserialized to null.";
+            return false;
+        }
+
+        if (doc.SchemaVersion != 1)
+        {
+            error = $"Unsupported catalog schemaVersion '{doc.SchemaVersion}' (expected 1).";
+            return false;
+        }
+
+        if (doc.Models is null || doc.Models.Count == 0)
+        {
+            error = "Catalog 'models' array is missing or empty.";
+            return false;
+        }
+
+        var seenNames = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        for (var i = 0; i < doc.Models.Count; i++)
+        {
+            var model = doc.Models[i];
+            if (model is null)
+            {
+                error = $"Catalog entry at index {i} is null.";
+                return false;
+            }
+
+            if (string.IsNullOrWhiteSpace(model.Name))
+            {
+                error = $"Catalog entry at index {i} has an empty name.";
+                return false;
+            }
+
+            var trimmedName = model.Name.Trim();
+            if (!seenNames.Add(trimmedName))
+            {
+                error = $"Duplicate catalog model name '{model.Name}'.";
+                return false;
+            }
+
+            if (model.Roles is null || model.Roles.Count == 0)
+            {
+                error = $"Catalog model '{model.Name}' has no roles.";
+                return false;
+            }
+
+            if (model.Roles.Any(r => !Enum.IsDefined(r)))
+            {
+                error = $"Catalog model '{model.Name}' contains an undefined role.";
+                return false;
+            }
+
+            if (!Enum.IsDefined(model.ModelClass))
+            {
+                error = $"Catalog model '{model.Name}' has an undefined modelClass.";
+                return false;
+            }
+
+            if (string.IsNullOrWhiteSpace(model.Architecture))
+            {
+                error = $"Catalog model '{model.Name}' has an empty architecture.";
+                return false;
+            }
+
+            if (string.IsNullOrWhiteSpace(model.Quantization))
+            {
+                error = $"Catalog model '{model.Name}' has an empty quantization.";
+                return false;
+            }
+
+            if (model.TotalParams <= 0 ||
+                model.BitsPerWeight <= 0 ||
+                model.Layers <= 0 ||
+                model.KvHeads <= 0 ||
+                model.HeadDim <= 0 ||
+                model.NativeContext <= 0 ||
+                model.DefaultContext <= 0)
+            {
+                error = $"Catalog model '{model.Name}' has non-positive structural sizing parameters.";
+                return false;
+            }
+
+            if (model.ActiveParams is { } active && active <= 0)
+            {
+                error = $"Catalog model '{model.Name}' has non-positive activeParams.";
+                return false;
+            }
+
+            if (model.EstimatedWeightsMB is { } weights && (!double.IsFinite(weights) || weights <= 0))
+            {
+                error = $"Catalog model '{model.Name}' has invalid estimatedWeightsMB.";
+                return false;
+            }
+
+            if (model.KvBytesPerToken is { } kv && (!double.IsFinite(kv) || kv <= 0))
+            {
+                error = $"Catalog model '{model.Name}' has invalid kvBytesPerToken.";
+                return false;
+            }
+
+            if (model.Benchmarks is not null)
+            {
+                var seenBenchmarks = new HashSet<(string Name, string Hardware)>();
+                for (var bIdx = 0; bIdx < model.Benchmarks.Count; bIdx++)
+                {
+                    var benchmark = model.Benchmarks[bIdx];
+                    if (benchmark is null)
+                    {
+                        error = $"Catalog model '{model.Name}' has a null benchmark entry at index {bIdx}.";
+                        return false;
+                    }
+
+                    if (string.IsNullOrWhiteSpace(benchmark.Name))
+                    {
+                        error = $"Catalog model '{model.Name}' has a benchmark entry with an empty name.";
+                        return false;
+                    }
+
+                    var key = (benchmark.Name.Trim().ToUpperInvariant(), (benchmark.Hardware ?? string.Empty).Trim().ToUpperInvariant());
+                    if (!seenBenchmarks.Add(key))
+                    {
+                        error = $"Catalog model '{model.Name}' has duplicate benchmark '{benchmark.Name}' for hardware '{benchmark.Hardware ?? ""}'.";
+                        return false;
+                    }
+
+                    if (!double.IsFinite(benchmark.Score) || benchmark.Score < 0)
+                    {
+                        error = $"Catalog model '{model.Name}' benchmark '{benchmark.Name}' has invalid score.";
+                        return false;
+                    }
+
+                    if (benchmark.InputTokens < 0 ||
+                        (benchmark.CachedInputTokens is { } cached && cached < 0) ||
+                        benchmark.OutputTokens < 0)
+                    {
+                        error = $"Catalog model '{model.Name}' benchmark '{benchmark.Name}' has negative token counts.";
+                        return false;
+                    }
+
+                    if (!double.IsFinite(benchmark.DurationSeconds) || benchmark.DurationSeconds <= 0)
+                    {
+                        error = $"Catalog model '{model.Name}' benchmark '{benchmark.Name}' has non-positive durationSeconds.";
+                        return false;
+                    }
+
+                    if (!double.IsFinite(benchmark.OutputTokensPerSecond) || benchmark.OutputTokensPerSecond <= 0)
+                    {
+                        error = $"Catalog model '{model.Name}' benchmark '{benchmark.Name}' has non-positive outputTokensPerSecond.";
+                        return false;
+                    }
+
+                    if (benchmark.InputTokensPerSecond is { } inTps && (!double.IsFinite(inTps) || inTps <= 0))
+                    {
+                        error = $"Catalog model '{model.Name}' benchmark '{benchmark.Name}' has invalid inputTokensPerSecond.";
+                        return false;
+                    }
+                }
+            }
+        }
+
+        IReadOnlyList<int> ladder;
+        if (doc.BenchmarkContextLadder is null)
+        {
+            ladder = DefaultBenchmarkContextLadder;
+        }
+        else
+        {
+            if (doc.BenchmarkContextLadder.Count == 0 || doc.BenchmarkContextLadder.Any(v => v <= 0))
+            {
+                error = "Catalog 'benchmarkContextLadder' must be non-empty and contain only positive integers.";
+                return false;
+            }
+
+            ladder = doc.BenchmarkContextLadder.Distinct().Order().ToArray();
+        }
+
+        IReadOnlyDictionary<UsageRole, IReadOnlyList<string>> rolePreference;
+        if (doc.RoleFamilyPreference is null)
+        {
+            rolePreference = DefaultRoleFamilyPreference;
+        }
+        else
+        {
+            var parsed = new Dictionary<UsageRole, IReadOnlyList<string>>();
+            foreach (var (key, families) in doc.RoleFamilyPreference)
+            {
+                if (families is null)
+                {
+                    continue;
+                }
+
+                if (Enum.TryParse<UsageRole>(key, ignoreCase: true, out var role) && Enum.IsDefined(role) ||
+                    RoleAlias.TryFromAlias(key, out role))
+                {
+                    parsed[role] = families
+                        .Where(f => !string.IsNullOrWhiteSpace(f))
+                        .Select(f => f.Trim())
+                        .ToArray();
+                }
+            }
+
+            rolePreference = parsed;
+        }
+
+        updatedAt = doc.UpdatedAt;
+        catalog = new CandidateModelCatalogOptions(false)
+        {
+            BenchmarkContextLadder = ladder,
+            RoleFamilyPreference = rolePreference,
+            Models = doc.Models
+        };
+        return true;
+    }
+
+    private static CandidateModelCatalogDocument LoadEmbeddedDocumentCore()
+    {
+        var assembly = Assembly.GetExecutingAssembly();
+        var resourceName = assembly.GetManifestResourceNames()
+            .FirstOrDefault(name => name.EndsWith(".models.json", StringComparison.OrdinalIgnoreCase))
+            ?? throw new InvalidOperationException(
+                "The embedded candidate model catalog resource (models.json) is missing from the OllamaRouter assembly.");
+
+        using var stream = assembly.GetManifestResourceStream(resourceName)
+            ?? throw new InvalidOperationException($"Embedded resource '{resourceName}' not found.");
+        using var reader = new StreamReader(stream);
+        var json = reader.ReadToEnd();
+        var doc = JsonSerializer.Deserialize(json, OllamaRouterJsonSerializerContext.Default.CandidateModelCatalogDocument)
+            ?? throw new InvalidOperationException("Embedded models.json resource deserialized to null.");
+
+        if (!TryValidateDocument(doc, out _, out _, out var error))
+        {
+            throw new InvalidOperationException($"Embedded models.json resource failed validation: {error}");
+        }
+
+        return doc;
+    }
 }

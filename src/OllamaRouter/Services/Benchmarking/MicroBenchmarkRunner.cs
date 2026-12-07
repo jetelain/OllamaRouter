@@ -225,8 +225,9 @@ public sealed class MicroBenchmarkRunner : IMicroBenchmarkRunner
     {
         // The full deduplicated catalog — exactly the candidate set a run with no roles/model
         // filter benchmarks for every target (sizing-pruned models included).
-        var candidates = FilterCandidates([], null);
-        var ladder = _catalogOptions.Value.BenchmarkContextLadder;
+        var catalogSnapshot = _catalogOptions.Value;
+        var candidates = FilterCandidates([], null, catalogSnapshot.Models);
+        var ladder = catalogSnapshot.BenchmarkContextLadder;
 
         var groups = new List<RouterBenchmarkCandidateTarget>();
         // Same effective non-Cloud derivation as TryStartRun (configuration order).
@@ -276,7 +277,8 @@ public sealed class MicroBenchmarkRunner : IMicroBenchmarkRunner
                     // wire — CandidateModelClass lives in this server assembly; D1).
                     candidate.ModelClass.ToString(),
                     candidate.AllowCpuOffload,
-                    candidate.EstimatedWeightsMB));
+                    candidate.EstimatedWeightsMB,
+                    candidate.Benchmarks is { Count: > 0 } ? candidate.Benchmarks : null));
             }
 
             groups.Add(new RouterBenchmarkCandidateTarget(name, profile, rows));
@@ -518,8 +520,9 @@ public sealed class MicroBenchmarkRunner : IMicroBenchmarkRunner
         // THIS target (task #152): a case-insensitive name set (blank entries dropped; unknown
         // keys never match). Excluded models produce no rows — no sizing, no /api/tags presence
         // check, no /api/pull, no /api/show, no eviction, no generate.
+        var catalogSnapshot = _catalogOptions.Value;
         var excludedForTarget = ExcludedModelNamesFor(name, excludedModels);
-        var candidates = FilterCandidates(roles, modelFilter)
+        var candidates = FilterCandidates(roles, modelFilter, catalogSnapshot.Models)
             .Where(c => !excludedForTarget.Contains(c.Candidate.Name))
             .ToArray();
 
@@ -538,7 +541,7 @@ public sealed class MicroBenchmarkRunner : IMicroBenchmarkRunner
             ? SizingSourceProfile
             : SizingSourceAssumed;
 
-        var ladder = _catalogOptions.Value.BenchmarkContextLadder;
+        var ladder = catalogSnapshot.BenchmarkContextLadder;
         var allResults = new List<BenchmarkContextResult>();
 
         // Last candidate that was measured in this target run (task #167 cold-start
@@ -765,9 +768,10 @@ public sealed class MicroBenchmarkRunner : IMicroBenchmarkRunner
 
     private (CandidateModel Candidate, UsageRole Role)[] FilterCandidates(
         List<UsageRole> roles,
-        string? modelFilter)
+        string? modelFilter,
+        IReadOnlyList<CandidateModel>? catalogOverride = null)
     {
-        var catalog = _catalogOptions.Value.Models;
+        var catalog = catalogOverride ?? _catalogOptions.Value.Models;
         var results = new List<(CandidateModel, UsageRole)>();
 
         foreach (var candidate in catalog)

@@ -135,6 +135,8 @@ namespace OllamaRouter.Client;
 [JsonSerializable(typeof(BenchmarkTargetResult))]
 [JsonSerializable(typeof(BenchmarkTargetState))]
 [JsonSerializable(typeof(SpeedSnapshotEntry))]
+[JsonSerializable(typeof(CandidateModelBenchmark))]
+[JsonSerializable(typeof(IReadOnlyList<CandidateModelBenchmark>))]
 [JsonSerializable(typeof(UsageRole))]
 // Sessions (usage + affinity lease release).
 [JsonSerializable(typeof(RouterSessionUsageListResponse))]

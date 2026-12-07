@@ -480,7 +480,7 @@ internal static class RouterApiSharedHelpers
             var capability = capabilityEngine.DeriveCapability(effectiveMeta, target.Name!, target, pinnedArchitecture);
             if (capability.HardwareCapable)
             {
-                var capacity = capability.Architecture == ModelArchitectureKind.Moe
+                var capacity = capability.IsCpuOffloadCapable
                     ? ModelCapabilityEngine.GetMoeExtensibleCapacity(capability, thresholds?.MaxContextTokens)
                     : capability.CMax;
                 recommended = Math.Max(recommended, capacity);
@@ -652,6 +652,10 @@ internal static class RouterApiSharedHelpers
             else if (capability is { Architecture: ModelArchitectureKind.LargeDense, HardwareCapable: false })
             {
                 vetoReason = ModelCapabilityEngine.LargeDenseVetoReason;
+            }
+            else if (capability is { Architecture: ModelArchitectureKind.Moe, IsCpuOffloadCapable: false, HardwareCapable: false })
+            {
+                vetoReason = ModelCapabilityEngine.NoCpuOffloadVetoReason;
             }
             // Undiscoverable capability: permissive — no veto reason, capable follows the
             // model-presence flag (which is already false here).

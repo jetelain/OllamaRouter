@@ -341,11 +341,13 @@ public sealed class ModelPreloadService : IModelPreloadService
             {
                 entry.SkipReason = capability.Architecture == ModelArchitectureKind.LargeDense
                     ? ModelCapabilityEngine.LargeDenseVetoReason
-                    : "hardware incapable";
+                    : capability.Architecture == ModelArchitectureKind.Moe && !capability.IsCpuOffloadCapable
+                        ? ModelCapabilityEngine.NoCpuOffloadVetoReason
+                        : "hardware incapable";
                 continue;
             }
 
-            entry.ContextCeiling = capability.Architecture == ModelArchitectureKind.Moe
+            entry.ContextCeiling = capability.IsCpuOffloadCapable
                 ? ModelCapabilityEngine.GetMoeExtensibleCapacity(capability, thresholds?.MaxContextTokens)
                 : capability.CMax;
             recommended = Math.Max(recommended, entry.ContextCeiling);

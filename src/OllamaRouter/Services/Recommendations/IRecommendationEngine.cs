@@ -25,5 +25,6 @@ public interface IRecommendationEngine
         IReadOnlyList<BenchmarkTargetResult> benchmarkResults,
         IReadOnlyList<CandidateModel> catalog,
         Func<string, NodeHardwareProfile?>? hardwareProfileLookup = null,
-        DateTimeOffset? generatedAt = null);
+        DateTimeOffset? generatedAt = null,
+        IReadOnlyDictionary<UsageRole, IReadOnlyList<string>>? roleFamilyPreference = null);
 }

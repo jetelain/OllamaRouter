@@ -1949,4 +1949,59 @@ public sealed class MicroBenchmarkRunnerTests : IDisposable
         Assert.Null(result.Progress); // the cancelled target's live progress is cleared
         Assert.Contains("\"Cancelled\"", File.ReadAllText(statePath));
     }
+
+    [Fact]
+    public void GetBenchmarkCandidates_ForwardsBenchmarksAndOmitsWhenNull_InClientJsonContext()
+    {
+        _fleetHardware.Setup(f => f.GetProfile("Local")).Returns(Profile(16_384));
+
+        var benchmark = new CandidateModelBenchmark(
+            Name: "NightCodeForge-v1",
+            Score: 0.81,
+            InputTokens: 150_000,
+            CachedInputTokens: 900_000,
+            OutputTokens: 42_000,
+            DurationSeconds: 1_500.0,
+            OutputTokensPerSecond: 60.0,
+            Hardware: "Evo-X2 96GB ROCm",
+            InputTokensPerSecond: 140.0);
+
+        var modelWithBenchmarks = TestModel with { Benchmarks = [benchmark] };
+        var modelWithoutBenchmarks = new CandidateModel(
+            "no-bench:q4", [UsageRole.BasicModel], "MoE",
+            20_000_000_000, 2_000_000_000, "Q4", 4, 32, 2, 128, 131_072, 65_536,
+            CandidateModelClass.MoE, AllowCpuOffload: true);
+
+        var runner = new MicroBenchmarkRunner(
+            MsOptions.Create(new CandidateModelCatalogOptions
+            {
+                Models = [modelWithBenchmarks, modelWithoutBenchmarks],
+                BenchmarkContextLadder = [32_768, 65_536]
+            }),
+            _fleetHardware.Object,
+            new FixedTokenEstimator(),
+            new TestOptionsMonitor<OllamaRouterOptions>(_options),
+            _catalogClient.Object,
+            new HttpClient(_handler),
+            new CapturingLifetime(),
+            NullLogger<MicroBenchmarkRunner>.Instance,
+            Path.Combine(_stateDirectory, "benchmarks.json"),
+            Path.Combine(_stateDirectory, "targets-speed.json"));
+
+        var response = runner.GetBenchmarkCandidates();
+        var localTarget = Assert.Single(response.Targets);
+        Assert.Equal(2, localTarget.Candidates.Count);
+        Assert.NotNull(localTarget.Candidates[0].Benchmarks);
+        Assert.Equal(benchmark, Assert.Single(localTarget.Candidates[0].Benchmarks!));
+        Assert.Null(localTarget.Candidates[1].Benchmarks);
+
+        var json = JsonSerializer.Serialize(response, OllamaRouter.Client.OllamaRouterClientJsonContext.Default.RouterBenchmarkCandidatesResponse);
+        var doc = JsonNode.Parse(json)!;
+        var candidatesJson = doc["targets"]![0]!["candidates"]!.AsArray();
+        Assert.NotNull(candidatesJson[0]!["benchmarks"]);
+        Assert.False(candidatesJson[1]!.AsObject().ContainsKey("benchmarks"));
+
+        var roundTripped = JsonSerializer.Deserialize(json, OllamaRouter.Client.OllamaRouterClientJsonContext.Default.RouterBenchmarkCandidatesResponse);
+        Assert.Equal(benchmark, Assert.Single(roundTripped!.Targets[0].Candidates[0].Benchmarks!));
+    }
 }

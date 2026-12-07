@@ -225,7 +225,7 @@ public static class DynamicContextSizingEngine
         int? activeCeiling = null,
         int? recommendedBaselineTokens = null)
     {
-        if (capability.Architecture == ModelArchitectureKind.Moe)
+        if (capability.IsCpuOffloadCapable)
         {
             var (mode, injected, baseline, extensibleMax) = SelectBucket(
                 capability,

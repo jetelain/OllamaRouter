@@ -562,6 +562,35 @@ public class DynamicContextSizingTests
         Assert.Equal(expected, ModelCapabilityEngine.GetMoeExtensibleCapacity(cap2, cap));
     }
 
+    [Fact]
+    public void Decide_NonOffloadableMoe_UsesStrictClampInsteadOfTwoBucketExpansion()
+    {
+        var nonOffloadMoe = new TargetModelCapability(
+            "desktop",
+            ModelArchitectureKind.Moe,
+            ArchitectureDetectionSource.MoeExpertCount,
+            CDefault: 16_384,
+            CMax: 16_384,
+            HardwareCapable: true,
+            AvailableVramForKVCacheMB: null,
+            NativeContextLimit: 262_144,
+            AllowCpuOffload: false);
+
+        Assert.False(nonOffloadMoe.IsCpuOffloadCapable);
+        Assert.Equal(16_384, OllamaRouter.Services.Routing.RoutingDecisionService.ContextCapacityForFit(nonOffloadMoe, null));
+
+        // Prompt smaller than CMax without client num_ctx stays PassThrough (never expanded to 262,144).
+        var passThrough = DynamicContextSizingEngine.Decide(DefaultOptions(), nonOffloadMoe, 4_000, null, 8_192, null);
+        Assert.Equal(ContextSizingMode.PassThrough, passThrough.Mode);
+        Assert.Equal(0, passThrough.InjectedNumCtx);
+
+        // Oversized client num_ctx clamps down to CMax (16,384).
+        var clamped = DynamicContextSizingEngine.Decide(DefaultOptions(), nonOffloadMoe, 4_000, 131_072, 8_192, null);
+        Assert.Equal(ContextSizingMode.Clamped, clamped.Mode);
+        Assert.Equal(16_384, clamped.InjectedNumCtx);
+        Assert.True(clamped.ClientRequestedClamped);
+    }
+
     // ================================================================================
     //  Test helper logger
     // ================================================================================

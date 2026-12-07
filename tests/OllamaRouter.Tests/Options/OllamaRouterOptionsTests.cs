@@ -916,6 +916,47 @@ public class OllamaRouterOptionsTests
         Assert.Equal(0.02, options.Pricing.Models["kimi-k3"].CachedInputPricePerMillion);
     }
 
+    [Theory]
+    [InlineData("""{"OllamaRouter":{}}""", ModelCatalogOptions.DefaultUrl, ModelCatalogOptions.DefaultRefreshIntervalHours, ModelCatalogOptions.DefaultHttpTimeoutSeconds)]
+    [InlineData("""{"OllamaRouter":{"ModelCatalog":{}}}""", ModelCatalogOptions.DefaultUrl, ModelCatalogOptions.DefaultRefreshIntervalHours, ModelCatalogOptions.DefaultHttpTimeoutSeconds)]
+    [InlineData("""{"OllamaRouter":{"ModelCatalog":{"Url":""}}}""", null, ModelCatalogOptions.DefaultRefreshIntervalHours, ModelCatalogOptions.DefaultHttpTimeoutSeconds)]
+    [InlineData("""{"OllamaRouter":{"ModelCatalog":{"Url":null}}}""", null, ModelCatalogOptions.DefaultRefreshIntervalHours, ModelCatalogOptions.DefaultHttpTimeoutSeconds)]
+    [InlineData("""{"OllamaRouter":{"ModelCatalog":{"Url":" https://example.test/models.json ","RefreshIntervalHours":5000,"HttpTimeoutSeconds":0}}}""", "https://example.test/models.json", ModelCatalogOptions.MaxRefreshIntervalHours, ModelCatalogOptions.DefaultHttpTimeoutSeconds)]
+    [InlineData("""{"OllamaRouter":{"ModelCatalog":{"HttpTimeoutSeconds":99999}}}""", ModelCatalogOptions.DefaultUrl, ModelCatalogOptions.DefaultRefreshIntervalHours, ModelCatalogOptions.MaxHttpTimeoutSeconds)]
+    public void AddOllamaRouter_ConfigOverload_ModelCatalogBindsAndNormalizesCorrectly(
+        string json,
+        string? expectedUrl,
+        int expectedRefreshHours,
+        int expectedTimeoutSeconds)
+    {
+        var configDir = Path.Combine(Path.GetTempPath(), $"ollamarouter-catcfg-{Guid.NewGuid():N}");
+        Directory.CreateDirectory(configDir);
+        try
+        {
+            File.WriteAllText(Path.Combine(configDir, "config.json"), json);
+
+            var configuration = new ConfigurationBuilder()
+                .SetBasePath(configDir)
+                .AddJsonFile("config.json", optional: false, reloadOnChange: false)
+                .Build();
+
+            var services = new Microsoft.Extensions.DependencyInjection.ServiceCollection();
+            OllamaRouter.Extensions.OllamaRouterServiceCollectionExtensions.AddOllamaRouter(
+                services, configuration, stateDirectory: configDir, enableTui: false);
+
+            using var provider = services.BuildServiceProvider();
+            var value = provider.GetRequiredService<Microsoft.Extensions.Options.IOptionsMonitor<OllamaRouterOptions>>().CurrentValue;
+
+            Assert.Equal(expectedUrl, value.ModelCatalog.Url);
+            Assert.Equal(expectedRefreshHours, value.ModelCatalog.RefreshIntervalHours);
+            Assert.Equal(expectedTimeoutSeconds, value.ModelCatalog.HttpTimeoutSeconds);
+        }
+        finally
+        {
+            try { Directory.Delete(configDir, recursive: true); } catch (IOException) { } catch (UnauthorizedAccessException) { }
+        }
+    }
+
     private sealed class CapturingLogger : ILogger
     {
         private readonly List<string> warnings;

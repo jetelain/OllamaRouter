@@ -1,0 +1,213 @@
+{
+  "schemaVersion": 1,
+  "updatedAt": "2026-12-05T00:00:00Z",
+  "benchmarkContextLadder": [
+    32768,
+    49152,
+    65536,
+    98304,
+    131072,
+    163840,
+    196608,
+    262144
+  ],
+  "roleFamilyPreference": {
+    "BasicModel": [
+      "Qwen3.6-35B-A3B",
+      "Flint"
+    ],
+    "AgenticChat": [
+      "Qwen3.6-35B-A3B",
+      "Flint"
+    ],
+    "JuniorDeveloper": [
+      "Flint",
+      "Qwen3.6-35B-A3B"
+    ],
+    "SoftwareArchitect": [
+      "Flint",
+      "Qwen3.6-35B-A3B"
+    ],
+    "SeniorDeveloper": [
+      "Flint",
+      "Qwen3.6-35B-A3B"
+    ]
+  },
+  "models": [
+    {
+      "name": "jetelain/Flint:q4",
+      "roles": [
+        "JuniorDeveloper",
+        "BasicModel",
+        "AgenticChat",
+        "SoftwareArchitect",
+        "SeniorDeveloper"
+      ],
+      "architecture": "MoE",
+      "totalParams": 39800000000,
+      "activeParams": 2500000000,
+      "quantization": "UD-Q4_K_XL",
+      "bitsPerWeight": 4,
+      "layers": 49,
+      "kvHeads": 2,
+      "headDim": 128,
+      "nativeContext": 262144,
+      "defaultContext": 131072,
+      "modelClass": "MoE",
+      "allowCpuOffload": true,
+      "estimatedWeightsMB": 23859,
+      "kvBytesPerToken": 2048,
+      "family": "Flint",
+      "qualityRank": 5
+    },
+    {
+      "name": "jetelain/Flint:q8",
+      "roles": [
+        "JuniorDeveloper",
+        "BasicModel",
+        "AgenticChat",
+        "SoftwareArchitect",
+        "SeniorDeveloper"
+      ],
+      "architecture": "MoE",
+      "totalParams": 39800000000,
+      "activeParams": 2500000000,
+      "quantization": "Q8_0",
+      "bitsPerWeight": 8,
+      "layers": 49,
+      "kvHeads": 2,
+      "headDim": 128,
+      "nativeContext": 262144,
+      "defaultContext": 131072,
+      "modelClass": "MoE",
+      "allowCpuOffload": true,
+      "estimatedWeightsMB": 40346,
+      "kvBytesPerToken": 2048,
+      "family": "Flint",
+      "qualityRank": 4
+    },
+    {
+      "name": "jetelain/Qwen3.6-35B-A3B:q4",
+      "roles": [
+        "BasicModel",
+        "JuniorDeveloper",
+        "AgenticChat",
+        "SoftwareArchitect",
+        "SeniorDeveloper"
+      ],
+      "architecture": "MoE",
+      "totalParams": 35000000000,
+      "activeParams": 3200000000,
+      "quantization": "UD-Q4_K_XL",
+      "bitsPerWeight": 4,
+      "layers": 41,
+      "kvHeads": 2,
+      "headDim": 128,
+      "nativeContext": 262144,
+      "defaultContext": 65536,
+      "modelClass": "MoE",
+      "allowCpuOffload": true,
+      "estimatedWeightsMB": 22528,
+      "kvBytesPerToken": 22528,
+      "family": "Qwen3.6-35B-A3B",
+      "qualityRank": 5
+    },
+    {
+      "name": "jetelain/Qwen3.6-35B-A3B:code",
+      "roles": [
+        "BasicModel",
+        "JuniorDeveloper",
+        "AgenticChat",
+        "SoftwareArchitect",
+        "SeniorDeveloper"
+      ],
+      "architecture": "MoE",
+      "totalParams": 35000000000,
+      "activeParams": 3200000000,
+      "quantization": "UD-Q8_K_XL",
+      "bitsPerWeight": 8,
+      "layers": 41,
+      "kvHeads": 2,
+      "headDim": 128,
+      "nativeContext": 262144,
+      "defaultContext": 131072,
+      "modelClass": "MoE",
+      "allowCpuOffload": true,
+      "estimatedWeightsMB": 40960,
+      "kvBytesPerToken": 22528,
+      "family": "Qwen3.6-35B-A3B",
+      "qualityRank": 4
+    },
+    {
+      "name": "jetelain/Qwen3.8-27B:iq3",
+      "roles": [
+        "AgenticChat",
+        "SoftwareArchitect",
+        "SeniorDeveloper"
+      ],
+      "architecture": "Dense",
+      "totalParams": 27800000000,
+      "activeParams": null,
+      "quantization": "UD-IQ3_S",
+      "bitsPerWeight": 3,
+      "layers": 65,
+      "kvHeads": 4,
+      "headDim": 256,
+      "nativeContext": 262144,
+      "defaultContext": 49152,
+      "modelClass": "Expert",
+      "allowCpuOffload": false,
+      "estimatedWeightsMB": 12288,
+      "kvBytesPerToken": 65536,
+      "family": "Qwen3.8-27B",
+      "qualityRank": 3
+    },
+    {
+      "name": "jetelain/Qwen3.8-27B:latest",
+      "roles": [
+        "AgenticChat",
+        "SoftwareArchitect",
+        "SeniorDeveloper"
+      ],
+      "architecture": "Dense",
+      "totalParams": 27800000000,
+      "activeParams": null,
+      "quantization": "UD-Q4_K_XL",
+      "bitsPerWeight": 4,
+      "layers": 65,
+      "kvHeads": 4,
+      "headDim": 256,
+      "nativeContext": 262144,
+      "defaultContext": 131072,
+      "modelClass": "Expert",
+      "allowCpuOffload": false,
+      "estimatedWeightsMB": 18944,
+      "kvBytesPerToken": 65536,
+      "family": "Qwen3.8-27B",
+      "qualityRank": 2
+    },
+    {
+      "name": "jetelain/Ornith-1.5-122b:latest",
+      "roles": [
+        "SoftwareArchitect",
+        "SeniorDeveloper"
+      ],
+      "architecture": "Hybrid MoE",
+      "totalParams": 124600000000,
+      "activeParams": 10000000000,
+      "quantization": "UD-Q4_K_XL",
+      "bitsPerWeight": 4,
+      "layers": 49,
+      "kvHeads": 2,
+      "headDim": 128,
+      "nativeContext": 262144,
+      "defaultContext": 131072,
+      "modelClass": "Expert",
+      "allowCpuOffload": false,
+      "estimatedWeightsMB": 71583,
+      "kvBytesPerToken": 26624,
+      "family": "Ornith-1.5",
+      "qualityRank": 1
+    }
+  ]
+}

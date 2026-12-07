@@ -116,5 +116,8 @@
           construction via Assembly.GetManifestResourceStream + the source-generated
           OllamaRouterJsonSerializerContext (AOT-safe; no build-output file access). -->
     <EmbeddedResource Include="Resources\ollama-cloud-pricing.json" />
+    <!-- Embedded fallback candidate model catalog (AOT-safe; consumed when remote and
+         AppData models.json are unavailable). -->
+    <EmbeddedResource Include="Options\models.json" />
   </ItemGroup>
 </Project>

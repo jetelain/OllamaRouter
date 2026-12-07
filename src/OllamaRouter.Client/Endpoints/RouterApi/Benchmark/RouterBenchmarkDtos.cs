@@ -98,7 +98,10 @@ public sealed record RouterBenchmarkCandidateModel(
     [property: JsonPropertyName("maxFitsContext")] int MaxFitsContext,
     [property: JsonPropertyName("modelClass")] string ModelClass = "Expert",
     [property: JsonPropertyName("allowCpuOffload")] bool AllowCpuOffload = false,
-    [property: JsonPropertyName("estimatedWeightsMB")] double? EstimatedWeightsMB = null);
+    [property: JsonPropertyName("estimatedWeightsMB")] double? EstimatedWeightsMB = null,
+    [property: JsonPropertyName("benchmarks")]
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    IReadOnlyList<CandidateModelBenchmark>? Benchmarks = null);
 
 /// <summary>
 /// One target group of <c>GET /api/router/benchmark/candidates</c> (task #152): the target

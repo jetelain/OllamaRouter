@@ -116,8 +116,10 @@ public static class RouterBenchmarkEndpoints
                 + "run loop would benchmark for that target, each with its pre-flight fit verdict (Fits / Pruned / Assumed) + "
                 + "the largest surviving ladder context (capped by the model's nativeContext; 0 when Pruned). "
                 + "Each candidate also carries the curated-catalog class metadata (task #169): modelClass (\"MoE\"/\"Expert\"), "
-                + "allowCpuOffload (the sizing CPU-offload gate) and estimatedWeightsMB in MiB (the measured resident sizing "
-                + "anchor, null when the model has no curated anchor). "
+                + "allowCpuOffload (the sizing CPU-offload gate), estimatedWeightsMB in MiB (the measured resident sizing "
+                + "anchor, null when the model has no curated anchor), and an optional benchmarks array of reference "
+                + "benchmark scorecards (name, score, uncached inputTokens, cachedInputTokens, outputTokens, "
+                + "durationSeconds, outputTokensPerSecond, optional hardware and inputTokensPerSecond). "
                 + "Read-only, no network calls. Read-only — no key required in default mode.");
         app.MapGet("/api/router/benchmark/results", (IMicroBenchmarkRunner benchmarkRunner) =>
         {

@@ -354,6 +354,13 @@ public sealed class OllamaRouterOptions
     public ApiSecurityOptions ApiSecurity { get; set; } = new();
 
     /// <summary>
+    /// Externalized candidate model catalog configuration: remote JSON URL (default
+    /// <see cref="ModelCatalogOptions.DefaultUrl"/>; set to empty/null for air-gapped mode),
+    /// optional AppData local override/cache path, background refresh cadence, and HTTP timeout.
+    /// </summary>
+    public ModelCatalogOptions ModelCatalog { get; set; } = new();
+
+    /// <summary>
     /// Returns the effective fleet target list: the configured <see cref="Targets"/> in order
     /// (skipping invalid entries with a null/empty <c>Name</c> or <c>Url</c>, logging a warning
     /// for each skipped entry), or — when no targets are configured — a synthesized legacy list
@@ -558,6 +565,8 @@ public sealed class OllamaRouterOptions
         }
 
         ApiSecurity.Normalize();
+        ModelCatalog ??= new();
+        ModelCatalog.Normalize();
     }
 }
 
@@ -1333,6 +1342,67 @@ public sealed class ApiSecurityOptions
         if (DefaultKeyRotationHours <= 0)
         {
             DefaultKeyRotationHours = 24;
+        }
+    }
+}
+
+/// <summary>
+/// Configuration for the externalized curated candidate model catalog (<c>models.json</c>):
+/// remote-first fetch (cached to AppData <c>models.json</c>) with AppData air-gapped fallback
+/// and embedded <c>models.json</c> fallback.
+/// </summary>
+public sealed class ModelCatalogOptions
+{
+    public const string DefaultUrl = "https://nightcodeforge.dev/models.json";
+    public const int DefaultRefreshIntervalHours = 24;
+    public const int MaxRefreshIntervalHours = 24 * 30;
+    public const int DefaultHttpTimeoutSeconds = 10;
+    public const int MaxHttpTimeoutSeconds = 3600;
+
+    /// <summary>
+    /// Remote catalog JSON URL. Defaults to <see cref="DefaultUrl"/>.
+    /// Set to null or empty string to disable remote fetching (air-gapped mode).
+    /// </summary>
+    public string? Url { get; set; } = DefaultUrl;
+
+    /// <summary>
+    /// Optional explicit path for the local AppData <c>models.json</c> cache/air-gapped file.
+    /// Null/empty uses <c>%LOCALAPPDATA%\OllamaRouter\models.json</c> (or <c>models.json</c>
+    /// under the test host's isolated state directory).
+    /// </summary>
+    public string? LocalFilePath { get; set; }
+
+    /// <summary>
+    /// Periodic background refresh interval in hours. Values &lt;= 0 disable the periodic
+    /// background timer (the startup remote fetch still runs when <see cref="Url"/> is set).
+    /// </summary>
+    public int RefreshIntervalHours { get; set; } = DefaultRefreshIntervalHours;
+
+    /// <summary>
+    /// HTTP timeout in seconds for fetching <see cref="Url"/>. Values &lt;= 0 clamp to
+    /// <see cref="DefaultHttpTimeoutSeconds"/> (10 s).
+    /// </summary>
+    public int HttpTimeoutSeconds { get; set; } = DefaultHttpTimeoutSeconds;
+
+    /// <summary>
+    /// Normalizes the section after config binding. Never throws.
+    /// </summary>
+    public void Normalize()
+    {
+        Url = string.IsNullOrWhiteSpace(Url) ? null : Url.Trim();
+        LocalFilePath = string.IsNullOrWhiteSpace(LocalFilePath) ? null : LocalFilePath.Trim();
+        if (RefreshIntervalHours > MaxRefreshIntervalHours)
+        {
+            RefreshIntervalHours = MaxRefreshIntervalHours;
+        }
+
+        if (HttpTimeoutSeconds <= 0)
+        {
+            HttpTimeoutSeconds = DefaultHttpTimeoutSeconds;
+        }
+        else if (HttpTimeoutSeconds > MaxHttpTimeoutSeconds)
+        {
+            HttpTimeoutSeconds = MaxHttpTimeoutSeconds;
         }
     }
 }

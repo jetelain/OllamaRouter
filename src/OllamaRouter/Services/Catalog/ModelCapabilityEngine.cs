@@ -78,7 +78,18 @@ public sealed record TargetModelCapability(
     int CMax,
     bool HardwareCapable,
     int? AvailableVramForKVCacheMB,
-    int? NativeContextLimit = null);
+    int? NativeContextLimit = null,
+    bool? AllowCpuOffload = null)
+{
+    /// <summary>
+    /// Whether this model supports CPU offload / elastic two-bucket context expansion.
+    /// When the catalog specifies <see cref="AllowCpuOffload"/>, that empirical flag wins over
+    /// the coarse <see cref="Architecture"/> check (so non-offloadable MoEs like Inkling-2-Mini
+    /// or Ornith-1.5-122b stay strict); uncataloged models fall back to
+    /// <c>Architecture == ModelArchitectureKind.Moe</c>.
+    /// </summary>
+    public bool IsCpuOffloadCapable => AllowCpuOffload ?? (Architecture == ModelArchitectureKind.Moe);
+}
 
 /// <summary>
 /// Discovers model capabilities per target by inspecting the target's /api/tags entry and
@@ -95,7 +106,8 @@ public sealed class ModelCapabilityEngine(
     ILogger<ModelCapabilityEngine> logger,
     IModelCatalogCacheService? keyRegistry = null,
     IFleetHardwareService? fleetHardware = null,
-    IOptionsMonitor<OllamaRouterOptions>? routerOptions = null)
+    IOptionsMonitor<OllamaRouterOptions>? routerOptions = null,
+    ICandidateModelCatalogProvider? candidateCatalog = null)
 {
     /// <summary>
     /// Default Ollama context window when the Modelfile omits an explicit num_ctx.
@@ -126,6 +138,11 @@ public sealed class ModelCapabilityEngine(
     /// <see cref="ModelArchitectureKind.LargeDense"/> models on small-class (&lt; 12 GB) targets.
     /// </summary>
     public const string LargeDenseVetoReason = "Dense model >= 14B exceeds 8GB hardware limit";
+
+    /// <summary>
+    /// Human-readable veto reason for non-CPU-offloadable MoE models on small-class (&lt; 12 GB) targets.
+    /// </summary>
+    public const string NoCpuOffloadVetoReason = "Model does not support CPU offload and exceeds 8GB hardware limit";
 
     /// <summary>
     /// Wire name for REST DTOs: "Moe" for MoE, "Dense" for Small/LargeDense.
@@ -319,13 +336,32 @@ public sealed class ModelCapabilityEngine(
         var cMax = ResolveContextCeiling(metadata);
         var nativeContextLimit = AsContextInt(metadata.NativeContextLength);
 
-        // 8gb / &lt;12000 MB hard veto for LargeDense only, and for OLLAMA targets ONLY
-        // (decision D1: stateless remote endpoints never consume local VRAM, so a
-        // synthesized LargeDense classification never hard-disqualifies a cloud-shaped target —
-        // it is reported for cartography/monitoring only). MoE and SmallDense are NEVER
-        // VRAM-vetoed (MoE is capable on all targets; see the zero-config routing plan §2.1).
+        bool? allowCpuOffload = null;
+        if (string.Equals(pinnedArchitecture, "Moe", StringComparison.OrdinalIgnoreCase))
+        {
+            // Explicit operator pin wins over catalog metadata.
+            allowCpuOffload = null;
+        }
+        else if (string.Equals(pinnedArchitecture, "Dense", StringComparison.OrdinalIgnoreCase))
+        {
+            allowCpuOffload = false;
+        }
+        else if (candidateCatalog is not null &&
+                 candidateCatalog.TryResolveCpuOffload(metadata.ModelName, out var catalogAllow, out _))
+        {
+            allowCpuOffload = catalogAllow;
+        }
+
+        var isCpuOffloadCapable = allowCpuOffload ?? (architecture == ModelArchitectureKind.Moe);
+
+        // 8gb / <12000 MB hard veto for LargeDense and non-CPU-offloadable MoE models, for
+        // OLLAMA targets ONLY (decision D1: stateless remote endpoints never consume local VRAM).
+        // SmallDense and CPU-offloadable MoE models remain capable on all targets.
+        var requiresLargeVram = (architecture == ModelArchitectureKind.LargeDense ||
+                                 architecture == ModelArchitectureKind.Moe) &&
+                                !isCpuOffloadCapable;
         var hardwareCapable = isNonOllama ||
-            !(architecture == ModelArchitectureKind.LargeDense &&
+            !(requiresLargeVram &&
               (maxVram is null || maxVram < SmallTargetVramThresholdMB));
 
         return new TargetModelCapability(
@@ -336,7 +372,8 @@ public sealed class ModelCapabilityEngine(
             CMax: cMax,
             HardwareCapable: hardwareCapable,
             AvailableVramForKVCacheMB: availableMB,
-            NativeContextLimit: nativeContextLimit);
+            NativeContextLimit: nativeContextLimit,
+            AllowCpuOffload: allowCpuOffload);
     }
 
     /// <summary>
