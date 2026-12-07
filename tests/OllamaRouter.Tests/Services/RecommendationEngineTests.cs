@@ -12,7 +12,7 @@ namespace OllamaRouter.Tests.Services;
 /// Unit tests for the native role recommendation engine (task #66, hardware-capability-aware
 /// since task #168): the deterministic assignment algorithm (terminal-status gate, the 128k
 /// per-(model, node) eligibility floor, largest-viable-row dense ceilings, MoE baseline +
-/// native extensible limit, class-staged role pools with the QualityRank / role-family /
+/// native extensible limit, role-filtered pools (MoE-only for basic/junior; direct QualityRank competition for expert roles) with the QualityRank / role-family /
 /// max-ceiling / max-tps / catalog-order comparator, role absence) and the live
 /// <see cref="RecommendationStore"/> (fail-soft load, ceiling lookups with
 /// tag-stripped/case-insensitive model matching, atomic activation, JSON round-trip).
@@ -117,8 +117,8 @@ public class RecommendationEngineTests
     {
         var engine = new RecommendationEngine();
         // Catalog restricted to the curated dense flagship so its per-node shape is exercised
-        // through the roles it carries alone (it would win the expert roles anyway — Expert
-        // stage, rank 2 — with the full catalog).
+        // through the roles it carries alone (it would win the expert roles anyway in this fixture
+        // — rank 3 — with the full catalog).
         var denseCatalog = new[]
         {
             CandidateModelCatalogOptions.DefaultModels.First(m => m.Name == "jetelain/Qwen3.8-27B:latest")
@@ -215,28 +215,25 @@ public class RecommendationEngineTests
     [Fact]
     public void Generate_DefaultFixture_Post168_HardwareAwareWinners()
     {
-        // Post-#168 hardware-aware winners for the default fixture: the 128k floor drops the
-        // Desktop nodes (Qwen3.8-27B:latest ceiling 49 152, Flint:q4 ceiling 65 536), leaving
-        // eligible pairs: Qwen3.6-35B-A3B:q4 on BOTH nodes, Qwen3.8-27B:latest + Flint:q4 on
-        // Aiserver only. basic → Qwen3.6:q4 (Q4-tier tie, Qwen3.6 family preferred);
-        // junior → Flint:q4 (Flint family preferred); all three expert roles →
-        // Qwen3.8-27B:latest (Expert stage, rank 2).
+        // Hardware-aware winners for the default fixture: the 128k floor drops the Desktop
+        // nodes (Qwen3.8-27B:latest ceiling 49 152, Flint:q4 ceiling 65 536), leaving eligible
+        // pairs: Qwen3.6-35B-A3B:q4 on BOTH nodes, Qwen3.8-27B:latest + Flint:q4 on Aiserver
+        // only. basic + junior_developer → Qwen3.6:q4 (rank 6 beats Flint:q4 rank 8 on BOTH
+        // nodes); all three expert roles → Qwen3.8-27B:latest (rank 3 on Aiserver).
         var engine = new RecommendationEngine();
         var matrix = engine.Generate(DefaultFleetResults(), Catalog, generatedAt: FixedStamp);
 
         Assert.Equal(5, matrix.Roles.Count);
-        Assert.Equal("jetelain/Qwen3.6-35B-A3B:q4", matrix.Roles["basic"].Model);
-        Assert.Equal(262_144, matrix.Roles["basic"].RecommendedContextWindow);
-        Assert.Equal([Desktop, AiServer], matrix.Roles["basic"].Nodes.Select(n => n.Target).ToList());
-        // Task #181: role-level aliases — basic (MoE winner) = the max baseline alias
-        // (131 072 → 128k on both nodes, identical per-node aliases).
-        Assert.Equal("jetelain/Qwen3.6-35B-A3B:q4-128k", matrix.Roles["basic"].Alias);
-        Assert.All(matrix.Roles["basic"].Nodes, n => Assert.Equal("jetelain/Qwen3.6-35B-A3B:q4-128k", n.Alias));
-
-        Assert.Equal("jetelain/Flint:q4", matrix.Roles["junior_developer"].Model);
-        Assert.Equal(262_144, matrix.Roles["junior_developer"].RecommendedContextWindow);
-        Assert.Equal([AiServer], matrix.Roles["junior_developer"].Nodes.Select(n => n.Target).ToList());
-        Assert.Equal("jetelain/Flint:q4-128k", matrix.Roles["junior_developer"].Alias);
+        foreach (var alias in new[] { "basic", "junior_developer" })
+        {
+            Assert.Equal("jetelain/Qwen3.6-35B-A3B:q4", matrix.Roles[alias].Model);
+            Assert.Equal(262_144, matrix.Roles[alias].RecommendedContextWindow);
+            Assert.Equal([Desktop, AiServer], matrix.Roles[alias].Nodes.Select(n => n.Target).ToList());
+            // Task #181: role-level aliases — MoE winner = the max baseline alias
+            // (131 072 → 128k on both nodes, identical per-node aliases).
+            Assert.Equal("jetelain/Qwen3.6-35B-A3B:q4-128k", matrix.Roles[alias].Alias);
+            Assert.All(matrix.Roles[alias].Nodes, n => Assert.Equal("jetelain/Qwen3.6-35B-A3B:q4-128k", n.Alias));
+        }
 
         foreach (var alias in new[] { "agentic_chat", "software_architect", "senior_developer" })
         {
@@ -247,8 +244,8 @@ public class RecommendationEngineTests
             Assert.Equal("jetelain/Qwen3.8-27B:latest-256k", matrix.Roles[alias].Alias);
         }
 
-        // The Models index covers exactly the three winners.
-        Assert.Equal(3, matrix.Models.Count);
+        // The Models index covers exactly the two winners.
+        Assert.Equal(2, matrix.Models.Count);
         Assert.All(matrix.Roles.Values, r => Assert.False(string.IsNullOrWhiteSpace(r.Description)));
     }
 
@@ -392,13 +389,12 @@ public class RecommendationEngineTests
     // ------------------------------------------------------------------
 
     [Fact]
-    public void Generate_Fleet8Gb_BothQ4MoeEligible_AllFiveRolesViable_FlintWinsArchitectJunior()
+    public void Generate_Fleet8Gb_Qwen36Q4OutranksFlintQ4_AcrossAllFiveRoles()
     {
-        // 8 GB GPU + 64 GB RAM: all three Expert models are sizing-pruned, the Q8
-        // Qwen3.6-35B-A3B:code peaks at 98 304 (112k boundary case — the 131 072 row drops to
-        // 17.8 t/s) → dropped by the 128k floor. Both Q4 MoEs are ≥128k-eligible, so per the
-        // decision-5 binding rule: basic + agentic_chat → Qwen3.6-35B-A3B:q4 (family
-        // preference), junior + architect + senior → Flint:q4 (family preference).
+        // 8 GB GPU + 64 GB RAM: dense Expert models are sizing-pruned, the Q8
+        // Qwen3.6-35B-A3B:code peaks at 98 304 (the 131 072 row drops to 17.8 t/s) →
+        // dropped by the 128k floor. Both Q4 MoEs (Qwen3.6-35B-A3B:q4 rank 6, Flint:q4 rank 8)
+        // are ≥128k-eligible; Qwen3.6-35B-A3B:q4 outranks Flint:q4 across all 5 roles.
         // ZERO empty expert roles.
         var results = new List<BenchmarkTargetResult>
         {
@@ -406,7 +402,6 @@ public class RecommendationEngineTests
             [
                 PrunedRow("jetelain/Qwen3.8-27B:latest"),
                 PrunedRow("jetelain/Qwen3.8-27B:iq3"),
-                PrunedRow("jetelain/Ornith-1.5-122b:latest"),
                 Row("jetelain/Qwen3.6-35B-A3B:code", 32_768, 20.5),
                 Row("jetelain/Qwen3.6-35B-A3B:code", 49_152, 20.4),
                 Row("jetelain/Qwen3.6-35B-A3B:code", 65_536, 20.35),
@@ -422,48 +417,34 @@ public class RecommendationEngineTests
         var matrix = new RecommendationEngine().Generate(results, Catalog, generatedAt: FixedStamp);
 
         Assert.Equal(5, matrix.Roles.Count);
-        Assert.Equal("jetelain/Qwen3.6-35B-A3B:q4", matrix.Roles["basic"].Model);
-        Assert.Equal("jetelain/Flint:q4", matrix.Roles["junior_developer"].Model);
-        // Expert stage empty → MoE fallback; Q4-tier tie → role-specific family preference.
-        Assert.Equal("jetelain/Qwen3.6-35B-A3B:q4", matrix.Roles["agentic_chat"].Model);
-        Assert.Equal("jetelain/Flint:q4", matrix.Roles["software_architect"].Model);
-        Assert.Equal("jetelain/Flint:q4", matrix.Roles["senior_developer"].Model);
         Assert.All(matrix.Roles.Values, r =>
         {
+            Assert.Equal("jetelain/Qwen3.6-35B-A3B:q4", r.Model);
             Assert.Equal(262_144, r.RecommendedContextWindow);   // MoE ceiling = NativeContext
             Assert.Equal(["Gpu8"], r.Nodes.Select(n => n.Target).ToList());
         });
 
-        // The floor-dropped Q8 model wins NOTHING: no role value, no Models key.
+        // The floor-dropped Q8 model and lower-ranked Flint win NOTHING: no role value, no Models key.
         Assert.DoesNotContain(matrix.Roles.Values, r => r.Model == "jetelain/Qwen3.6-35B-A3B:code");
         Assert.False(matrix.Models.ContainsKey("jetelain/Qwen3.6-35B-A3B:code"));
-        Assert.Equal(2, matrix.Models.Count);
+        Assert.False(matrix.Models.ContainsKey("jetelain/Flint:q4"));
+        Assert.Single(matrix.Models);
     }
 
     [Fact]
-    public void Generate_Fleet8Gb_FlintQ4BelowFloor_EveryRoleQwen36Q4()
+    public void Generate_Fleet8Gb_OnlyFlintQ4Eligible_FlintFallbackCoversAllFiveRoles()
     {
-        // Same 8 GB fleet as the previous fact, but Flint:q4 is viable only to 98 304 (the
-        // 131 072 row is non-viable) → the "Flint:q4 if ≥128k else Qwen3.6-35B-A3B:q4"
-        // sub-case: ALL five roles fall to the single remaining eligible MoE.
+        // Same 8 GB fleet, when only Flint:q4 clears the 128k floor (e.g. non-Qwen fallback):
+        // Flint:q4 covers all five roles gracefully.
         var results = new List<BenchmarkTargetResult>
         {
             new("Gpu8", BenchmarkRunStatus.Succeeded, FixedStamp, FixedStamp,
             [
                 PrunedRow("jetelain/Qwen3.8-27B:latest"),
                 PrunedRow("jetelain/Qwen3.8-27B:iq3"),
-                PrunedRow("jetelain/Ornith-1.5-122b:latest"),
-                Row("jetelain/Qwen3.6-35B-A3B:code", 32_768, 20.5),
-                Row("jetelain/Qwen3.6-35B-A3B:code", 49_152, 20.4),
-                Row("jetelain/Qwen3.6-35B-A3B:code", 65_536, 20.35),
-                Row("jetelain/Qwen3.6-35B-A3B:code", 98_304, 20.3),
-                Row("jetelain/Qwen3.6-35B-A3B:code", 131_072, 17.8, viable: false, reason: "below-threshold"),
-                Row("jetelain/Qwen3.6-35B-A3B:q4", 131_072, 30.6),
-                Row("jetelain/Qwen3.6-35B-A3B:q4", 163_840, 23.5),
-                Row("jetelain/Qwen3.6-35B-A3B:q4", 196_608, 21.8),
-                Row("jetelain/Flint:q4", 32_768, 26.0),
-                Row("jetelain/Flint:q4", 98_304, 22.5),
-                Row("jetelain/Flint:q4", 131_072, 19.0, viable: false, reason: "below-threshold")
+                Row("jetelain/Qwen3.6-35B-A3B:q4", 98_304, 24.0),
+                Row("jetelain/Qwen3.6-35B-A3B:q4", 131_072, 18.5, viable: false, reason: "below-threshold"),
+                Row("jetelain/Flint:q4", 131_072, 22.0)
             ])
         };
 
@@ -472,22 +453,20 @@ public class RecommendationEngineTests
         Assert.Equal(5, matrix.Roles.Count);
         Assert.All(matrix.Roles.Values, r =>
         {
-            Assert.Equal("jetelain/Qwen3.6-35B-A3B:q4", r.Model);
+            Assert.Equal("jetelain/Flint:q4", r.Model);
             Assert.Equal(262_144, r.RecommendedContextWindow);
         });
         Assert.Single(matrix.Models);
-        Assert.True(matrix.Models.ContainsKey("jetelain/Qwen3.6-35B-A3B:q4"));
+        Assert.True(matrix.Models.ContainsKey("jetelain/Flint:q4"));
     }
 
     [Fact]
-    public void Generate_Fleet16Gb_Iq3BelowFloor_ExpertsFallBackToQ8Moe()
+    public void Generate_Fleet16Gb_Iq3BelowFloor_Qwen36CodeBeatsFlintQ8()
     {
         // 16 GB GPU + 64 GB RAM: Qwen3.8-27B:iq3 peaks at 49 152 (the 65 536 row drops to
-        // 14.7 t/s — the 48k/56k boundary case) → floor-dropped; Qwen3.8-27B:latest is
-        // sizing-pruned (18 944 MiB > 92% of 16 384). The Expert stages are empty → the Q8
-        // MoE tier (QualityRank 4) beats both Q4 MoEs (rank 5): basic → Qwen3.6:code (family),
-        // junior → Flint:q8, agentic_chat → Qwen3.6:code (family), architect/senior →
-        // Flint:q8 (family).
+        // 14.7 t/s) → floor-dropped; Qwen3.8-27B:latest is sizing-pruned; Qwen4 is absent.
+        // Among eligible MoEs, Qwen3.6-35B-A3B:code (rank 5) beats Qwen3.6-35B-A3B:q4 (rank 6),
+        // Flint:q8 (rank 7), and Flint:q4 (rank 8) across all five roles.
         var results = new List<BenchmarkTargetResult>
         {
             new("Gpu16", BenchmarkRunStatus.Succeeded, FixedStamp, FixedStamp,
@@ -508,33 +487,31 @@ public class RecommendationEngineTests
         var matrix = new RecommendationEngine().Generate(results, Catalog, generatedAt: FixedStamp);
 
         Assert.Equal(5, matrix.Roles.Count);
-        Assert.Equal("jetelain/Qwen3.6-35B-A3B:code", matrix.Roles["basic"].Model);
-        Assert.Equal("jetelain/Flint:q8", matrix.Roles["junior_developer"].Model);
-        Assert.Equal("jetelain/Qwen3.6-35B-A3B:code", matrix.Roles["agentic_chat"].Model);
-        Assert.Equal("jetelain/Flint:q8", matrix.Roles["software_architect"].Model);
-        Assert.Equal("jetelain/Flint:q8", matrix.Roles["senior_developer"].Model);
-        Assert.All(matrix.Roles.Values, r => Assert.Equal(262_144, r.RecommendedContextWindow));
-        Assert.All(matrix.Roles.Values, r => Assert.Equal(["Gpu16"], r.Nodes.Select(n => n.Target).ToList()));
+        Assert.All(matrix.Roles.Values, r =>
+        {
+            Assert.Equal("jetelain/Qwen3.6-35B-A3B:code", r.Model);
+            Assert.Equal(262_144, r.RecommendedContextWindow);
+            Assert.Equal(["Gpu16"], r.Nodes.Select(n => n.Target).ToList());
+        });
+        Assert.Single(matrix.Models);
     }
 
     [Fact]
-    public void Generate_Fleet64GbUnified_ExpertQ4Wins_AllFiveRoles()
+    public void Generate_Fleet64GbUnified_Qwen4Q4FlagshipMoeOutranksDenseExpert_AllFiveRoles()
     {
-        // 64 GB unified memory node (alone): Ornith-1.5-122b is sizing-pruned (71 583 MiB
-        // > 92% of 65 536 = 60 293); Qwen3.8-27B:latest (Q4, rank 2) beats the ELIGIBLE
-        // Qwen3.8-27B:iq3 (rank 3) on QualityRank and wins all three expert roles; the Q8 MoE
-        // tier wins basic (Qwen3.6:code, family) and junior (Flint:q8, family).
+        // 64 GB unified memory node: Qwen4-35B-A3B:q8 is sizing-pruned (weights 60 266 MiB + KV
+        // even at 32k = 60 650 MiB > 92% of 65 536 = 60 293.12 MiB → PrunedWeights); Qwen4-35B-A3B:q4
+        // (rank 2, MoE) is eligible and outranks Qwen3.8-27B:latest (rank 3, Expert) across ALL
+        // five roles, proving QualityRank governs expert roles rather than Expert > MoE staging.
         var results = new List<BenchmarkTargetResult>
         {
             new("Unified64", BenchmarkRunStatus.Succeeded, FixedStamp, FixedStamp,
             [
-                PrunedRow("jetelain/Ornith-1.5-122b:latest"),
+                PrunedRow("jetelain/Qwen4-35B-A3B:q8"),
+                Row("jetelain/Qwen4-35B-A3B:q4", 131_072, 36.1),
+                Row("jetelain/Qwen4-35B-A3B:q4", 262_144, 34.0),
                 Row("jetelain/Qwen3.8-27B:latest", 131_072, 24.5),
-                Row("jetelain/Qwen3.8-27B:latest", 163_840, 24.0),
-                Row("jetelain/Qwen3.8-27B:latest", 196_608, 23.5),
                 Row("jetelain/Qwen3.8-27B:latest", 262_144, 23.0),
-                Row("jetelain/Qwen3.8-27B:iq3", 131_072, 23.0),
-                Row("jetelain/Qwen3.8-27B:iq3", 163_840, 22.5),
                 Row("jetelain/Qwen3.8-27B:iq3", 262_144, 21.5),
                 Row("jetelain/Qwen3.6-35B-A3B:code", 262_144, 40.0),
                 Row("jetelain/Flint:q8", 262_144, 35.0),
@@ -546,37 +523,58 @@ public class RecommendationEngineTests
         var matrix = new RecommendationEngine().Generate(results, Catalog, generatedAt: FixedStamp);
 
         Assert.Equal(5, matrix.Roles.Count);
-        foreach (var alias in new[] { "agentic_chat", "software_architect", "senior_developer" })
+        Assert.All(matrix.Roles.Values, r =>
         {
-            var role = matrix.Roles[alias];
-            Assert.Equal("jetelain/Qwen3.8-27B:latest", role.Model);
-            Assert.Equal(262_144, role.RecommendedContextWindow);
-            // The winner's node list is restricted to the eligible node.
-            Assert.Equal(["Unified64"], role.Nodes.Select(n => n.Target).ToList());
-        }
-        Assert.Equal("jetelain/Qwen3.6-35B-A3B:code", matrix.Roles["basic"].Model);
-        Assert.Equal("jetelain/Flint:q8", matrix.Roles["junior_developer"].Model);
+            Assert.Equal("jetelain/Qwen4-35B-A3B:q4", r.Model);
+            Assert.Equal(262_144, r.RecommendedContextWindow);
+            Assert.Equal(["Unified64"], r.Nodes.Select(n => n.Target).ToList());
+        });
+        Assert.Single(matrix.Models);
     }
 
     [Fact]
-    public void Generate_Fleet96GbUnified_OrnithWinsArchitectSenior_LatestWinsAgenticChat()
+    public void Generate_Fleet32GbNodeWithoutQwen4_ExpertDenseWinsExpertRoles_MoeWinsBasicAndJunior()
     {
-        // 96 GB unified node (88 GB VRAM pool): Ornith-1.5-122b (rank 1) is eligible and wins
-        // software_architect + senior_developer; it is EXCLUDED from agentic_chat by its
-        // catalog Roles (the key scenario-4 assertion) EVEN THOUGH it is eligible on the node
-        // → Qwen3.8-27B:latest (rank 2) wins agentic_chat. The Models index holds the 4
-        // distinct winners (Ornith wins two roles — union, no duplicates).
+        // Node where Qwen4 does not fit/run, while Qwen3.8-27B:latest (rank 3, Expert) and
+        // Qwen3.6-35B-A3B:code (rank 5, MoE) are both eligible:
+        // basic & junior_developer are MoE-only → Qwen3.6-35B-A3B:code;
+        // agentic_chat, software_architect, senior_developer → Qwen3.8-27B:latest (rank 3).
+        var results = new List<BenchmarkTargetResult>
+        {
+            new("Gpu32", BenchmarkRunStatus.Succeeded, FixedStamp, FixedStamp,
+            [
+                Row("jetelain/Qwen3.8-27B:latest", 131_072, 28.0),
+                Row("jetelain/Qwen3.8-27B:iq3", 131_072, 32.0),
+                Row("jetelain/Qwen3.6-35B-A3B:code", 131_072, 42.0),
+                Row("jetelain/Flint:q8", 131_072, 35.0)
+            ])
+        };
+
+        var matrix = new RecommendationEngine().Generate(results, Catalog, generatedAt: FixedStamp);
+
+        Assert.Equal(5, matrix.Roles.Count);
+        Assert.Equal("jetelain/Qwen3.6-35B-A3B:code", matrix.Roles["basic"].Model);
+        Assert.Equal("jetelain/Qwen3.6-35B-A3B:code", matrix.Roles["junior_developer"].Model);
+        foreach (var alias in new[] { "agentic_chat", "software_architect", "senior_developer" })
+        {
+            Assert.Equal("jetelain/Qwen3.8-27B:latest", matrix.Roles[alias].Model);
+            Assert.Equal(131_072, matrix.Roles[alias].RecommendedContextWindow);
+        }
+        Assert.Equal(2, matrix.Models.Count);
+    }
+
+    [Fact]
+    public void Generate_Fleet96GbUnified_Qwen4Q8WinsAllFiveRoles()
+    {
+        // 96 GB unified node: Qwen4-35B-A3B:q8 (rank 1) fits and wins ALL five roles ahead of
+        // Qwen4-35B-A3B:q4 (rank 2), Qwen3.8-27B:latest (rank 3), and Qwen3.6-35B-A3B:code (rank 5).
         var results = new List<BenchmarkTargetResult>
         {
             new("Unified96", BenchmarkRunStatus.Succeeded, FixedStamp, FixedStamp,
             [
-                Row("jetelain/Ornith-1.5-122b:latest", 131_072, 31.0),
-                Row("jetelain/Ornith-1.5-122b:latest", 163_840, 27.0),
-                Row("jetelain/Ornith-1.5-122b:latest", 196_608, 24.0),
-                Row("jetelain/Ornith-1.5-122b:latest", 262_144, 22.0),
-                Row("jetelain/Qwen3.8-27B:latest", 131_072, 25.5),
-                Row("jetelain/Qwen3.8-27B:latest", 163_840, 25.0),
-                Row("jetelain/Qwen3.8-27B:latest", 196_608, 25.0),
+                Row("jetelain/Qwen4-35B-A3B:q8", 131_072, 25.5),
+                Row("jetelain/Qwen4-35B-A3B:q8", 262_144, 24.9),
+                Row("jetelain/Qwen4-35B-A3B:q4", 262_144, 36.1),
                 Row("jetelain/Qwen3.8-27B:latest", 262_144, 25.0),
                 Row("jetelain/Qwen3.8-27B:iq3", 262_144, 24.0),
                 Row("jetelain/Qwen3.6-35B-A3B:code", 262_144, 50.0),
@@ -587,57 +585,75 @@ public class RecommendationEngineTests
         var matrix = new RecommendationEngine().Generate(results, Catalog, generatedAt: FixedStamp);
 
         Assert.Equal(5, matrix.Roles.Count);
-        Assert.Equal("jetelain/Ornith-1.5-122b:latest", matrix.Roles["software_architect"].Model);
-        Assert.Equal("jetelain/Ornith-1.5-122b:latest", matrix.Roles["senior_developer"].Model);
-        Assert.Equal("jetelain/Qwen3.8-27B:latest", matrix.Roles["agentic_chat"].Model);
-        Assert.Equal("jetelain/Qwen3.6-35B-A3B:code", matrix.Roles["basic"].Model);
-        Assert.Equal("jetelain/Flint:q8", matrix.Roles["junior_developer"].Model);
-        Assert.All(matrix.Roles.Values, r => Assert.Equal(262_144, r.RecommendedContextWindow));
+        Assert.All(matrix.Roles.Values, r =>
+        {
+            Assert.Equal("jetelain/Qwen4-35B-A3B:q8", r.Model);
+            Assert.Equal(262_144, r.RecommendedContextWindow);
+        });
+        Assert.Single(matrix.Models);
+        Assert.True(matrix.Models.ContainsKey("jetelain/Qwen4-35B-A3B:q8"));
+    }
 
-        // The Models index: union of the role winners — 4 distinct models, each winner
-        // exactly once.
-        Assert.Equal(4, matrix.Models.Count);
-        Assert.Equal(
+    [Fact]
+    public void Generate_RoleListExclusion_Rank1WithoutAgenticChat_YieldsAgenticChatToRank2()
+    {
+        // Custom catalog pin: when rank-1 omits AgenticChat ([SoftwareArchitect, SeniorDeveloper]),
+        // rank-1 wins software_architect + senior_developer while rank-2 wins agentic_chat.
+        var customCatalog = new List<CandidateModel>
+        {
+            new("custom/architect-only:q4", [UsageRole.SoftwareArchitect, UsageRole.SeniorDeveloper],
+                "MoE", 80_000_000_000, 8_000_000_000, "UD-Q4_K_XL", 4, 41, 2, 256, 262_144, 131_072,
+                ModelClass: CandidateModelClass.MoE, AllowCpuOffload: true, QualityRank: 1),
+            new("custom/generalist:q4", [UsageRole.BasicModel, UsageRole.JuniorDeveloper, UsageRole.AgenticChat, UsageRole.SoftwareArchitect, UsageRole.SeniorDeveloper],
+                "MoE", 35_000_000_000, 3_000_000_000, "UD-Q4_K_XL", 4, 41, 2, 256, 262_144, 131_072,
+                ModelClass: CandidateModelClass.MoE, AllowCpuOffload: true, QualityRank: 2)
+        };
+        var results = new List<BenchmarkTargetResult>
+        {
+            new("Unified96", BenchmarkRunStatus.Succeeded, FixedStamp, FixedStamp,
             [
-                "jetelain/Flint:q8",
-                "jetelain/Ornith-1.5-122b:latest",
-                "jetelain/Qwen3.6-35B-A3B:code",
-                "jetelain/Qwen3.8-27B:latest"
-            ],
-            matrix.Models.Keys.OrderBy(k => k, StringComparer.Ordinal).ToList());
+                Row("custom/architect-only:q4", 262_144, 30.0),
+                Row("custom/generalist:q4", 262_144, 40.0)
+            ])
+        };
+
+        var matrix = new RecommendationEngine().Generate(results, customCatalog, generatedAt: FixedStamp);
+
+        Assert.Equal("custom/architect-only:q4", matrix.Roles["software_architect"].Model);
+        Assert.Equal("custom/architect-only:q4", matrix.Roles["senior_developer"].Model);
+        Assert.Equal("custom/generalist:q4", matrix.Roles["agentic_chat"].Model);
+        Assert.Equal("custom/generalist:q4", matrix.Roles["basic"].Model);
+        Assert.Equal("custom/generalist:q4", matrix.Roles["junior_developer"].Model);
+        Assert.Equal(2, matrix.Models.Count);
     }
 
     [Fact]
     public void Generate_MixedFleet8GbPlus64Gb_WinnerNodesRestrictedToEligibleNodes()
     {
-        // Mixed fleet (the fact-8 Gpu8 ladder + the fact-11 Unified64 ladder): Qwen3.6-35B-A3B:
-        // code is floor-dropped on Gpu8 (ceiling 98 304) but eligible on Unified64 → it wins
-        // basic with its Nodes list restricted to [Unified64]; the Q4 MoEs are eligible on
-        // BOTH nodes but never win when a Q8-tier model is eligible anywhere.
+        // Mixed fleet: Qwen4-35B-A3B:q4 & Qwen3.8-27B:latest & Qwen3.6-35B-A3B:code are
+        // ineligible on Gpu8 (pruned or below 128k floor) and eligible on Unified64 →
+        // Qwen4-35B-A3B:q4 (rank 2) wins all roles with its Nodes list restricted to [Unified64];
+        // lower-ranked Q4 MoEs (eligible on both nodes) never beat higher-quality models.
         var gpu8 = new BenchmarkTargetResult("Gpu8", BenchmarkRunStatus.Succeeded, FixedStamp, FixedStamp,
         [
+            PrunedRow("jetelain/Qwen4-35B-A3B:q8"),
             PrunedRow("jetelain/Qwen3.8-27B:latest"),
             PrunedRow("jetelain/Qwen3.8-27B:iq3"),
-            PrunedRow("jetelain/Ornith-1.5-122b:latest"),
             Row("jetelain/Qwen3.6-35B-A3B:code", 32_768, 20.5),
-            Row("jetelain/Qwen3.6-35B-A3B:code", 49_152, 20.4),
-            Row("jetelain/Qwen3.6-35B-A3B:code", 65_536, 20.35),
             Row("jetelain/Qwen3.6-35B-A3B:code", 98_304, 20.3),
             Row("jetelain/Qwen3.6-35B-A3B:code", 131_072, 17.8, viable: false, reason: "below-threshold"),
+            Row("jetelain/Qwen4-35B-A3B:q4", 98_304, 22.0),
+            Row("jetelain/Qwen4-35B-A3B:q4", 131_072, 18.0, viable: false, reason: "below-threshold"),
             Row("jetelain/Qwen3.6-35B-A3B:q4", 131_072, 30.6),
-            Row("jetelain/Qwen3.6-35B-A3B:q4", 163_840, 23.5),
-            Row("jetelain/Qwen3.6-35B-A3B:q4", 196_608, 21.8),
             Row("jetelain/Flint:q4", 131_072, 22.0)
         ]);
         var unified64 = new BenchmarkTargetResult("Unified64", BenchmarkRunStatus.Succeeded, FixedStamp, FixedStamp,
         [
-            PrunedRow("jetelain/Ornith-1.5-122b:latest"),
+            PrunedRow("jetelain/Qwen4-35B-A3B:q8"),
+            Row("jetelain/Qwen4-35B-A3B:q4", 131_072, 36.1),
+            Row("jetelain/Qwen4-35B-A3B:q4", 262_144, 34.0),
             Row("jetelain/Qwen3.8-27B:latest", 131_072, 24.5),
-            Row("jetelain/Qwen3.8-27B:latest", 163_840, 24.0),
-            Row("jetelain/Qwen3.8-27B:latest", 196_608, 23.5),
             Row("jetelain/Qwen3.8-27B:latest", 262_144, 23.0),
-            Row("jetelain/Qwen3.8-27B:iq3", 131_072, 23.0),
-            Row("jetelain/Qwen3.8-27B:iq3", 163_840, 22.5),
             Row("jetelain/Qwen3.8-27B:iq3", 262_144, 21.5),
             Row("jetelain/Qwen3.6-35B-A3B:code", 262_144, 40.0),
             Row("jetelain/Flint:q8", 262_144, 35.0),
@@ -648,16 +664,12 @@ public class RecommendationEngineTests
         var matrix = new RecommendationEngine().Generate([gpu8, unified64], Catalog, generatedAt: FixedStamp);
 
         Assert.Equal(5, matrix.Roles.Count);
-        Assert.Equal("jetelain/Qwen3.6-35B-A3B:code", matrix.Roles["basic"].Model);
-        Assert.Equal(["Unified64"], matrix.Roles["basic"].Nodes.Select(n => n.Target).ToList());
-        Assert.Equal("jetelain/Flint:q8", matrix.Roles["junior_developer"].Model);
-        Assert.Equal(["Unified64"], matrix.Roles["junior_developer"].Nodes.Select(n => n.Target).ToList());
-        foreach (var alias in new[] { "agentic_chat", "software_architect", "senior_developer" })
+        Assert.All(matrix.Roles.Values, r =>
         {
-            Assert.Equal("jetelain/Qwen3.8-27B:latest", matrix.Roles[alias].Model);
-            Assert.Equal(["Unified64"], matrix.Roles[alias].Nodes.Select(n => n.Target).ToList());
-        }
-        // The Q4 MoEs (eligible on both nodes) never win when the Q8 tier is eligible.
+            Assert.Equal("jetelain/Qwen4-35B-A3B:q4", r.Model);
+            Assert.Equal(["Unified64"], r.Nodes.Select(n => n.Target).ToList());
+        });
+        // Lower-ranked Q4 MoEs (eligible on both nodes) never win when Qwen4 is eligible.
         Assert.DoesNotContain(
             matrix.Roles.Values, r => r.Model is "jetelain/Qwen3.6-35B-A3B:q4" or "jetelain/Flint:q4");
     }
@@ -1028,5 +1040,141 @@ public class RecommendationEngineTests
         var matrix = engine.Generate(results, [qwen36, qwen4], generatedAt: FixedStamp, roleFamilyPreference: customPref);
         Assert.Equal("jetelain/Qwen4-35B-A3B:q4", matrix.Roles["basic"].Model);
         Assert.Equal("jetelain/Qwen3.6-35B-A3B:q4", matrix.Roles["agentic_chat"].Model);
+    }
+
+    [Fact]
+    public void Generate_UnrankedCandidate_LosesToPositiveQualityRank_AndTiesWithOtherUnranked()
+    {
+        var engine = new RecommendationEngine();
+        var allRoles = new[]
+        {
+            UsageRole.BasicModel, UsageRole.JuniorDeveloper, UsageRole.AgenticChat,
+            UsageRole.SoftwareArchitect, UsageRole.SeniorDeveloper
+        };
+
+        // Part A: unranked candidate (QualityRank: 0, higher TPS, declared first) must lose to
+        // an explicitly ranked candidate (QualityRank: 8, lower TPS, declared second).
+        var unrankedFirst = new CandidateModel(
+            "custom/unranked-fast:q4", allRoles,
+            "MoE", 35_000_000_000, 3_000_000_000, "UD-Q4_K_XL", 4, 41, 2, 128, 262_144, 131_072,
+            ModelClass: CandidateModelClass.MoE, AllowCpuOffload: true, QualityRank: 0);
+        var rankedEight = new CandidateModel(
+            "custom/ranked-eight:q4", allRoles,
+            "MoE", 35_000_000_000, 3_000_000_000, "UD-Q4_K_XL", 4, 41, 2, 128, 262_144, 131_072,
+            ModelClass: CandidateModelClass.MoE, AllowCpuOffload: true, QualityRank: 8);
+
+        var resultsA = new[]
+        {
+            new BenchmarkTargetResult(Desktop, BenchmarkRunStatus.Succeeded, FixedStamp, FixedStamp,
+            [
+                Row("custom/unranked-fast:q4", 262_144, 80.0),
+                Row("custom/ranked-eight:q4", 262_144, 30.0)
+            ])
+        };
+
+        var matrixA = engine.Generate(resultsA, [unrankedFirst, rankedEight], generatedAt: FixedStamp);
+        Assert.Equal(5, matrixA.Roles.Count);
+        Assert.All(matrixA.Roles.Values, r => Assert.Equal("custom/ranked-eight:q4", r.Model));
+
+        // Part B: two unranked candidates (QualityRank: 0) tie on rank and break on TPS.
+        var unrankedSlow = new CandidateModel(
+            "custom/unranked-slow:q4", allRoles,
+            "MoE", 35_000_000_000, 3_000_000_000, "UD-Q4_K_XL", 4, 41, 2, 128, 262_144, 131_072,
+            ModelClass: CandidateModelClass.MoE, AllowCpuOffload: true, QualityRank: 0);
+        var unrankedFaster = new CandidateModel(
+            "custom/unranked-faster:q4", allRoles,
+            "MoE", 35_000_000_000, 3_000_000_000, "UD-Q4_K_XL", 4, 41, 2, 128, 262_144, 131_072,
+            ModelClass: CandidateModelClass.MoE, AllowCpuOffload: true, QualityRank: 0);
+
+        var resultsB = new[]
+        {
+            new BenchmarkTargetResult(Desktop, BenchmarkRunStatus.Succeeded, FixedStamp, FixedStamp,
+            [
+                Row("custom/unranked-slow:q4", 262_144, 30.0),
+                Row("custom/unranked-faster:q4", 262_144, 60.0)
+            ])
+        };
+
+        var matrixB = engine.Generate(resultsB, [unrankedSlow, unrankedFaster], generatedAt: FixedStamp);
+        Assert.Equal(5, matrixB.Roles.Count);
+        Assert.All(matrixB.Roles.Values, r => Assert.Equal("custom/unranked-faster:q4", r.Model));
+    }
+
+    [Fact]
+    public void Generate_BasicAndJuniorSafetyNet_ExcludesExpertModelEvenWhenTaggedAndHigherRanked()
+    {
+        var engine = new RecommendationEngine();
+        var allRoles = new[]
+        {
+            UsageRole.BasicModel, UsageRole.JuniorDeveloper, UsageRole.AgenticChat,
+            UsageRole.SoftwareArchitect, UsageRole.SeniorDeveloper
+        };
+
+        var expertRank1 = new CandidateModel(
+            "custom/expert-all-roles:latest", allRoles,
+            "Dense", 27_800_000_000, null, "UD-Q4_K_XL", 4, 65, 4, 256, 262_144, 131_072,
+            ModelClass: CandidateModelClass.Expert, AllowCpuOffload: false, QualityRank: 1);
+        var moeRank2 = new CandidateModel(
+            "custom/moe-all-roles:q4", allRoles,
+            "MoE", 35_000_000_000, 3_000_000_000, "UD-Q4_K_XL", 4, 41, 2, 128, 262_144, 131_072,
+            ModelClass: CandidateModelClass.MoE, AllowCpuOffload: true, QualityRank: 2);
+
+        var results = new[]
+        {
+            new BenchmarkTargetResult(Desktop, BenchmarkRunStatus.Succeeded, FixedStamp, FixedStamp,
+            [
+                Row("custom/expert-all-roles:latest", 262_144, 30.0),
+                Row("custom/moe-all-roles:q4", 262_144, 50.0)
+            ])
+        };
+
+        var matrix = engine.Generate(results, [expertRank1, moeRank2], generatedAt: FixedStamp);
+        Assert.Equal("custom/moe-all-roles:q4", matrix.Roles["basic"].Model);
+        Assert.Equal("custom/moe-all-roles:q4", matrix.Roles["junior_developer"].Model);
+        Assert.Equal("custom/expert-all-roles:latest", matrix.Roles["agentic_chat"].Model);
+        Assert.Equal("custom/expert-all-roles:latest", matrix.Roles["software_architect"].Model);
+        Assert.Equal("custom/expert-all-roles:latest", matrix.Roles["senior_developer"].Model);
+
+        // With ONLY the Expert model in the catalog, basic and junior_developer remain absent.
+        var expertOnlyMatrix = engine.Generate(results, [expertRank1], generatedAt: FixedStamp);
+        Assert.False(expertOnlyMatrix.Roles.ContainsKey("basic"));
+        Assert.False(expertOnlyMatrix.Roles.ContainsKey("junior_developer"));
+        Assert.Equal(3, expertOnlyMatrix.Roles.Count);
+        Assert.Equal("custom/expert-all-roles:latest", expertOnlyMatrix.Roles["agentic_chat"].Model);
+        Assert.Equal("custom/expert-all-roles:latest", expertOnlyMatrix.Roles["software_architect"].Model);
+        Assert.Equal("custom/expert-all-roles:latest", expertOnlyMatrix.Roles["senior_developer"].Model);
+    }
+
+    [Fact]
+    public void Generate_EqualQualityRank_ExpertAndMoeCompeteByDefaultRoleFamilyPreference()
+    {
+        var engine = new RecommendationEngine();
+        var qwen36Moe = new CandidateModel(
+            "jetelain/Qwen3.6-35B-A3B:custom",
+            [UsageRole.BasicModel, UsageRole.JuniorDeveloper, UsageRole.AgenticChat,
+             UsageRole.SoftwareArchitect, UsageRole.SeniorDeveloper],
+            "MoE", 35_000_000_000, 3_200_000_000, "UD-Q8_K_XL", 8, 41, 2, 128, 262_144, 131_072,
+            ModelClass: CandidateModelClass.MoE, AllowCpuOffload: true,
+            Family: "Qwen3.6-35B-A3B", QualityRank: 3);
+        var qwen38Expert = new CandidateModel(
+            "jetelain/Qwen3.8-27B:custom",
+            [UsageRole.AgenticChat, UsageRole.SoftwareArchitect, UsageRole.SeniorDeveloper],
+            "Dense", 27_800_000_000, null, "UD-Q4_K_XL", 4, 65, 4, 256, 262_144, 131_072,
+            ModelClass: CandidateModelClass.Expert, AllowCpuOffload: false,
+            Family: "Qwen3.8-27B", QualityRank: 3);
+
+        var results = new[]
+        {
+            new BenchmarkTargetResult(Desktop, BenchmarkRunStatus.Succeeded, FixedStamp, FixedStamp,
+            [
+                Row("jetelain/Qwen3.6-35B-A3B:custom", 262_144, 30.0),
+                Row("jetelain/Qwen3.8-27B:custom", 262_144, 30.0)
+            ])
+        };
+
+        var matrix = engine.Generate(results, [qwen36Moe, qwen38Expert], generatedAt: FixedStamp);
+        Assert.Equal("jetelain/Qwen3.6-35B-A3B:custom", matrix.Roles["agentic_chat"].Model);
+        Assert.Equal("jetelain/Qwen3.8-27B:custom", matrix.Roles["software_architect"].Model);
+        Assert.Equal("jetelain/Qwen3.8-27B:custom", matrix.Roles["senior_developer"].Model);
     }
 }

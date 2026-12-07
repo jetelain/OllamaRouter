@@ -49,7 +49,7 @@ public static class RouterRecommendationEndpoints
             IOptions<CandidateModelCatalogOptions> catalog) =>
         {
             // Recompute from the DI-injected catalog (IOptions<CandidateModelCatalogOptions>,
-            // the curated 7-model DefaultModels in production; task #168) + the persisted
+            // the curated 8-model DefaultModels in production; task #168) + the persisted
             // benchmark results (the runner is already backed by <state>/benchmarks.json) +
             // the fleet hardware profiles (<state>/targets-hardware.json).
             var currentCatalog = catalog.Value;
@@ -101,7 +101,7 @@ public static class RouterRecommendationEndpoints
         .WithTags("Recommendations")
         .WithSummary("Recompute, persist and activate the role recommendations (protected: API key required).")
         .WithDescription("Consumes IMicroBenchmarkRunner.GetAllResults() + IFleetHardwareService.GetProfile over "
-            + "the injected IOptions<CandidateModelCatalogOptions> catalog (the curated 7-model DefaultModels in "
+            + "the injected IOptions<CandidateModelCatalogOptions> catalog (the curated 8-model DefaultModels in "
             + "production), persists <stateDir>/recommended.json (atomic write) and activates the matrix in the "
             + "live store (Stage-1 ceilings + dense clamp/inject + MoE baseline take effect "
             + "immediately, no restart). 200 = generated + activated; 409 = no terminal benchmark data "

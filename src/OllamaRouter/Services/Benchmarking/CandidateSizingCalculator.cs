@@ -70,7 +70,7 @@ public sealed record CandidateSizingEstimate(
 /// </para>
 /// <para>
 /// CPU-offload (MoE) rule, applied when <c>AllowCpuOffload == true</c> (the lightweight
-/// MoE models: Flint:*, Qwen3.6-35B-A3B:*): decode is active-parameter-bound, so the
+/// MoE models: Flint:*, Qwen3.6-35B-A3B:*, Qwen4-35B-A3B:*): decode is active-parameter-bound, so the
 /// fast-memory test is activeWeights + KV ≤ 0.92 × fast (pruned as
 /// <see cref="MemoryFitStatus.PrunedKvCache"/> unless the active buffer ALONE exceeds the
 /// limit → <see cref="MemoryFitStatus.PrunedWeights"/>). The full weights additionally must

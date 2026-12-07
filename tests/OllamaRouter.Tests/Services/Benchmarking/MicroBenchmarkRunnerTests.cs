@@ -1354,18 +1354,18 @@ public sealed class MicroBenchmarkRunnerTests : IDisposable
     }
 
     [Fact]
-    public void GetBenchmarkCandidates_CuratedDefaultCatalog_ReturnsAll7ModelsWithExactClassMetadata()
+    public void GetBenchmarkCandidates_CuratedDefaultCatalog_ReturnsAll8ModelsWithExactClassMetadata()
     {
-        // Task #169 (AC1, item 6): the DEFAULT catalog (all 7 curated models) on a 96 GB
-        // node — every model reports its exact (ModelClass, AllowCpuOffload, EstimatedWeightsMB)
-        // pin in catalog order, and at 0.92 × 98_304 = 90_439.68 MiB budget the heaviest 256k
-        // residency (Ornith: 71_583 + 6_656 KV = 78_239 MiB) still fits, so all 7 = Fits @ 262_144.
+        // The DEFAULT catalog (all 8 curated models) on a 96 GB node — every model reports its
+        // exact (ModelClass, AllowCpuOffload, EstimatedWeightsMB) pin in catalog order, and at
+        // 0.92 × 98_304 = 90_439.68 MiB budget the heaviest 256k residency (Qwen4-35B-A3B:q8:
+        // 60_266 + 3_072 KV = 63_338 MiB) still fits, so all 8 = Fits @ 262_144.
         var runner = CreateRunner(Profile(98_304), catalog: new CandidateModelCatalogOptions(), modelPresent: true);
         var response = runner.GetBenchmarkCandidates();
         Assert.Single(response.Targets);
         var group = response.Targets[0];
         var rows = group.Candidates;
-        Assert.Equal(7, rows.Count);
+        Assert.Equal(8, rows.Count);
 
         // Exact (ModelClass string, AllowCpuOffload, EstimatedWeightsMB) pins in catalog order.
         Assert.Equal(("MoE", true, 23_859.0), (rows[0].ModelClass, rows[0].AllowCpuOffload, rows[0].EstimatedWeightsMB));
@@ -1374,11 +1374,10 @@ public sealed class MicroBenchmarkRunnerTests : IDisposable
         Assert.Equal(("MoE", true, 40_960.0), (rows[3].ModelClass, rows[3].AllowCpuOffload, rows[3].EstimatedWeightsMB));
         Assert.Equal(("Expert", false, 12_288.0), (rows[4].ModelClass, rows[4].AllowCpuOffload, rows[4].EstimatedWeightsMB));
         Assert.Equal(("Expert", false, 18_944.0), (rows[5].ModelClass, rows[5].AllowCpuOffload, rows[5].EstimatedWeightsMB));
-        Assert.Equal(("Expert", false, 71_583.0), (rows[6].ModelClass, rows[6].AllowCpuOffload, rows[6].EstimatedWeightsMB));
+        Assert.Equal(("MoE", true, 35_422.0), (rows[6].ModelClass, rows[6].AllowCpuOffload, rows[6].EstimatedWeightsMB));
+        Assert.Equal(("MoE", true, 60_266.0), (rows[7].ModelClass, rows[7].AllowCpuOffload, rows[7].EstimatedWeightsMB));
 
-        // All 7 fit on the 96 GB node at the full 256k ladder rung (recomputed truth via the
-        // shared CandidateSizingCalculator derivation — the Ornith anchor-verified 78_239 MiB
-        // 256k residency is the heaviest and is still under the 90_439.68 MiB budget).
+        // All 8 fit on the 96 GB node at the full 256k ladder rung.
         Assert.All(rows, r => Assert.Equal(BenchmarkCandidateFit.Fits, r.Fit));
         Assert.All(rows, r => Assert.Equal(262_144, r.MaxFitsContext));
     }

@@ -8,7 +8,9 @@ namespace OllamaRouter.Options;
 
 /// <summary>
 /// Model class tier for downstream hardware-aware role selection (task #168).
-/// Higher numeric value = higher class tier (<see cref="Expert"/> &gt; <see cref="MoE"/>).
+/// <see cref="MoE"/> gates <see cref="UsageRole.BasicModel"/> and
+/// <see cref="UsageRole.JuniorDeveloper"/> eligibility, while expert roles rank eligible
+/// <see cref="MoE"/> and <see cref="Expert"/> models by <see cref="CandidateModel.QualityRank"/>.
 /// </summary>
 [JsonConverter(typeof(JsonStringEnumConverter<CandidateModelClass>))]
 public enum CandidateModelClass
@@ -16,7 +18,7 @@ public enum CandidateModelClass
     /// <summary>Lightweight-active MoE tier (per-model CPU-offload eligibility via <see cref="CandidateModel.AllowCpuOffload"/>).</summary>
     MoE = 0,
 
-    /// <summary>Flagship/expert tier (dense + hybrid frontiers; higher tier value).</summary>
+    /// <summary>Dense/flagship expert tier (ineligible for BasicModel and JuniorDeveloper roles).</summary>
     Expert = 1
 }
 
@@ -99,11 +101,11 @@ public sealed class CandidateModelCatalogOptions
     public static readonly IReadOnlyDictionary<UsageRole, IReadOnlyList<string>> DefaultRoleFamilyPreference =
         new Dictionary<UsageRole, IReadOnlyList<string>>
         {
-            [UsageRole.BasicModel] = new[] { "Qwen3.6-35B-A3B", "Flint" },
-            [UsageRole.AgenticChat] = new[] { "Qwen3.6-35B-A3B", "Flint" },
-            [UsageRole.JuniorDeveloper] = new[] { "Flint", "Qwen3.6-35B-A3B" },
-            [UsageRole.SoftwareArchitect] = new[] { "Flint", "Qwen3.6-35B-A3B" },
-            [UsageRole.SeniorDeveloper] = new[] { "Flint", "Qwen3.6-35B-A3B" },
+            [UsageRole.BasicModel] = new[] { "Qwen4-35B-A3B", "Qwen3.6-35B-A3B", "Qwen3.8-27B", "Flint" },
+            [UsageRole.AgenticChat] = new[] { "Qwen4-35B-A3B", "Qwen3.6-35B-A3B", "Qwen3.8-27B", "Flint" },
+            [UsageRole.JuniorDeveloper] = new[] { "Qwen4-35B-A3B", "Qwen3.8-27B", "Qwen3.6-35B-A3B", "Flint" },
+            [UsageRole.SoftwareArchitect] = new[] { "Qwen4-35B-A3B", "Qwen3.8-27B", "Qwen3.6-35B-A3B", "Flint" },
+            [UsageRole.SeniorDeveloper] = new[] { "Qwen4-35B-A3B", "Qwen3.8-27B", "Qwen3.6-35B-A3B", "Flint" },
         };
 
     private static readonly Lazy<CandidateModelCatalogDocument> EmbeddedDocument = new(LoadEmbeddedDocumentCore);
@@ -137,7 +139,7 @@ public sealed class CandidateModelCatalogOptions
 
     /// <summary>
     /// The curated default catalog loaded from the embedded <c>Options/models.json</c> resource
-    /// (7 verified <c>jetelain/*</c> models). CPU-offload eligibility is encoded per model via
+    /// (8 verified <c>jetelain/*</c> models). CPU-offload eligibility is encoded per model via
     /// <see cref="CandidateModel.AllowCpuOffload"/> rather than assumed for all MoE architectures.
     /// </summary>
     public static IReadOnlyList<CandidateModel> DefaultModels =>
@@ -313,6 +315,12 @@ public sealed class CandidateModelCatalogOptions
             if (model.KvBytesPerToken is { } kv && (!double.IsFinite(kv) || kv <= 0))
             {
                 error = $"Catalog model '{model.Name}' has invalid kvBytesPerToken.";
+                return false;
+            }
+
+            if (model.QualityRank < 0)
+            {
+                error = $"Catalog model '{model.Name}' has negative qualityRank.";
                 return false;
             }
 

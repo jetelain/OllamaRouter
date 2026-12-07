@@ -29,7 +29,7 @@ namespace OllamaRouter.Tests.Endpoints;
 /// registration, no catch-all shadowing). The harness also pins the task #168 DI wiring:
 /// the generate handler consumes IOptions<CandidateModelCatalogOptions>.Value.Models, so the
 /// bare host registers the options explicitly (a production AddOllamaRouter host serves the
-/// curated 7-model DefaultModels singleton). Same minimal WebApplication + temp-state-dir +
+/// curated 8-model DefaultModels singleton). Same minimal WebApplication + temp-state-dir +
 /// DI-stubbed runner/hardware pattern as RouterBenchmarkEndpointsTests.
 /// </summary>
 public sealed class RouterRecommendationEndpointsTests : IDisposable
@@ -484,9 +484,9 @@ public sealed class RouterRecommendationEndpointsTests : IDisposable
         Assert.IsType<RecommendationStore>(store);
         Assert.Equal(Path.Combine(_stateDirectory, "recommended.json"), ((RecommendationStore)store).FilePath);
 
-        // Production DI serves the curated 7-model catalog to the generate endpoint
-        // (IOptions\u003cCandidateModelCatalogOptions\u003e singleton, task #168).
-        Assert.Equal(7, provider.GetRequiredService<IOptions<CandidateModelCatalogOptions>>().Value.Models.Count);
+        // Production DI serves the curated 8-model catalog to the generate endpoint
+        // (IOptions\u003cCandidateModelCatalogOptions\u003e singleton).
+        Assert.Equal(8, provider.GetRequiredService<IOptions<CandidateModelCatalogOptions>>().Value.Models.Count);
 
         // The routing decision service receives the store (lowered Stage-1 ceilings active).
         _ = provider.GetRequiredService<IRoutingDecisionService>();

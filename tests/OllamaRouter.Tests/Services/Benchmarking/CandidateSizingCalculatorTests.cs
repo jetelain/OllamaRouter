@@ -7,7 +7,7 @@ namespace OllamaRouter.Tests.Services.Benchmarking;
 /// <summary>
 /// Exact-value math pins for the pre-flight candidate sizing calculator (task #28, reworked
 /// for the curated jetelain/* catalog + hybrid/UD sizing in task #166). MB = MiB (2^20)
-/// throughout. The 7×5 hardware matrix (A7 of the task spec) is pinned as Theory rows; the
+/// throughout. The 8×5 hardware matrix (A7 of the task spec) is pinned as Theory rows; the
 /// parametric-path boundary and fail-open semantics keep their original synthetic models.
 /// </summary>
 public class CandidateSizingCalculatorTests
@@ -94,12 +94,19 @@ public class CandidateSizingCalculatorTests
     }
 
     [Fact]
-    public void ComputeActiveWeightsMB_CuratedOrnith_Uses10BActiveParams()
+    public void ComputeActiveWeightsMB_CuratedQwen4Q4_Is1431MB()
     {
-        // 10e9 × 4 / 8 / 2^20 = 4768.371582... — correct for Ornith's 10B active params even
-        // though Architecture is "Hybrid MoE" (the old string gate missed it).
-        var ornith = Default("jetelain/Ornith-1.5-122b:latest");
-        Assert.Equal(4_768.3716, CandidateSizingCalculator.ComputeActiveWeightsMB(ornith), precision: 3);
+        // 3.0e9 × 4 / 8 / 2^20 = 1430.51147...
+        var qwen4Q4 = Default("jetelain/Qwen4-35B-A3B:q4");
+        Assert.Equal(1_430.511, CandidateSizingCalculator.ComputeActiveWeightsMB(qwen4Q4), precision: 3);
+    }
+
+    [Fact]
+    public void ComputeActiveWeightsMB_CuratedQwen4Q8_Is2861MB()
+    {
+        // 3.0e9 × 8 / 8 / 2^20 = 2861.022949...
+        var qwen4Q8 = Default("jetelain/Qwen4-35B-A3B:q8");
+        Assert.Equal(2_861.023, CandidateSizingCalculator.ComputeActiveWeightsMB(qwen4Q8), precision: 3);
     }
 
     [Fact]
@@ -126,14 +133,14 @@ public class CandidateSizingCalculatorTests
     }
 
     // ------------------------------------------------------------------
-    //  Catalog shape (task #166, A3): exactly the 7 curated jetelain/* entries
+    //  Catalog shape: exactly the 8 curated jetelain/* entries
     // ------------------------------------------------------------------
 
     private static CandidateModel Default(string name) =>
         CandidateModelCatalogOptions.DefaultModels.First(m => m.Name == name);
 
     [Fact]
-    public void DefaultModels_ContainsExactlyTheSevenCuratedEntries_InDeclarationOrder()
+    public void DefaultModels_ContainsExactlyTheEightCuratedEntries_InDeclarationOrder()
     {
         var models = CandidateModelCatalogOptions.DefaultModels;
         Assert.Equal(
@@ -144,14 +151,15 @@ public class CandidateSizingCalculatorTests
                 "jetelain/Qwen3.6-35B-A3B:code",
                 "jetelain/Qwen3.8-27B:iq3",
                 "jetelain/Qwen3.8-27B:latest",
-                "jetelain/Ornith-1.5-122b:latest"
+                "jetelain/Qwen4-35B-A3B:q4",
+                "jetelain/Qwen4-35B-A3B:q8"
             ],
             models.Select(m => m.Name).ToList());
         Assert.All(models, m => Assert.Equal(262_144, m.NativeContext));
     }
 
     [Fact]
-    public void DefaultModels_Roles_MoECarriesAllFiveRoles_DenseAndOrnith_CarryExpertRolesOnly()
+    public void DefaultModels_Roles_MoECarriesAllFiveRoles_DenseCarriesExpertRolesOnly()
     {
         var moeRoles = new[]
         {
@@ -175,26 +183,27 @@ public class CandidateSizingCalculatorTests
         Assert.Equal(basicFirstMoeRoles, Default("jetelain/Qwen3.6-35B-A3B:code").Roles);
         Assert.Equal(expertRoles, Default("jetelain/Qwen3.8-27B:iq3").Roles);
         Assert.Equal(expertRoles, Default("jetelain/Qwen3.8-27B:latest").Roles);
-        Assert.Equal(
-            new[] { UsageRole.SoftwareArchitect, UsageRole.SeniorDeveloper },
-            Default("jetelain/Ornith-1.5-122b:latest").Roles);
+        Assert.Equal(basicFirstMoeRoles, Default("jetelain/Qwen4-35B-A3B:q4").Roles);
+        Assert.Equal(basicFirstMoeRoles, Default("jetelain/Qwen4-35B-A3B:q8").Roles);
     }
 
     [Theory]
     [InlineData("jetelain/Flint:q4", "MoE", "UD-Q4_K_XL", 4, 39_800_000_000L, 2_500_000_000L, 49, 2, 128, 131_072,
-        CandidateModelClass.MoE, true, 23_859.0, 2_048.0, "Flint", 5)]
+        CandidateModelClass.MoE, true, 23_859.0, 2_048.0, "Flint", 8)]
     [InlineData("jetelain/Flint:q8", "MoE", "Q8_0", 8, 39_800_000_000L, 2_500_000_000L, 49, 2, 128, 131_072,
-        CandidateModelClass.MoE, true, 40_346.0, 2_048.0, "Flint", 4)]
+        CandidateModelClass.MoE, true, 40_346.0, 2_048.0, "Flint", 7)]
     [InlineData("jetelain/Qwen3.6-35B-A3B:q4", "MoE", "UD-Q4_K_XL", 4, 35_000_000_000L, 3_200_000_000L, 41, 2, 128, 65_536,
-        CandidateModelClass.MoE, true, 22_528.0, 22_528.0, "Qwen3.6-35B-A3B", 5)]
+        CandidateModelClass.MoE, true, 22_528.0, 22_528.0, "Qwen3.6-35B-A3B", 6)]
     [InlineData("jetelain/Qwen3.6-35B-A3B:code", "MoE", "UD-Q8_K_XL", 8, 35_000_000_000L, 3_200_000_000L, 41, 2, 128, 131_072,
-        CandidateModelClass.MoE, true, 40_960.0, 22_528.0, "Qwen3.6-35B-A3B", 4)]
+        CandidateModelClass.MoE, true, 40_960.0, 22_528.0, "Qwen3.6-35B-A3B", 5)]
     [InlineData("jetelain/Qwen3.8-27B:iq3", "Dense", "UD-IQ3_S", 3, 27_800_000_000L, null, 65, 4, 256, 49_152,
-        CandidateModelClass.Expert, false, 12_288.0, 65_536.0, "Qwen3.8-27B", 3)]
+        CandidateModelClass.Expert, false, 12_288.0, 65_536.0, "Qwen3.8-27B", 4)]
     [InlineData("jetelain/Qwen3.8-27B:latest", "Dense", "UD-Q4_K_XL", 4, 27_800_000_000L, null, 65, 4, 256, 131_072,
-        CandidateModelClass.Expert, false, 18_944.0, 65_536.0, "Qwen3.8-27B", 2)]
-    [InlineData("jetelain/Ornith-1.5-122b:latest", "Hybrid MoE", "UD-Q4_K_XL", 4, 124_600_000_000L, 10_000_000_000L, 49, 2, 128, 131_072,
-        CandidateModelClass.Expert, false, 71_583.0, 26_624.0, "Ornith-1.5", 1)]
+        CandidateModelClass.Expert, false, 18_944.0, 65_536.0, "Qwen3.8-27B", 3)]
+    [InlineData("jetelain/Qwen4-35B-A3B:q4", "MoE", "UD-Q4_K_XL", 4, 56_400_000_000L, 3_000_000_000L, 41, 2, 256, 131_072,
+        CandidateModelClass.MoE, true, 35_422.0, 12_288.0, "Qwen4-35B-A3B", 2)]
+    [InlineData("jetelain/Qwen4-35B-A3B:q8", "MoE", "UD-Q8_K_XL", 8, 56_400_000_000L, 3_000_000_000L, 41, 2, 256, 131_072,
+        CandidateModelClass.MoE, true, 60_266.0, 12_288.0, "Qwen4-35B-A3B", 1)]
     public void DefaultModels_EntryValues_MatchTheCuratedSpec(
         string name, string architecture, string quantization, int bitsPerWeight, long totalParams,
         long? activeParams, int layers, int kvHeads, int headDim, int defaultContext,
@@ -233,7 +242,8 @@ public class CandidateSizingCalculatorTests
         Assert.Equal(40_960.0, CandidateSizingCalculator.ComputeEffectiveWeightsMB(Default("jetelain/Qwen3.6-35B-A3B:code")));
         Assert.Equal(12_288.0, CandidateSizingCalculator.ComputeEffectiveWeightsMB(Default("jetelain/Qwen3.8-27B:iq3")));
         Assert.Equal(18_944.0, CandidateSizingCalculator.ComputeEffectiveWeightsMB(Default("jetelain/Qwen3.8-27B:latest")));
-        Assert.Equal(71_583.0, CandidateSizingCalculator.ComputeEffectiveWeightsMB(Default("jetelain/Ornith-1.5-122b:latest")));
+        Assert.Equal(35_422.0, CandidateSizingCalculator.ComputeEffectiveWeightsMB(Default("jetelain/Qwen4-35B-A3B:q4")));
+        Assert.Equal(60_266.0, CandidateSizingCalculator.ComputeEffectiveWeightsMB(Default("jetelain/Qwen4-35B-A3B:q8")));
     }
 
     [Fact]
@@ -266,11 +276,11 @@ public class CandidateSizingCalculatorTests
     [InlineData("jetelain/Qwen3.8-27B:latest", 49_152, 3_072.0)]
     [InlineData("jetelain/Qwen3.8-27B:latest", 131_072, 8_192.0)]
     [InlineData("jetelain/Qwen3.8-27B:latest", 262_144, 16_384.0)]
-    [InlineData("jetelain/Ornith-1.5-122b:latest", 16_384, 416.0)]
-    [InlineData("jetelain/Ornith-1.5-122b:latest", 32_768, 832.0)]
-    [InlineData("jetelain/Ornith-1.5-122b:latest", 49_152, 1_248.0)]
-    [InlineData("jetelain/Ornith-1.5-122b:latest", 131_072, 3_328.0)]
-    [InlineData("jetelain/Ornith-1.5-122b:latest", 262_144, 6_656.0)]
+    [InlineData("jetelain/Qwen4-35B-A3B:q4", 16_384, 192.0)]
+    [InlineData("jetelain/Qwen4-35B-A3B:q4", 32_768, 384.0)]
+    [InlineData("jetelain/Qwen4-35B-A3B:q4", 49_152, 576.0)]
+    [InlineData("jetelain/Qwen4-35B-A3B:q4", 131_072, 1_536.0)]
+    [InlineData("jetelain/Qwen4-35B-A3B:q4", 262_144, 3_072.0)]
     public void ComputeEffectiveKvCacheMB_CalibratedBytesPerToken_PinsA7Values(string name, int ctx, double expectedMB)
     {
         Assert.Equal(
@@ -327,7 +337,7 @@ public class CandidateSizingCalculatorTests
     };
 
     // ------------------------------------------------------------------
-    //  The A7 7-model × 5-profile verdict matrix
+    //  The A7 8-model × 5-profile verdict matrix
     // ------------------------------------------------------------------
     // Limits: P8 7 536.64 / P16 15 073.28 / U64 60 293.12 / U96 90 439.68 / TTM88 82 903.04 MiB.
     // Rungs: P8 @16k/131k/256k, P16 @32k/48k/128k(131 072), U64/U96/TTM88 @256k.
@@ -391,16 +401,27 @@ public class CandidateSizingCalculatorTests
     [InlineData("jetelain/Qwen3.8-27B:latest", "U64", 262_144, MemoryFitStatus.Fits)]
     [InlineData("jetelain/Qwen3.8-27B:latest", "U96", 262_144, MemoryFitStatus.Fits)]
     [InlineData("jetelain/Qwen3.8-27B:latest", "TTM88", 262_144, MemoryFitStatus.Fits)]
-    [InlineData("jetelain/Ornith-1.5-122b:latest", "P8", 16_384, MemoryFitStatus.PrunedWeights)]
-    [InlineData("jetelain/Ornith-1.5-122b:latest", "P8", 131_072, MemoryFitStatus.PrunedWeights)]
-    [InlineData("jetelain/Ornith-1.5-122b:latest", "P8", 262_144, MemoryFitStatus.PrunedWeights)]
-    [InlineData("jetelain/Ornith-1.5-122b:latest", "P16", 32_768, MemoryFitStatus.PrunedWeights)]
-    [InlineData("jetelain/Ornith-1.5-122b:latest", "P16", 49_152, MemoryFitStatus.PrunedWeights)]
-    [InlineData("jetelain/Ornith-1.5-122b:latest", "P16", 131_072, MemoryFitStatus.PrunedWeights)]
-    [InlineData("jetelain/Ornith-1.5-122b:latest", "P16", 262_144, MemoryFitStatus.PrunedWeights)]
-    [InlineData("jetelain/Ornith-1.5-122b:latest", "U64", 262_144, MemoryFitStatus.PrunedWeights)]
-    [InlineData("jetelain/Ornith-1.5-122b:latest", "U96", 262_144, MemoryFitStatus.Fits)]
-    [InlineData("jetelain/Ornith-1.5-122b:latest", "TTM88", 262_144, MemoryFitStatus.Fits)]
+    [InlineData("jetelain/Qwen4-35B-A3B:q4", "P8", 16_384, MemoryFitStatus.Fits)]
+    [InlineData("jetelain/Qwen4-35B-A3B:q4", "P8", 131_072, MemoryFitStatus.Fits)]
+    [InlineData("jetelain/Qwen4-35B-A3B:q4", "P8", 262_144, MemoryFitStatus.Fits)]
+    [InlineData("jetelain/Qwen4-35B-A3B:q4", "P16", 32_768, MemoryFitStatus.Fits)]
+    [InlineData("jetelain/Qwen4-35B-A3B:q4", "P16", 49_152, MemoryFitStatus.Fits)]
+    [InlineData("jetelain/Qwen4-35B-A3B:q4", "P16", 131_072, MemoryFitStatus.Fits)]
+    [InlineData("jetelain/Qwen4-35B-A3B:q4", "P16", 262_144, MemoryFitStatus.Fits)]
+    [InlineData("jetelain/Qwen4-35B-A3B:q4", "U64", 262_144, MemoryFitStatus.Fits)]
+    [InlineData("jetelain/Qwen4-35B-A3B:q4", "U96", 262_144, MemoryFitStatus.Fits)]
+    [InlineData("jetelain/Qwen4-35B-A3B:q4", "TTM88", 262_144, MemoryFitStatus.Fits)]
+    [InlineData("jetelain/Qwen4-35B-A3B:q8", "P8", 16_384, MemoryFitStatus.Fits)]
+    [InlineData("jetelain/Qwen4-35B-A3B:q8", "P8", 131_072, MemoryFitStatus.Fits)]
+    [InlineData("jetelain/Qwen4-35B-A3B:q8", "P8", 262_144, MemoryFitStatus.Fits)]
+    [InlineData("jetelain/Qwen4-35B-A3B:q8", "P16", 32_768, MemoryFitStatus.Fits)]
+    [InlineData("jetelain/Qwen4-35B-A3B:q8", "P16", 49_152, MemoryFitStatus.Fits)]
+    [InlineData("jetelain/Qwen4-35B-A3B:q8", "P16", 131_072, MemoryFitStatus.Fits)]
+    [InlineData("jetelain/Qwen4-35B-A3B:q8", "P16", 262_144, MemoryFitStatus.Fits)]
+    [InlineData("jetelain/Qwen4-35B-A3B:q8", "U64", 32_768, MemoryFitStatus.PrunedWeights)]
+    [InlineData("jetelain/Qwen4-35B-A3B:q8", "U64", 262_144, MemoryFitStatus.PrunedWeights)]
+    [InlineData("jetelain/Qwen4-35B-A3B:q8", "U96", 262_144, MemoryFitStatus.Fits)]
+    [InlineData("jetelain/Qwen4-35B-A3B:q8", "TTM88", 262_144, MemoryFitStatus.Fits)]
     public void Evaluate_CuratedMatrix_MatchesTheVerifiedA7Verdicts(
         string modelName, string profileId, int ctx, MemoryFitStatus expected)
     {
@@ -479,42 +500,44 @@ public class CandidateSizingCalculatorTests
     }
 
     [Fact]
-    public void Ornith_U64_256k_PrunedWeights_WeightsAloneExceed()
+    public void Qwen4Q8_U64_256k_PrunedWeights_FullWeightsExceedUnifiedFastMemory()
     {
-        // Weights 71 583 alone exceed 60 293.12 (and 71 583 + 6 656 = 78 239.0 > 60 293.12).
-        // Dense wording on every pruned profile (AllowCpuOffload = false), never the MoE one.
-        var estimate = CandidateSizingCalculator.Evaluate(Default("jetelain/Ornith-1.5-122b:latest"), 262_144, U64());
+        // On 64 GB unified memory (limit 60 293.12 MiB), decode (2 861.02 + 3 072 = 5 933.02 MiB)
+        // fits, but full weights + KV (60 266 + 3 072 = 63 338 MiB) exceeds 60 293.12 MiB → PrunedWeights.
+        var estimate = CandidateSizingCalculator.Evaluate(Default("jetelain/Qwen4-35B-A3B:q8"), 262_144, U64());
         Assert.Equal(MemoryFitStatus.PrunedWeights, estimate.Status);
-        Assert.Contains("alone exceed", estimate.Reason);
-        Assert.DoesNotContain("full MoE weights", estimate.Reason);
-        Assert.Equal(78_239.0, estimate.TotalRequiredMB, precision: 3);
+        Assert.Contains("full MoE weights", estimate.Reason);
+        Assert.Equal(63_338.0, estimate.TotalRequiredMB, precision: 3);
     }
 
     [Fact]
-    public void Ornith_U96_256k_Fits_78239Within90439()
+    public void Qwen4Q8_U96_256k_Fits_63338Within90439()
     {
-        // 71 583 + 6 656 = 78 239.0 ≤ 90 439.68 (92% of 98 304) → Fits (100% VRAM run).
-        var estimate = CandidateSizingCalculator.Evaluate(Default("jetelain/Ornith-1.5-122b:latest"), 262_144, U96());
+        // 60 266 + 3 072 = 63 338.0 ≤ 90 439.68 (92% of 98 304) → Fits (100% VRAM run).
+        var estimate = CandidateSizingCalculator.Evaluate(Default("jetelain/Qwen4-35B-A3B:q8"), 262_144, U96());
         Assert.Equal(MemoryFitStatus.Fits, estimate.Status);
-        Assert.Equal(78_239.0, estimate.TotalRequiredMB, precision: 3);
+        Assert.Equal(63_338.0, estimate.TotalRequiredMB, precision: 3);
     }
 
     [Fact]
-    public void Ornith_TTM88_256k_Fits_The88GBVramGuarantee()
+    public void Qwen4Q4_U64_256k_Fits_38494Within60293()
     {
-        // 78 239.0 ≤ 82 903.04 (92% of the 90 112 MiB TTM pool) → Fits — the "requires
-        // ≥88 GB VRAM" guarantee at 86.8% occupancy.
-        var estimate = CandidateSizingCalculator.Evaluate(Default("jetelain/Ornith-1.5-122b:latest"), 262_144, Ttm88());
+        // 35 422 + 3 072 = 38 494.0 ≤ 60 293.12 (92% of 65 536) → Fits.
+        var estimate = CandidateSizingCalculator.Evaluate(Default("jetelain/Qwen4-35B-A3B:q4"), 262_144, U64());
         Assert.Equal(MemoryFitStatus.Fits, estimate.Status);
+        Assert.Equal(38_494.0, estimate.TotalRequiredMB, precision: 3);
     }
 
     [Fact]
-    public void Ornith_P8_PrunedWeights_UsesDenseWording_NeverTheMoEOffloadWording()
+    public void NonOffloadableHybridMoe_P8_PrunedWeights_UsesDenseWording_NeverTheMoEOffloadWording()
     {
-        // AllowCpuOffload = false → strict dense path even though ModelClass/Architecture say
-        // MoE: the reason is the dense wording ("weights … alone exceed"), NOT "full MoE
-        // weights do not fit in fast+system memory".
-        var estimate = CandidateSizingCalculator.Evaluate(Default("jetelain/Ornith-1.5-122b:latest"), 16_384, P8());
+        // AllowCpuOffload = false → strict dense path even when Architecture says Hybrid MoE:
+        // the reason is the dense wording ("weights … alone exceed"), NOT "full MoE weights...".
+        var nonOffloadHybridMoe = new CandidateModel(
+            "synthetic/hybrid-strict:latest", [UsageRole.SoftwareArchitect, UsageRole.SeniorDeveloper],
+            "Hybrid MoE", 124_600_000_000L, 10_000_000_000L, "UD-Q4_K_XL", 4, 49, 2, 128, 262_144, 131_072,
+            ModelClass: CandidateModelClass.Expert, AllowCpuOffload: false, EstimatedWeightsMB: 71_583.0, KvBytesPerToken: 26_624.0);
+        var estimate = CandidateSizingCalculator.Evaluate(nonOffloadHybridMoe, 16_384, P8());
         Assert.Equal(MemoryFitStatus.PrunedWeights, estimate.Status);
         Assert.Contains("weights", estimate.Reason);
         Assert.Contains("alone exceed", estimate.Reason);

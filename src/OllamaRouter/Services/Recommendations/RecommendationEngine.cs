@@ -27,21 +27,23 @@ namespace OllamaRouter.Services.Recommendations;
 /// <c>BaselineContext = null</c>; MoE → <c>ContextCeiling = model.NativeContext</c> (the
 /// single extensible bucket, task #26), <c>BaselineContext = max viable row NumCtx</c>
 /// (the optimal baseline). <c>TokensPerSecond</c> is that row's measured decode tps.</item>
-/// <item><b>Role pools (task #168):</b> candidates are catalog models tagged with the role
-/// that have ≥ 1 eligible node. The catalog <c>Roles</c> already encode per-model eligibility
-/// (<c>Ornith-1.5-122b</c> ∉ <c>agentic_chat</c>; Expert models ∉ <c>basic</c> /
-/// <c>junior_developer</c>; every MoE model carries all five roles as the universal
-/// fallback). The engine additionally stages by model class: <c>basic</c> /
-/// <c>junior_developer</c> → MoE candidates only (never a dense/122B Expert model); the
-/// expert roles (<c>agentic_chat</c> / <c>software_architect</c> / <c>senior_developer</c>) →
-/// the highest-tier eligible Expert model first, gracefully falling back to the MoE stage of
-/// the same pool when no Expert model clears the 128k floor on any fleet node.</item>
+/// <item><b>Role pools:</b> candidates are catalog models tagged with the role that have
+/// ≥ 1 eligible node. The catalog <c>Roles</c> encode per-role eligibility (dense
+/// <c>Expert</c> models ∉ <c>basic</c> / <c>junior_developer</c>; every offloadable MoE model
+/// carries all five roles). For <c>basic</c> / <c>junior_developer</c>, the engine restricts
+/// the pool to <see cref="CandidateModelClass.MoE"/> candidates only (never a dense Expert
+/// model). For expert roles (<c>agentic_chat</c> / <c>software_architect</c> /
+/// <c>senior_developer</c>), eligible <c>MoE</c> and <c>Expert</c> models compete directly by
+/// <c>QualityRank</c> ascending so higher-scoring flagship MoE models (e.g.
+/// <c>Qwen4-35B-A3B</c>) outrank lower-scoring dense <c>Expert</c> models (e.g.
+/// <c>Qwen3.8-27B</c>).</item>
 /// <item><b>Winner comparator</b> (first non-tie wins): (1) <c>QualityRank</c> ascending —
-/// the curated catalog encodes both the Expert order (Ornith 1 &gt; Qwen3.8-27B:latest 2
-/// &gt; Qwen3.8-27B:iq3 3) and the MoE quant tier (Q8 = 4 &gt; Q4 = 5); (2) role-specific MoE
-/// family preference (<c>Qwen3.6-35B-A3B</c> first for <c>basic</c> / <c>agentic_chat</c>;
-/// <c>Flint</c> first for <c>junior_developer</c> / <c>software_architect</c> /
-/// <c>senior_developer</c>; unknown families sort after both, deterministically);
+/// the curated catalog encodes empirical accuracy/quantization tiers (<c>Qwen4-35B-A3B:q8</c>
+/// 1 &gt; <c>Qwen4-35B-A3B:q4</c> 2 &gt; <c>Qwen3.8-27B:latest</c> 3 &gt;
+/// <c>Qwen3.8-27B:iq3</c> 4 &gt; <c>Qwen3.6-35B-A3B:code</c> 5 &gt;
+/// <c>Qwen3.6-35B-A3B:q4</c> 6 &gt; <c>Flint:q8</c> 7 &gt; <c>Flint:q4</c> 8);
+/// (2) role-specific family preference (from <c>roleFamilyPreference</c>, tie-breaking equally
+/// ranked candidates);
 /// (3) max-node <c>ContextCeiling</c> descending; (4) max-node <c>TokensPerSecond</c>
 /// descending; (5) catalog declaration order (the pool is scanned in catalog order and the
 /// winner is replaced only on a strict improvement).</item>
@@ -153,9 +155,9 @@ public sealed class RecommendationEngine : IRecommendationEngine
             }
         }
 
-        // 3. Per role (task #168): class-staged candidate pools + the hardware-aware
-        // comparator; the pool is scanned in catalog declaration order, so the final
-        // catalog-order tie-break falls out of the stable winner scan.
+        // 3. Per role: role-filtered candidate pools + the hardware-aware comparator; the pool is
+        // scanned in catalog declaration order, so the final catalog-order tie-break falls out of
+        // the stable winner scan.
         var roles = new Dictionary<string, RoleRecommendation>(StringComparer.OrdinalIgnoreCase);
         var models = new Dictionary<string, ModelNodeProfile>(StringComparer.OrdinalIgnoreCase);
         foreach (var usageRole in new[]
@@ -167,29 +169,17 @@ public sealed class RecommendationEngine : IRecommendationEngine
             UsageRole.JuniorDeveloper
         })
         {
-            // Pool: catalog declaration order. The catalog Roles already encode the per-role
-            // model eligibility (Ornith ∉ agentic_chat; Expert models ∉ basic/junior; every
-            // MoE model carries all five roles as the universal fallback) — the class
-            // staging below is the engine's addition (task #168).
+            // Pool: catalog declaration order. The catalog Roles encode per-role model eligibility
+            // (Expert models ∉ basic/junior; every offloadable MoE model carries all five roles).
             var pool = catalog.Where(m => m.Roles.Contains(usageRole)
                                           && modelNodes.TryGetValue(m.Name, out var n) && n.Count > 0)
                               .ToList();
 
             if (usageRole is UsageRole.BasicModel or UsageRole.JuniorDeveloper)
             {
-                // basic / junior_developer NEVER take a dense/122B Expert model (safety net
-                // over the catalog Roles).
+                // basic / junior_developer NEVER take a dense Expert model (safety net over the
+                // catalog Roles).
                 pool = pool.Where(m => m.ModelClass == CandidateModelClass.MoE).ToList();
-            }
-            else
-            {
-                // Expert roles: highest-tier eligible Expert model first; when no Expert
-                // model has an eligible node anywhere, gracefully fall back to the MoE stage
-                // of the same pool.
-                var experts = pool.Where(m => m.ModelClass == CandidateModelClass.Expert).ToList();
-                pool = experts.Count > 0
-                    ? experts
-                    : pool.Where(m => m.ModelClass == CandidateModelClass.MoE).ToList();
             }
 
             CandidateModel? winner = null;
@@ -242,21 +232,26 @@ public sealed class RecommendationEngine : IRecommendationEngine
     }
 
     /// <summary>
-    /// The role comparator (task #168), first non-tie decides: (1) <c>QualityRank</c>
-    /// ascending (catalog: Ornith 1 > Qwen3.8-27B:latest 2 > iq3 3; Q8 MoE 4 > Q4 MoE 5),
-    /// (2) role-specific MoE family preference, (3) max-node <c>ContextCeiling</c> descending,
-    /// (4) max-node <c>TokensPerSecond</c> descending. Catalog declaration order is the final
-    /// tie-break, realized by the caller's stable winner scan (pool in catalog order, replace
-    /// only on a strict improvement). <returns>Negative when the candidate beats the winner
-    /// (the ascending keys compare candidate − winner; the descending keys, winner −
-    /// candidate, so that "higher wins" also yields a negative result).</returns>
+    /// The role comparator, first non-tie decides: (1) <c>QualityRank</c> ascending —
+    /// positive ranks sort in ascending order (catalog: Qwen4-35B-A3B:q8 1 &gt;
+    /// Qwen4-35B-A3B:q4 2 &gt; Qwen3.8-27B:latest 3 &gt; Qwen3.8-27B:iq3 4 &gt;
+    /// Qwen3.6-35B-A3B:code 5 &gt; Qwen3.6-35B-A3B:q4 6 &gt; Flint:q8 7 &gt; Flint:q4 8), while
+    /// non-positive values (<c>&lt;= 0</c>, e.g. omitted/unranked default <c>0</c>) sort
+    /// after all positive ranks and tie with one another; (2) role-specific family preference,
+    /// (3) max-node <c>ContextCeiling</c> descending, (4) max-node <c>TokensPerSecond</c>
+    /// descending. Catalog declaration order is the final tie-break, realized by the caller's
+    /// stable winner scan (pool in catalog order, replace only on a strict improvement).
+    /// <returns>Negative when the candidate beats the winner (the ascending keys compare
+    /// candidate − winner; the descending keys, winner − candidate, so that "higher wins" also
+    /// yields a negative result).</returns>
     /// </summary>
     private static int CompareForRole(
         CandidateModel candidate, IReadOnlyList<NodeRoleProfile> candidateNodes,
         UsageRole usageRole, CandidateModel winner, IReadOnlyList<NodeRoleProfile> winnerNodes,
         IReadOnlyDictionary<UsageRole, IReadOnlyList<string>> familyPreference)
     {
-        var byQuality = candidate.QualityRank - winner.QualityRank;
+        var byQuality = EffectiveQualityRank(candidate.QualityRank)
+            .CompareTo(EffectiveQualityRank(winner.QualityRank));
         if (byQuality != 0)
         {
             return byQuality;
@@ -269,7 +264,8 @@ public sealed class RecommendationEngine : IRecommendationEngine
             return byFamily;
         }
 
-        var byCeiling = winnerNodes.Max(n => n.ContextCeiling) - candidateNodes.Max(n => n.ContextCeiling);
+        var byCeiling = winnerNodes.Max(n => n.ContextCeiling)
+            .CompareTo(candidateNodes.Max(n => n.ContextCeiling));
         if (byCeiling != 0)
         {
             return byCeiling;
@@ -278,6 +274,9 @@ public sealed class RecommendationEngine : IRecommendationEngine
         return winnerNodes.Max(n => n.TokensPerSecond)
             .CompareTo(candidateNodes.Max(n => n.TokensPerSecond));
     }
+
+    private static int EffectiveQualityRank(int qualityRank) =>
+        qualityRank > 0 ? qualityRank : int.MaxValue;
 
     /// <summary>
     /// The family's index in the role's ordered preference list, or the list length for

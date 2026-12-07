@@ -6,6 +6,7 @@ using Microsoft.Extensions.Logging.Abstractions;
 using Microsoft.Extensions.Options;
 using OllamaRouter.Options;
 using OllamaRouter.Serialization;
+using OllamaRouter.Services.Benchmarking;
 using OllamaRouter.Services.Catalog;
 using OllamaRouter.Tests.TestHelpers;
 
@@ -308,18 +309,25 @@ public sealed class CandidateModelCatalogServiceTests : IDisposable
     }
 
     [Fact]
-    public void Startup_EmbeddedFallback_LoadsCuratedSevenModelsAndDefaults()
+    public void Startup_EmbeddedFallback_LoadsCuratedEightModelsAndDefaults()
     {
         using var service = CreateService();
 
         var snapshot = service.GetSnapshot();
         Assert.Equal(CandidateCatalogSource.Embedded, snapshot.Source);
-        Assert.Equal(7, snapshot.Catalog.Models.Count);
+        Assert.Equal(8, snapshot.Catalog.Models.Count);
         Assert.Equal(8, snapshot.Catalog.BenchmarkContextLadder.Count);
         Assert.Equal(5, snapshot.Catalog.RoleFamilyPreference.Count);
         Assert.Equal(
             CandidateModelCatalogOptions.DefaultModels.Select(m => m.Name).ToList(),
             snapshot.Catalog.Models.Select(m => m.Name).ToList());
+        Assert.Equal(
+            CandidateModelCatalogOptions.DefaultBenchmarkContextLadder,
+            snapshot.Catalog.BenchmarkContextLadder);
+        foreach (var (role, expectedFamilies) in CandidateModelCatalogOptions.DefaultRoleFamilyPreference)
+        {
+            Assert.Equal(expectedFamilies, snapshot.Catalog.RoleFamilyPreference[role]);
+        }
     }
 
     [Fact]
@@ -343,7 +351,7 @@ public sealed class CandidateModelCatalogServiceTests : IDisposable
         File.Delete(_defaultLocalPath);
         Assert.True(await service.RefreshAsync());
         Assert.Equal(CandidateCatalogSource.Embedded, service.GetSnapshot().Source);
-        Assert.Equal(7, service.Current.Models.Count);
+        Assert.Equal(8, service.Current.Models.Count);
 
         // Corrupt local file is ignored and keeps embedded fallback.
         await File.WriteAllTextAsync(_defaultLocalPath, "{not valid json", Encoding.UTF8);
@@ -383,7 +391,7 @@ public sealed class CandidateModelCatalogServiceTests : IDisposable
         IOptions<CandidateModelCatalogOptions> liveOptions = new LiveCandidateModelCatalogOptions(service);
 
         Assert.Equal(CandidateCatalogSource.Embedded, service.GetSnapshot().Source);
-        Assert.Equal(7, liveOptions.Value.Models.Count);
+        Assert.Equal(8, liveOptions.Value.Models.Count);
 
         var updated = await service.RefreshAsync();
         Assert.True(updated);
@@ -565,10 +573,48 @@ public sealed class CandidateModelCatalogServiceTests : IDisposable
     }
 
     [Fact]
-    public void EmbeddedCatalog_Models_HaveNoBenchmarksByDefault()
+    public void EmbeddedCatalog_Models_ContainExpectedProvisionalBenchmarks()
     {
         using var service = CreateService();
-        Assert.All(service.Current.Models, model => Assert.Null(model.Benchmarks));
+        var byName = service.Current.Models.ToDictionary(m => m.Name, StringComparer.Ordinal);
+
+        Assert.Equal(0.843, Assert.Single(byName["jetelain/Qwen4-35B-A3B:q8"].Benchmarks!).Score);
+        Assert.Equal(0.82, Assert.Single(byName["jetelain/Qwen3.8-27B:latest"].Benchmarks!).Score);
+        Assert.Equal(0.73, Assert.Single(byName["jetelain/Qwen3.6-35B-A3B:code"].Benchmarks!).Score);
+        Assert.Equal(0.64, Assert.Single(byName["jetelain/Flint:q8"].Benchmarks!).Score);
+
+        foreach (var benchName in new[]
+        {
+            "jetelain/Qwen4-35B-A3B:q8",
+            "jetelain/Qwen3.8-27B:latest",
+            "jetelain/Qwen3.6-35B-A3B:code",
+            "jetelain/Flint:q8"
+        })
+        {
+            var entry = Assert.Single(byName[benchName].Benchmarks!);
+            Assert.Equal("NightCodeForge-v1-full", entry.Name);
+            Assert.True(entry.InputTokens > 0);
+            Assert.True(entry.OutputTokens > 0);
+            Assert.False(string.IsNullOrWhiteSpace(entry.Hardware));
+            Assert.True(entry.DurationSeconds > 0);
+            Assert.True(entry.OutputTokensPerSecond > 0);
+
+            Assert.True(BenchmarkPerformancePredictor.TryPredict(entry, entry.OutputTokensPerSecond, out var prediction));
+            Assert.Equal(entry.DurationSeconds, prediction!.PredictedDurationSeconds, precision: 6);
+            Assert.True(prediction.OverheadSeconds > 0);
+        }
+
+        Assert.Equal(
+            Enumerable.Range(1, 8),
+            service.Current.Models.Select(m => m.QualityRank).Order().ToList());
+        Assert.True(byName["jetelain/Qwen4-35B-A3B:q8"].Benchmarks![0].Score > byName["jetelain/Qwen3.8-27B:latest"].Benchmarks![0].Score);
+        Assert.True(byName["jetelain/Qwen3.8-27B:latest"].Benchmarks![0].Score > byName["jetelain/Qwen3.6-35B-A3B:code"].Benchmarks![0].Score);
+        Assert.True(byName["jetelain/Qwen3.6-35B-A3B:code"].Benchmarks![0].Score > byName["jetelain/Flint:q8"].Benchmarks![0].Score);
+
+        Assert.Null(byName["jetelain/Qwen4-35B-A3B:q4"].Benchmarks);
+        Assert.Null(byName["jetelain/Qwen3.8-27B:iq3"].Benchmarks);
+        Assert.Null(byName["jetelain/Qwen3.6-35B-A3B:q4"].Benchmarks);
+        Assert.Null(byName["jetelain/Flint:q4"].Benchmarks);
     }
 
     [Fact]
@@ -881,7 +927,7 @@ public sealed class CandidateModelCatalogServiceTests : IDisposable
 
         Assert.True(await service.RefreshAsync());
         Assert.Equal(CandidateCatalogSource.Embedded, service.GetSnapshot().Source);
-        Assert.Equal(7, service.Current.Models.Count);
+        Assert.Equal(8, service.Current.Models.Count);
     }
 
     [Fact]
@@ -1009,7 +1055,7 @@ public sealed class CandidateModelCatalogServiceTests : IDisposable
 
         using var service = CreateService(options);
         Assert.Equal(CandidateCatalogSource.Embedded, service.GetSnapshot().Source);
-        Assert.Equal(7, service.Current.Models.Count);
+        Assert.Equal(8, service.Current.Models.Count);
         Assert.False(await service.RefreshAsync());
         Assert.Equal(CandidateCatalogSource.Embedded, service.GetSnapshot().Source);
     }
@@ -1052,5 +1098,13 @@ public sealed class CandidateModelCatalogServiceTests : IDisposable
     {
         Assert.False(CandidateModelCatalogOptions.TryParseAndValidateDocument(json, out _, out _, out var error));
         Assert.NotNull(error);
+    }
+
+    [Fact]
+    public void ParseAndValidate_NegativeQualityRank_ReturnsFalse()
+    {
+        const string json = """{"schemaVersion":1,"models":[{"name":"jetelain/Flint:q4","roles":["AgenticChat"],"architecture":"MoE","totalParams":39800000000,"quantization":"Q4","bitsPerWeight":4,"layers":49,"kvHeads":2,"headDim":128,"nativeContext":262144,"defaultContext":131072,"qualityRank":-1}]}""";
+        Assert.False(CandidateModelCatalogOptions.TryParseAndValidateDocument(json, out _, out _, out var error));
+        Assert.Contains("qualityRank", error, StringComparison.OrdinalIgnoreCase);
     }
 }

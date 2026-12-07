@@ -3521,13 +3521,13 @@ public sealed class SetupWizardViewModelsTests
         8_192, 717.0);
 
     /// <summary>
-    /// The one-target curated 7-model candidate plan on the 8 GB node (task #169, item 8):
+    /// The one-target curated 8-model candidate plan on the 8 GB node:
     /// every field of each row mirrors <see cref="CandidateModelCatalogOptions.DefaultModels"/>
     /// and the (Fit, MaxFitsContext) verdict is RECOMPUTED here via
     /// <see cref="CandidateSizingCalculator"/> over the default ladder — the computed truth,
     /// never a stale hand-pinned number.
     /// </summary>
-    private static RouterBenchmarkCandidatesResponse CuratedSevenModelPlan()
+    private static RouterBenchmarkCandidatesResponse CuratedEightModelPlan()
     {
         var profile = CuratedEightGbProfile();
         var ladder = new CandidateModelCatalogOptions().BenchmarkContextLadder;
@@ -3562,21 +3562,20 @@ public sealed class SetupWizardViewModelsTests
     }
 
     [Fact]
-    public async Task Step3_CuratedSevenModelPlan_EightGbNode_ClassSizeRolesAndPrunedDefaults()
+    public async Task Step3_CuratedEightModelPlan_EightGbNode_ClassSizeRolesAndPrunedDefaults()
     {
-        // Task #169 (AC3 + AC2 headline): on an 8 GB node the curated 7-model plan renders the
-        // class/offload/size annotation + the role text per D4, and the three pre-flight
-        // Pruned models (the 70+ GB Ornith included) start UNCHECKED — no pre-checked
-        // oversized model on an 8 GB laptop.
+        // On an 8 GB node the curated 8-model plan renders the class/offload/size annotation
+        // + the role text, and pre-flight Pruned dense Expert models start UNCHECKED — no
+        // pre-checked oversized VRAM-only model on an 8 GB laptop.
         var mock = MockClient();
         mock.Setup(c => c.GetBenchmarkCandidatesAsync(It.IsAny<CancellationToken>()))
-            .ReturnsAsync(CuratedSevenModelPlan());
+            .ReturnsAsync(CuratedEightModelPlan());
         WizardBenchmarkStepViewModel vm = null!;
         vm = BuildBenchmark(mock, ct => vm.RefreshAsync(ct), GatedDelay);
 
         await vm.OnStepEnteredAsync();
-        await WaitUntilAsync(() => vm.CandidateGroups.Count == 1 && vm.CandidateGroups[0].Models.Count == 7,
-            "the curated 7-model candidate group");
+        await WaitUntilAsync(() => vm.CandidateGroups.Count == 1 && vm.CandidateGroups[0].Models.Count == 8,
+            "the curated 8-model candidate group");
         var rows = vm.CandidateGroups[0].Models;
 
         // The node is the 8 GB one (task #164: the header is the fast memory).
@@ -3585,18 +3584,19 @@ public sealed class SetupWizardViewModelsTests
         // ClassText (D4): "{modelClass} · {offload} · ~{n.n} GB" from the curated anchors.
         Assert.Equal(
             [
-                "MoE · CPU offload OK · ~23.3 GB",   // Flint:q4      (23_859 MiB)
-                "MoE · CPU offload OK · ~39.4 GB",   // Flint:q8      (40_346 MiB)
-                "MoE · CPU offload OK · ~22.0 GB",   // Qwen3.6:q4    (22_528 MiB)
-                "MoE · CPU offload OK · ~40.0 GB",   // Qwen3.6:code  (40_960 MiB)
-                "Expert · VRAM only · ~12.0 GB",     // Qwen3.8:iq3   (12_288 MiB)
-                "Expert · VRAM only · ~18.5 GB",     // Qwen3.8:latest(18_944 MiB)
-                "Expert · VRAM only · ~69.9 GB",     // Ornith        (71_583 MiB)
+                "MoE · CPU offload OK · ~23.3 GB",   // Flint:q4       (23_859 MiB)
+                "MoE · CPU offload OK · ~39.4 GB",   // Flint:q8       (40_346 MiB)
+                "MoE · CPU offload OK · ~22.0 GB",   // Qwen3.6:q4     (22_528 MiB)
+                "MoE · CPU offload OK · ~40.0 GB",   // Qwen3.6:code   (40_960 MiB)
+                "Expert · VRAM only · ~12.0 GB",     // Qwen3.8:iq3    (12_288 MiB)
+                "Expert · VRAM only · ~18.5 GB",     // Qwen3.8:latest (18_944 MiB)
+                "MoE · CPU offload OK · ~34.6 GB",   // Qwen4:q4       (35_422 MiB)
+                "MoE · CPU offload OK · ~58.9 GB",   // Qwen4:q8       (60_266 MiB)
             ],
             rows.Select(r => r.ClassText).ToArray());
 
         // RolesText (D4): 5-role MoE = "All roles (primary: X)" (primary = Roles[0]);
-        // the strict models keep the comma join in catalog order.
+        // the strict dense models keep the comma join in catalog order.
         Assert.Equal(
             [
                 "All roles (primary: JuniorDeveloper)",
@@ -3605,23 +3605,24 @@ public sealed class SetupWizardViewModelsTests
                 "All roles (primary: BasicModel)",
                 "AgenticChat, SoftwareArchitect, SeniorDeveloper",
                 "AgenticChat, SoftwareArchitect, SeniorDeveloper",
-                "SoftwareArchitect, SeniorDeveloper",
+                "All roles (primary: BasicModel)",
+                "All roles (primary: BasicModel)",
             ],
             rows.Select(r => r.RolesText).ToArray());
 
         // FitText + IsSelected from the COMPUTED 8 GB verdicts (pinned computed truth):
-        // the three MoEs fit (Qwen3.6:code capped at 196_608); the three strict models are
-        // weights-pruned → unchecked.
+        // the six offloadable MoEs fit (Qwen3.6:code capped at 196_608); the two strict dense
+        // models are weights-pruned → unchecked.
         Assert.Equal(
             [
                 "ctx ≤ 262144", "ctx ≤ 262144", "ctx ≤ 262144", "ctx ≤ 196608",
-                "won't fit this node", "won't fit this node", "won't fit this node",
+                "won't fit this node", "won't fit this node", "ctx ≤ 262144", "ctx ≤ 262144",
             ],
             rows.Select(r => r.FitText).ToArray());
         Assert.Equal(
-            [true, true, true, true, false, false, false],
+            [true, true, true, true, false, false, true, true],
             rows.Select(r => r.IsSelected).ToArray());
-        Assert.False(rows.Single(r => r.Model == "jetelain/Ornith-1.5-122b:latest").IsSelected);
+        Assert.False(rows.Single(r => r.Model == "jetelain/Qwen3.8-27B:latest").IsSelected);
         Assert.True(vm.RunBenchmarksCommand.CanExecute(null));
         await vm.DisposeAsync();
     }
