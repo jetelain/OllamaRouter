@@ -510,7 +510,7 @@ public class RouterAgentUsageEndpointsTests
             {
                 [agent] = new AgentStatisticsEntry
                 {
-                    LastSeenUtc = new DateTimeOffset(date, TimeSpan.Zero),
+                    LastSeenUtc = new DateTimeOffset(DateTime.SpecifyKind(date, DateTimeKind.Utc), TimeSpan.Zero),
                     Targets =
                     {
                         [target] = counters
