@@ -578,16 +578,20 @@ public sealed class CandidateModelCatalogServiceTests : IDisposable
         using var service = CreateService();
         var byName = service.Current.Models.ToDictionary(m => m.Name, StringComparer.Ordinal);
 
+        Assert.Equal(0.854, Assert.Single(byName["jetelain/Qwen4-35B-A3B:q4"].Benchmarks!).Score);
         Assert.Equal(0.843, Assert.Single(byName["jetelain/Qwen4-35B-A3B:q8"].Benchmarks!).Score);
         Assert.Equal(0.82, Assert.Single(byName["jetelain/Qwen3.8-27B:latest"].Benchmarks!).Score);
         Assert.Equal(0.73, Assert.Single(byName["jetelain/Qwen3.6-35B-A3B:code"].Benchmarks!).Score);
+        Assert.Equal(0.708, Assert.Single(byName["jetelain/Qwen3.6-35B-A3B:q4"].Benchmarks!).Score);
         Assert.Equal(0.64, Assert.Single(byName["jetelain/Flint:q8"].Benchmarks!).Score);
 
         foreach (var benchName in new[]
         {
+            "jetelain/Qwen4-35B-A3B:q4",
             "jetelain/Qwen4-35B-A3B:q8",
             "jetelain/Qwen3.8-27B:latest",
             "jetelain/Qwen3.6-35B-A3B:code",
+            "jetelain/Qwen3.6-35B-A3B:q4",
             "jetelain/Flint:q8"
         })
         {
@@ -607,13 +611,13 @@ public sealed class CandidateModelCatalogServiceTests : IDisposable
         Assert.Equal(
             Enumerable.Range(1, 8),
             service.Current.Models.Select(m => m.QualityRank).Order().ToList());
+        Assert.True(byName["jetelain/Qwen4-35B-A3B:q4"].Benchmarks![0].Score > byName["jetelain/Qwen3.8-27B:latest"].Benchmarks![0].Score);
         Assert.True(byName["jetelain/Qwen4-35B-A3B:q8"].Benchmarks![0].Score > byName["jetelain/Qwen3.8-27B:latest"].Benchmarks![0].Score);
         Assert.True(byName["jetelain/Qwen3.8-27B:latest"].Benchmarks![0].Score > byName["jetelain/Qwen3.6-35B-A3B:code"].Benchmarks![0].Score);
-        Assert.True(byName["jetelain/Qwen3.6-35B-A3B:code"].Benchmarks![0].Score > byName["jetelain/Flint:q8"].Benchmarks![0].Score);
+        Assert.True(byName["jetelain/Qwen3.6-35B-A3B:code"].Benchmarks![0].Score > byName["jetelain/Qwen3.6-35B-A3B:q4"].Benchmarks![0].Score);
+        Assert.True(byName["jetelain/Qwen3.6-35B-A3B:q4"].Benchmarks![0].Score > byName["jetelain/Flint:q8"].Benchmarks![0].Score);
 
-        Assert.Null(byName["jetelain/Qwen4-35B-A3B:q4"].Benchmarks);
         Assert.Null(byName["jetelain/Qwen3.8-27B:iq3"].Benchmarks);
-        Assert.Null(byName["jetelain/Qwen3.6-35B-A3B:q4"].Benchmarks);
         Assert.Null(byName["jetelain/Flint:q4"].Benchmarks);
     }
 

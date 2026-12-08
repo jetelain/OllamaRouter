@@ -1,6 +1,6 @@
 {
   "schemaVersion": 1,
-  "updatedAt": "2026-12-07T00:00:00Z",
+  "updatedAt": "2026-12-08T00:00:00Z",
   "benchmarkContextLadder": [
     32768,
     49152,
@@ -132,7 +132,19 @@
       "estimatedWeightsMB": 22528,
       "kvBytesPerToken": 22528,
       "family": "Qwen3.6-35B-A3B",
-      "qualityRank": 6
+      "qualityRank": 6,
+      "benchmarks": [
+        {
+          "name": "NightCodeForge-v1-full",
+          "score": 0.708,
+          "inputTokens": 108845544,
+          "cachedInputTokens": null,
+          "outputTokens": 941988,
+          "durationSeconds": 25098.6,
+          "outputTokensPerSecond": 52.2,
+          "hardware": "AMD Ryzen AI MAX+ 395 / Radeon 8060S (91 GiB)"
+        }
+      ]
     },
     {
       "name": "jetelain/Qwen3.6-35B-A3B:code",
@@ -256,7 +268,19 @@
       "estimatedWeightsMB": 35422,
       "kvBytesPerToken": 12288,
       "family": "Qwen4-35B-A3B",
-      "qualityRank": 2
+      "qualityRank": 2,
+      "benchmarks": [
+        {
+          "name": "NightCodeForge-v1-full",
+          "score": 0.854,
+          "inputTokens": 50157488,
+          "cachedInputTokens": null,
+          "outputTokens": 845835,
+          "durationSeconds": 30603.6,
+          "outputTokensPerSecond": 35.3,
+          "hardware": "AMD Ryzen AI MAX+ 395 / Radeon 8060S (59 GiB)"
+        }
+      ]
     },
     {
       "name": "jetelain/Qwen4-35B-A3B:q8",
