@@ -72,7 +72,9 @@ public interface IOllamaModelCatalogClient
     /// <c>POST /api/generate</c> with an empty prompt and an explicit <c>keep_alive</c>
     /// (seconds; -1 keeps the model resident indefinitely) and, when <paramref name="numCtx"/>
     /// is a positive value, <c>options.num_ctx</c> pinned to it (absent ⇒ the daemon keeps its
-    /// Modelfile default, avoiding a needless KV reallocation). Fail-soft like
+    /// Modelfile default, avoiding a needless KV reallocation); when
+    /// <paramref name="useMmap"/> is <c>true</c> (task #184, SSD engram offloading),
+    /// <c>options.use_mmap</c> is pinned to it as well. Fail-soft like
     /// <see cref="UnloadModelAsync"/>: returns <see cref="PreloadOutcome"/>(false, error) on
     /// missing url/model, non-2xx, or transport/parse failure — never throws. The call is
     /// bounded by the dedicated <c>"PreloadLoad"</c> client timeout
@@ -82,7 +84,7 @@ public interface IOllamaModelCatalogClient
     /// without a 5xx. Every OTHER catalog call keeps the 4 s catalog client bound.
     /// See <c>POST /api/router/models/{*modelName}/preload</c> (task #44, #75).
     /// </summary>
-    Task<PreloadOutcome> PreloadModelAsync(string? baseUrl, string modelName, int keepAliveSeconds, int? numCtx, CancellationToken cancellationToken = default);
+    Task<PreloadOutcome> PreloadModelAsync(string? baseUrl, string modelName, int keepAliveSeconds, int? numCtx, bool? useMmap = null, CancellationToken cancellationToken = default);
 
     /// <summary>
     /// Unloads all currently loaded models on the specified instance to free VRAM.

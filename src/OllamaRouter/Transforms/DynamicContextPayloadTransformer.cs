@@ -104,6 +104,70 @@ public static class DynamicContextPayloadTransformer
     }
 
     /// <summary>
+    /// Task #184 (SSD engram offloading): the dispatch-loop option-flag injector — applies
+    /// <c>options.use_mmap = true</c> and/or an explicit <c>options.num_ctx</c> to the request
+    /// body in ONE tolerant pass. Deliberately does NOT consult
+    /// <see cref="DynamicContextOptions.Enabled"/> (like <see cref="ApplyExplicitNumCtx"/>):
+    /// the mmap injection must work with dynamic sizing DISABLED / in PassThrough mode.
+    /// <list type="bullet">
+    /// <item>No-op fast path: <c>!useMmap &amp;&amp; injectedNumCtx</c> not positive → the body
+    /// is returned AS-IS (no parse — byte-identical invariant for the no-op case).</item>
+    /// <item>Unparseable body / non-object root → the body is returned unchanged (same
+    /// tolerance as <see cref="ApplyExplicitNumCtx"/>; injection NEVER blocks a request).</item>
+    /// <item><c>options</c> is created when absent; a non-object <c>options</c> value is
+    /// REPLACED (mirrors <see cref="ApplyExplicitNumCtx"/> tolerance).</item>
+    /// <item><c>use_mmap</c> is always set to <c>true</c> when <paramref name="useMmap"/>
+    /// (idempotent even when the client already sent it); <c>num_ctx</c> only when positive.</item>
+    /// </list>
+    /// </summary>
+    /// <returns>The (possibly rewritten) JSON body and the injected <c>num_ctx</c> value
+    /// (null when no num_ctx was injected).</returns>
+    public static (string NewBody, int? InjectedNumCtx) ApplyOptionFlags(string body, int? injectedNumCtx, bool useMmap)
+    {
+        if (!useMmap && injectedNumCtx is not > 0)
+        {
+            return (body, null); // no-op: no parse, byte-identical body
+        }
+
+        if (string.IsNullOrWhiteSpace(body))
+        {
+            return (body, null);
+        }
+
+        try
+        {
+            if (JsonNode.Parse(body) is not JsonObject root)
+            {
+                return (body, null);
+            }
+
+            if (root["options"] is not JsonObject options)
+            {
+                options = new JsonObject();
+                root["options"] = options;
+            }
+
+            if (useMmap)
+            {
+                options["use_mmap"] = true;
+            }
+
+            if (injectedNumCtx is { } numCtx and > 0)
+            {
+                options["num_ctx"] = numCtx;
+                return (root.ToJsonString(), numCtx);
+            }
+
+            return (root.ToJsonString(), null);
+        }
+        catch (JsonException)
+        {
+            // Never break unparseable payloads: forward them untouched.
+            return (body, null);
+        }
+    }
+
+    /// <summary>
     /// Tolerant reader of the client's static <c>options.num_ctx</c> for the four inference
     /// endpoint shapes (<c>/api/chat</c>, <c>/api/generate</c>, <c>/v1/chat/completions</c>,
     /// <c>/v1/completions</c>). Returns null when the body is unparseable, the

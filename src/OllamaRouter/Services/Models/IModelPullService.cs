@@ -55,10 +55,16 @@ public interface IModelPullService
     /// <param name="aliasContext">The alias context (tokens) — null disables the alias step.</param>
     /// <param name="alias">The precomputed alias name (from
     /// <c>ModelPullNaming.TryComputeAliasName</c>; non-null iff <paramref name="aliasContext"/> is set).</param>
+    /// <param name="useMmap">Task #184 (SSD engram offloading): pins
+    /// <c>parameters.use_mmap = true</c> on the alias <c>/api/create</c> when true (the
+    /// alias Modelfile carries the mmap-offload flag; requires
+    /// <paramref name="aliasContext"/> — enforced by the endpoint). Echoed on every
+    /// service-synthesized event; daemon progress lines keep it null.</param>
     IAsyncEnumerable<OllamaRouterModelPullEvent> PullAsync(
         string model,
         OllamaTargetOptions target,
         int? aliasContext,
         string? alias,
+        bool? useMmap = null,
         CancellationToken cancellationToken = default);
 }

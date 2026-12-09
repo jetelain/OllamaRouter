@@ -9,6 +9,7 @@ using OllamaRouter.Options;
 using OllamaRouter.Services.Catalog;
 using OllamaRouter.Services.Monitoring;
 using OllamaRouter.Services.Preload;
+using OllamaRouter.Services.Recommendations;
 using OllamaRouter.Services.Routing;
 
 namespace OllamaRouter.Tests.Services.Preload;
@@ -97,6 +98,8 @@ public class ModelPreloadServiceTests
         public string? Model { get; set; }
         public int? KeepAlive { get; set; }
         public int? NumCtx { get; set; }
+        /// <summary>Task #184: the useMmap argument the service passed (null when no mmap profile).</summary>
+        public bool? UseMmap { get; set; }
     }
 
     /// <summary>
@@ -108,14 +111,15 @@ public class ModelPreloadServiceTests
         var capture = new LoadCapture();
         fleet.Catalog
             .Setup(c => c.PreloadModelAsync(
-                It.IsAny<string?>(), It.IsAny<string>(), It.IsAny<int>(), It.IsAny<int?>(), It.IsAny<CancellationToken>()))
-            .Callback<string?, string, int, int?, CancellationToken>((url, model, keepAlive, numCtx, _) =>
+                It.IsAny<string?>(), It.IsAny<string>(), It.IsAny<int>(), It.IsAny<int?>(), It.IsAny<bool?>(), It.IsAny<CancellationToken>()))
+            .Callback<string?, string, int, int?, bool?, CancellationToken>((url, model, keepAlive, numCtx, useMmap, _) =>
             {
                 capture.Called = true;
                 capture.Url = url;
                 capture.Model = model;
                 capture.KeepAlive = keepAlive;
                 capture.NumCtx = numCtx;
+                capture.UseMmap = useMmap;
             })
             .ReturnsAsync(new PreloadOutcome(true));
         fleet.Catalog
@@ -139,7 +143,8 @@ public class ModelPreloadServiceTests
         IReadOnlyDictionary<RoutingTarget, TargetLivenessState>? livenessStates = null,
         IReadOnlyDictionary<RoutingTarget, TargetExecutionState>? executionStates = null,
         bool cloudEnabled = false,
-        string? cloudDefaultModel = null)
+        string? cloudDefaultModel = null,
+        IRecommendationStore? recommendations = null)
     {
         var options = new OllamaRouterOptions
         {
@@ -197,7 +202,8 @@ public class ModelPreloadServiceTests
             availability.Object,
             tracker.Object,
             null,
-            NullLogger<ModelPreloadService>.Instance);
+            NullLogger<ModelPreloadService>.Instance,
+            recommendations);
 
         return new Fleet(sut, catalog, options);
     }
@@ -209,8 +215,9 @@ public class ModelPreloadServiceTests
         IReadOnlyDictionary<RoutingTarget, TargetExecutionState>? executionStates = null,
         string model = Model,
         long parameters = Dense8B,
-        IReadOnlyDictionary<RoutingTarget, TargetLivenessState>? livenessStates = null)
-        {
+        IReadOnlyDictionary<RoutingTarget, TargetLivenessState>? livenessStates = null,
+        IRecommendationStore? recommendations = null)
+    {
         OllamaTargetOptions[] targets =
         [
             Target("Desktop", DesktopUrl, 16_384),
@@ -221,7 +228,36 @@ public class ModelPreloadServiceTests
             [DesktopUrl] = (TagsBody((model, 4_000_000_000L)), new Dictionary<string, JsonObject> { [model] = DenseShow(parameters, desktopNumCtx) }),
             [ServerUrl] = (TagsBody((model, 4_000_000_000L)), new Dictionary<string, JsonObject> { [model] = DenseShow(parameters, serverNumCtx) })
         };
-        return CreateFleet(targets, catalogs, livenessStates, executionStates);
+        return CreateFleet(targets, catalogs, livenessStates, executionStates, recommendations: recommendations);
+    }
+
+    /// <summary>
+    /// Task #184: a fail-soft <see cref="RecommendationStore"/> pre-activated with a models-only
+    /// matrix carrying the per-(target, model) UseMmap flag (the preload injection lookup reads
+    /// <c>Models</c> via TryGetNodeUseMmap).
+    /// </summary>
+    private static RecommendationStore UseMmapStore(params (string Model, string Target, bool UseMmap)[] nodes)
+    {
+        var store = new RecommendationStore(Path.Combine(Path.GetTempPath(), $"unused-{Guid.NewGuid():N}.json"));
+        var models = new Dictionary<string, ModelNodeProfile>(StringComparer.OrdinalIgnoreCase);
+        foreach (var (model, target, useMmap) in nodes)
+        {
+            var node = new NodeRoleProfile(target, 131_072, null, 30.0, null, UseMmap: useMmap);
+            if (models.TryGetValue(model, out var existing))
+            {
+                models[model] = existing with { Nodes = [.. existing.Nodes, node] };
+            }
+            else
+            {
+                models[model] = new ModelNodeProfile(model, "Dense", 131_072, "q4", [node]);
+            }
+        }
+
+        store.Activate(new FleetRecommendations(
+            DateTimeOffset.UtcNow,
+            new Dictionary<string, RoleRecommendation>(StringComparer.OrdinalIgnoreCase),
+            models));
+        return store;
     }
 
     // ------------------------------------------------------------------
@@ -671,8 +707,8 @@ public class ModelPreloadServiceTests
         string? calledModel = null;
         fleet.Catalog
             .Setup(c => c.PreloadModelAsync(
-                It.IsAny<string?>(), It.IsAny<string>(), It.IsAny<int>(), It.IsAny<int?>(), It.IsAny<CancellationToken>()))
-            .Callback<string?, string, int, int?, CancellationToken>((url, model, keepAlive, numCtx, _) =>
+                It.IsAny<string?>(), It.IsAny<string>(), It.IsAny<int>(), It.IsAny<int?>(), It.IsAny<bool?>(), It.IsAny<CancellationToken>()))
+            .Callback<string?, string, int, int?, bool?, CancellationToken>((url, model, keepAlive, numCtx, _, _) =>
             {
                 calledUrl = url;
                 calledModel = model;
@@ -696,13 +732,78 @@ public class ModelPreloadServiceTests
         Assert.Equal(8192, calledNumCtx); // explicit intent, applied as min(intent, selected ceiling)
     }
 
+    // ------------------------------------------------------------------
+    //  Task #184: SSD engram offloading — preload UseMmap injection (AC 8)
+    // ------------------------------------------------------------------
+
+    [Fact]
+    public async Task PreloadAsync_MmapProfile_PassesUseMmapTrueToLoadCall()
+    {
+        // AC 8: the selected (target, model) profile carries UseMmap == true → the preload
+        // load call pins options.use_mmap (the catalog client emits it in the generate body).
+        var fleet = DesktopThenServer(recommendations: UseMmapStore((Model, "Desktop", true)));
+        var capture = ScriptPreloadLoad(fleet, DesktopUrl, Model);
+
+        var result = await fleet.Sut.PreloadAsync(Model, null, 8192, null);
+
+        Assert.Equal("Desktop", result!.SelectedTarget);
+        Assert.True(capture.Called);
+        Assert.Equal(DesktopUrl, capture.Url);
+        Assert.True(capture.UseMmap); // mmap flag forwarded to the load call
+    }
+
+    [Fact]
+    public async Task PreloadAsync_NonMmapProfile_PassesNullUseMmap()
+    {
+        // AC 8 (negative): a profile whose node flag is false → the load call receives null
+        // (no use_mmap pinning; the generate body stays exactly as the #187 policy shapes it).
+        var fleet = DesktopThenServer(recommendations: UseMmapStore((Model, "Desktop", false)));
+        var capture = ScriptPreloadLoad(fleet, DesktopUrl, Model);
+
+        var result = await fleet.Sut.PreloadAsync(Model, null, 8192, null);
+
+        Assert.Equal("Desktop", result!.SelectedTarget);
+        Assert.True(capture.Called);
+        Assert.Null(capture.UseMmap);
+    }
+
+    [Fact]
+    public async Task PreloadAsync_NoStore_PassesNullUseMmap_TestHostCompat()
+    {
+        // AC 8 (test-host compat): no recommendation store registered (the trailing optional
+        // ctor param) → the load call receives null (fail-open; existing hosts unaffected).
+        var fleet = DesktopThenServer(); // recommendations: null
+        var capture = ScriptPreloadLoad(fleet, DesktopUrl, Model);
+
+        var result = await fleet.Sut.PreloadAsync(Model, null, 8192, null);
+
+        Assert.Equal("Desktop", result!.SelectedTarget);
+        Assert.True(capture.Called);
+        Assert.Null(capture.UseMmap);
+    }
+
+    [Fact]
+    public async Task PreloadAsync_MmapProfileOnOtherTarget_PassesNullUseMmap()
+    {
+        // AC 8 (per-target): the mmap flag lives on a DIFFERENT target's node — the selected
+        // Desktop target has no mmap profile → null (the lookup is per (target, model)).
+        var fleet = DesktopThenServer(recommendations: UseMmapStore((Model, "Server", true)));
+        var capture = ScriptPreloadLoad(fleet, DesktopUrl, Model);
+
+        var result = await fleet.Sut.PreloadAsync(Model, null, 8192, null);
+
+        Assert.Equal("Desktop", result!.SelectedTarget);
+        Assert.True(capture.Called);
+        Assert.Null(capture.UseMmap);
+    }
+
     [Fact]
     public async Task PreloadAsync_LoadRejectedAndResidencyAbsent_IsFailSoft()
     {
         var fleet = DesktopThenServer();
         fleet.Catalog
             .Setup(c => c.PreloadModelAsync(
-                It.IsAny<string?>(), It.IsAny<string>(), It.IsAny<int>(), It.IsAny<int?>(), It.IsAny<CancellationToken>()))
+                It.IsAny<string?>(), It.IsAny<string>(), It.IsAny<int>(), It.IsAny<int?>(), It.IsAny<bool?>(), It.IsAny<CancellationToken>()))
             .ReturnsAsync(new PreloadOutcome(false, "http 503"));
         fleet.Catalog
             .Setup(c => c.GetRunningModelNamesAsync(DesktopUrl, It.IsAny<CancellationToken>()))

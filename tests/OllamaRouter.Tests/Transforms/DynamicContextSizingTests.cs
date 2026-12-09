@@ -544,6 +544,129 @@ public class DynamicContextSizingTests
     }
 
     // ================================================================================
+    //  ApplyOptionFlags (task #184 — SSD engram offloading: the dispatch-loop injector)
+    // ================================================================================
+
+    [Fact]
+    public void ApplyOptionFlags_UseMmapOnly_InjectsUseMmap_CreatesOptions()
+    {
+        const string body = """{"model":"qwen3.8-27b","messages":[{"role":"user","content":"hi"}]}""";
+
+        var (newBody, injected) = DynamicContextPayloadTransformer.ApplyOptionFlags(body, injectedNumCtx: null, useMmap: true);
+
+        Assert.Null(injected); // no num_ctx injected
+        using var doc = JsonDocument.Parse(newBody);
+        Assert.Equal("qwen3.8-27b", doc.RootElement.GetProperty("model").GetString());
+        Assert.Equal(1, doc.RootElement.GetProperty("messages").GetArrayLength());
+        Assert.True(doc.RootElement.GetProperty("options").GetProperty("use_mmap").GetBoolean());
+        Assert.False(doc.RootElement.GetProperty("options").TryGetProperty("num_ctx", out _));
+    }
+
+    [Fact]
+    public void ApplyOptionFlags_BothFlags_InjectsUseMmapAndNumCtx_PreservesOtherKeys()
+    {
+        const string body = """{"model":"m","options":{"temperature":0.7}}""";
+
+        var (newBody, injected) = DynamicContextPayloadTransformer.ApplyOptionFlags(body, injectedNumCtx: 65_536, useMmap: true);
+
+        Assert.Equal(65_536, injected);
+        using var doc = JsonDocument.Parse(newBody);
+        var options = doc.RootElement.GetProperty("options");
+        Assert.True(options.GetProperty("use_mmap").GetBoolean());
+        Assert.Equal(65_536, options.GetProperty("num_ctx").GetInt32());
+        Assert.Equal(0.7, options.GetProperty("temperature").GetDouble());
+    }
+
+    [Fact]
+    public void ApplyOptionFlags_NumCtxOnly_NoUseMmapKey()
+    {
+        const string body = """{"model":"m"}""";
+
+        var (newBody, injected) = DynamicContextPayloadTransformer.ApplyOptionFlags(body, injectedNumCtx: 49_152, useMmap: false);
+
+        Assert.Equal(49_152, injected);
+        using var doc = JsonDocument.Parse(newBody);
+        var options = doc.RootElement.GetProperty("options");
+        Assert.Equal(49_152, options.GetProperty("num_ctx").GetInt32());
+        Assert.False(options.TryGetProperty("use_mmap", out _));
+    }
+
+    [Theory]
+    [InlineData(false, null)]
+    [InlineData(false, 0)]
+    [InlineData(false, -5)]
+    public void ApplyOptionFlags_NoFlags_NoOp_ReturnsIdenticalStringWithoutParse(bool useMmap, int? injectedNumCtx)
+    {
+        // The no-op fast path: NO parse — the byte-identical invariant for the no-op case
+        // (the same string REFERENCE comes back, proving no rewrite happened).
+        const string body = """{"model":"m","options":{"num_ctx":131072}}""";
+
+        var (newBody, injected) = DynamicContextPayloadTransformer.ApplyOptionFlags(body, injectedNumCtx, useMmap);
+
+        Assert.Same(body, newBody);
+        Assert.Null(injected);
+    }
+
+    [Theory]
+    [InlineData("this is not json")]
+    [InlineData("[1,2,3]")]          // non-object root
+    [InlineData("")]
+    [InlineData("   ")]
+    public void ApplyOptionFlags_UnparseableBody_ReturnsBodyUnchanged(string body)
+    {
+        // Tolerance (same shape as ApplyExplicitNumCtx): injection NEVER breaks a request.
+        var (newBody, injected) = DynamicContextPayloadTransformer.ApplyOptionFlags(body, injectedNumCtx: null, useMmap: true);
+
+        Assert.Same(body, newBody);
+        Assert.Null(injected);
+    }
+
+    [Fact]
+    public void ApplyOptionFlags_NonObjectOptions_ReplacedWithObject()
+    {
+        // Mirrors ApplyExplicitNumCtx tolerance: a non-object options value is replaced.
+        const string body = """{"model":"m","options":"oops"}""";
+
+        var (newBody, injected) = DynamicContextPayloadTransformer.ApplyOptionFlags(body, injectedNumCtx: null, useMmap: true);
+
+        Assert.Null(injected);
+        using var doc = JsonDocument.Parse(newBody);
+        var options = doc.RootElement.GetProperty("options");
+        Assert.Equal(JsonValueKind.Object, options.ValueKind);
+        Assert.True(options.GetProperty("use_mmap").GetBoolean());
+    }
+
+    [Fact]
+    public void ApplyOptionFlags_ClientSentUseMmapFalse_OverwrittenToTrue_Idempotent()
+    {
+        // Always set (idempotent even when the client already sent it): the injection is
+        // authoritative — a client-sent use_mmap:false is overwritten to true.
+        const string body = """{"model":"m","options":{"use_mmap":false}}""";
+
+        var (newBody, _) = DynamicContextPayloadTransformer.ApplyOptionFlags(body, injectedNumCtx: null, useMmap: true);
+
+        using var doc = JsonDocument.Parse(newBody);
+        Assert.True(doc.RootElement.GetProperty("options").GetProperty("use_mmap").GetBoolean());
+    }
+
+    [Fact]
+    public void ApplyOptionFlags_DynamicContextDisabled_StillInjects()
+    {
+        // The helper does NOT consult DynamicContextOptions.Enabled (like ApplyExplicitNumCtx):
+        // the mmap injection must work with sizing DISABLED / PassThrough (the middleware
+        // injection lives in the dispatch loop, not in the sizing path).
+        const string body = """{"model":"m"}""";
+        var disabled = new DynamicContextOptions { Enabled = false };
+
+        var (newBody, injected) = DynamicContextPayloadTransformer.Apply(body, new ContextSizingDecision("Moe", 0, 49_152, false, ContextSizingMode.PassThrough, 49_152), disabled);
+        Assert.Same(body, newBody); // sizing path: disabled → untouched …
+
+        var (flagBody, _) = DynamicContextPayloadTransformer.ApplyOptionFlags(body, injectedNumCtx: null, useMmap: true);
+        using var doc = JsonDocument.Parse(flagBody);
+        Assert.True(doc.RootElement.GetProperty("options").GetProperty("use_mmap").GetBoolean()); // … injection path: still injects
+    }
+
+    // ================================================================================
     //  GetMoeExtensibleCapacity
     // ================================================================================
 

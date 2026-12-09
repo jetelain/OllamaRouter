@@ -33,6 +33,17 @@ public interface IRecommendationStore
     bool TryGetNodeContextCeiling(string targetName, string modelName, out int ceiling);
 
     /// <summary>
+    /// The task #184 runtime-injection hook: whether the active per-node profile for one
+    /// (target, model) pair carries <see cref="NodeRoleProfile.UseMmap"/> = true (the
+    /// node's only viable configuration of the model runs with mmap-offloaded weights —
+    /// SSD engram offloading). Same normalize + OrdinalIgnoreCase matching semantics as
+    /// <see cref="TryGetNodeContextCeiling"/>. False when no recommendation is active for
+    /// the pair, the store is inactive, or the node/profile is absent (fail-open: the
+    /// request body is byte-identical to today).
+    /// </summary>
+    bool TryGetNodeUseMmap(string targetName, string modelName);
+
+    /// <summary>
     /// The active per-node model profile for a NORMALIZED model name (tag-stripped, as
     /// produced by <c>RoutingDecisionService.NormalizeModelName</c>; OrdinalIgnoreCase
     /// match against the <see cref="FleetRecommendations.Models"/> index). Supplies the MoE

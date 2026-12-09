@@ -237,26 +237,50 @@ public sealed class OllamaChatClient : IChatClient, IDisposable
     /// client never mapped it). <see cref="ChatOptions.ToolMode"/> stays copied but has no
     /// native 5.5.2 mapping (no <c>tool_choice</c> member) — tool constraints are dropped by
     /// design (maintainer-approved).
+    /// <para>
+    /// <b>Single-key exception (task #184, SSD engram offloading):</b> exactly one
+    /// <see cref="ChatOptions.AdditionalProperties"/> key — <c>use_mmap</c> — is copied
+    /// through when (and only when) the incoming value is a BOXED <c>bool</c> <c>true</c>
+    /// (<c>v is true</c>): the routing middleware's converter seam sets it per candidate to
+    /// force the mmap-offload option, and OllamaSharp 5.5.2's native mapper then emits
+    /// <c>options.use_mmap</c> on the outgoing wire body. Every OTHER key (including a
+    /// client-sent <c>use_mmap</c> carrying a <see cref="System.Text.Json.JsonElement"/>,
+    /// which the native <c>(bool?)v</c> cast would reject) stays dropped exactly as before —
+    /// the task #111 narrowing invariant and the never-reach-the-wire test stay green.
+    /// </para>
     /// </summary>
-    private static ChatOptions BuildNarrowedOptions(ChatOptions options) => new()
+    private static ChatOptions BuildNarrowedOptions(ChatOptions options)
     {
-        ModelId = options.ModelId,
-        Temperature = options.Temperature,
-        TopP = options.TopP,
-        TopK = options.TopK,
-        MaxOutputTokens = options.MaxOutputTokens,
-        Seed = options.Seed,
-        FrequencyPenalty = options.FrequencyPenalty,
-        PresencePenalty = options.PresencePenalty,
-        StopSequences = options.StopSequences,
-        Tools = options.Tools,
-        ToolMode = options.ToolMode, // copied through but NOT mapped natively (no tool_choice in 5.5.2)
-        ResponseFormat = options.ResponseFormat,
-        Reasoning = options.Reasoning,
-        // DELIBERATELY NOT copied (functional narrowing): AdditionalProperties (Ollama-specific
-        // request options — num_ctx, repeat_penalty, keep_alive, ... — never reach the wire)
-        // and Instructions (the deleted client never mapped it either).
-    };
+        var narrowed = new ChatOptions
+        {
+            ModelId = options.ModelId,
+            Temperature = options.Temperature,
+            TopP = options.TopP,
+            TopK = options.TopK,
+            MaxOutputTokens = options.MaxOutputTokens,
+            Seed = options.Seed,
+            FrequencyPenalty = options.FrequencyPenalty,
+            PresencePenalty = options.PresencePenalty,
+            StopSequences = options.StopSequences,
+            Tools = options.Tools,
+            ToolMode = options.ToolMode, // copied through but NOT mapped natively (no tool_choice in 5.5.2)
+            ResponseFormat = options.ResponseFormat,
+            Reasoning = options.Reasoning,
+            // DELIBERATELY NOT copied (functional narrowing): AdditionalProperties (Ollama-specific
+            // request options — num_ctx, repeat_penalty, keep_alive, ... — never reach the wire)
+            // and Instructions (the deleted client never mapped it either).
+        };
+
+        // Task #184 single-key exception: copy ONLY a boxed-bool-true use_mmap through.
+        if (options.AdditionalProperties is { } incoming &&
+            incoming.TryGetValue("use_mmap", out var useMmapValue) &&
+            useMmapValue is true)
+        {
+            narrowed.AdditionalProperties = new AdditionalPropertiesDictionary { ["use_mmap"] = true };
+        }
+
+        return narrowed;
+    }
 
     private async Task<ChatMessage> NormalizeMessageAsync(ChatMessage message, CancellationToken cancellationToken)
     {

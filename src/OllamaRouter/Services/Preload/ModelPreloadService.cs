@@ -6,6 +6,7 @@ using OllamaRouter.Options;
 using OllamaRouter.Services.Hardware;
 using OllamaRouter.Services.Catalog;
 using OllamaRouter.Services.Monitoring;
+using OllamaRouter.Services.Recommendations;
 using OllamaRouter.Services.Routing;
 
 namespace OllamaRouter.Services.Preload;
@@ -36,6 +37,7 @@ public sealed class ModelPreloadService : IModelPreloadService
     private readonly ITargetAvailabilityService? _availability;
     private readonly ITargetExecutionTracker? _executionTracker;
     private readonly IFleetHardwareService? _fleetHardware;
+    private readonly IRecommendationStore? _recommendations;
     private readonly ILogger<ModelPreloadService> _logger;
 
     public ModelPreloadService(
@@ -47,7 +49,8 @@ public sealed class ModelPreloadService : IModelPreloadService
         ITargetAvailabilityService? availability,
         ITargetExecutionTracker? executionTracker,
         IFleetHardwareService? fleetHardware,
-        ILogger<ModelPreloadService> logger)
+        ILogger<ModelPreloadService> logger,
+        IRecommendationStore? recommendations = null)
     {
         _options = options;
         _catalogClient = catalogClient;
@@ -57,6 +60,7 @@ public sealed class ModelPreloadService : IModelPreloadService
         _availability = availability;
         _executionTracker = executionTracker;
         _fleetHardware = fleetHardware;
+        _recommendations = recommendations;
         _logger = logger;
     }
 
@@ -143,10 +147,17 @@ public sealed class ModelPreloadService : IModelPreloadService
         if (executeLoad)
         {
             var started = Environment.TickCount64;
+            // Task #184 (SSD engram offloading): resolve the selected (target, model) profile's
+            // mmap flag from the recommendation store and pin options.use_mmap on the preload
+            // generate body when true (fail-open: no store / no profile / no node → null).
+            var selectedName = selected.Name;
+            var preloadUseMmap = selectedName is { Length: > 0 }
+                && _recommendations is not null
+                && _recommendations.TryGetNodeUseMmap(selectedName, resolvedName);
             // The bounded load call rides the dedicated "PreloadLoad" client (timeout =
             // OllamaRouterOptions.PreloadLoadTimeoutSeconds, default 20 s, LIVE); a load that
             // misses the bound fails soft into outcome.Error below.
-            var outcome = await _catalogClient.PreloadModelAsync(selected.Url, resolvedName, appliedKeepAlive, appliedNumCtx, cancellationToken).ConfigureAwait(false);
+            var outcome = await _catalogClient.PreloadModelAsync(selected.Url, resolvedName, appliedKeepAlive, appliedNumCtx, preloadUseMmap ? true : null, cancellationToken).ConfigureAwait(false);
             durationMs = Environment.TickCount64 - started;
             loadAccepted = outcome.Accepted;
             if (outcome.Error is not null)

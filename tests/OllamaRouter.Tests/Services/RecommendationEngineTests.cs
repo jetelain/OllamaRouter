@@ -5,6 +5,7 @@ using OllamaRouter.Services.Hardware;
 using OllamaRouter.Services.Recommendations;
 using System.Text;
 using System.Text.Json;
+using System.Text.Json.Nodes;
 
 namespace OllamaRouter.Tests.Services;
 
@@ -29,8 +30,8 @@ public class RecommendationEngineTests
     //  Fixture builders
     // ------------------------------------------------------------------
 
-    private static BenchmarkContextResult Row(string model, int numCtx, double tps, bool viable = true, string? reason = null) =>
-        new(model, UsageRole.AgenticChat, numCtx, 64, (long)(64e9 / tps), tps, 5_000, Viable: viable, Reason: reason);
+    private static BenchmarkContextResult Row(string model, int numCtx, double tps, bool viable = true, string? reason = null, bool useMmap = false) =>
+        new(model, UsageRole.AgenticChat, numCtx, 64, (long)(64e9 / tps), tps, 5_000, Viable: viable, Reason: reason, UseMmap: useMmap);
 
     /// <summary>
     /// A sizing-pruned row in the exact shape the runner records for a model that cannot fit
@@ -52,6 +53,21 @@ public class RecommendationEngineTests
         "MoE", 35_000_000_000, 3_200_000_000, "q4", 4, 41, 2, 128, 262_144, 131_072,
         ModelClass: CandidateModelClass.MoE,
         AllowCpuOffload: true);
+
+    /// <summary>
+    /// A synthetic all-5-role MoE model with an EXPLICIT QualityRank (the task #184 mixed
+    /// fixture needs a deterministic QualityRank key: q8 = 1 beats q4 = 2), same family for
+    /// both quantizations (the family key ties) and offloadable (the MoE elastic shape).
+    /// </summary>
+    private static CandidateModel RankedMoe(string name, int qualityRank, string quantization) => new(
+        name,
+        [UsageRole.BasicModel, UsageRole.JuniorDeveloper, UsageRole.AgenticChat,
+         UsageRole.SoftwareArchitect, UsageRole.SeniorDeveloper],
+        "MoE", 35_000_000_000, 3_200_000_000, quantization, 4, 41, 2, 128, 262_144, 131_072,
+        ModelClass: CandidateModelClass.MoE,
+        AllowCpuOffload: true,
+        Family: "Engram",
+        QualityRank: qualityRank);
 
     private static NodeHardwareProfile Profile(string name, long totalFastMemoryMB) => new(
         name, "linux", "x64", false, 32_768, SystemRamType.Ddr5,
@@ -759,6 +775,182 @@ public class RecommendationEngineTests
     }
 
     // ------------------------------------------------------------------
+    //  Task #184: SSD engram offloading — UseMmap propagation, alias/flag pairing,
+    //  role-tiered RAM-resident preference (AC 1 / AC 9 / AC 10)
+    // ------------------------------------------------------------------
+
+    [Fact]
+    public void Generate_CeilingRowUseMmap_PropagatesToNodeProfile_PlainAliasUnchanged()
+    {
+        // AC 1: the ceiling benchmark row's use_mmap latch (PR 2) rides the node profile;
+        // the alias NAME stays the plain {name}:{tag}-{ctx}k shape (no -mmap suffix).
+        var model = AllRoleMoe("engram/moe:q4");
+        var results = new[]
+        {
+            new BenchmarkTargetResult(Desktop, BenchmarkRunStatus.Succeeded, FixedStamp, FixedStamp,
+            [
+                Row("engram/moe:q4", 65_536, 50.0),
+                Row("engram/moe:q4", 131_072, 30.0, useMmap: true) // the ceiling row (latched)
+            ])
+        };
+
+        var matrix = new RecommendationEngine().Generate(results, [model], generatedAt: FixedStamp);
+
+        var node = Assert.Single(matrix.Models["engram/moe:q4"].Nodes);
+        Assert.True(node.UseMmap);                        // ceiling-row flag propagates
+        Assert.Equal("engram/moe:q4-128k", node.Alias);  // plain alias — NO -mmap suffix
+        Assert.All(matrix.Roles.Values, r =>
+        {
+            Assert.True(r.UseMmap);                       // role flag pairs with the alias node
+            Assert.Equal("engram/moe:q4-128k", r.Alias);
+        });
+    }
+
+    [Fact]
+    public void Generate_RoleUseMmap_FlagOfAliasContextNode_FirstInFleetOrderAmongTies()
+    {
+        // AC 1 (pairing): RoleRecommendation.UseMmap is the flag of the node SUPPLYING the
+        // role alias context — NOT "any node with the flag". Two nodes, different alias
+        // contexts: the mmap node (Desktop, 131k) does NOT supply the role alias (Aiserver,
+        // 262k does) → the role flag is false even though a winner node carries the flag.
+        var model = AllRoleMoe("engram/moe:q4");
+        var results = new[]
+        {
+            new BenchmarkTargetResult(Desktop, BenchmarkRunStatus.Succeeded, FixedStamp, FixedStamp,
+            [
+                Row("engram/moe:q4", 131_072, 40.0, useMmap: true)
+            ]),
+            new BenchmarkTargetResult(AiServer, BenchmarkRunStatus.Succeeded, FixedStamp, FixedStamp,
+            [
+                Row("engram/moe:q4", 262_144, 35.0, useMmap: false)
+            ])
+        };
+
+        var matrix = new RecommendationEngine().Generate(results, [model], generatedAt: FixedStamp);
+
+        Assert.All(matrix.Roles.Values, r =>
+        {
+            Assert.Equal("engram/moe:q4-256k", r.Alias); // Aiserver supplies the alias context
+            Assert.False(r.UseMmap);                     // …so the role flag is Aiserver's (false)
+        });
+        var desktopNode = matrix.Models["engram/moe:q4"].Nodes[0];
+        var aiserverNode = matrix.Models["engram/moe:q4"].Nodes[1];
+        Assert.Equal(Desktop, desktopNode.Target);
+        Assert.True(desktopNode.UseMmap);                // per-node flags stay authoritative
+        Assert.Equal(AiServer, aiserverNode.Target);
+        Assert.False(aiserverNode.UseMmap);
+
+        // Tie case: BOTH nodes at the same alias context → the FIRST in fleet order supplies
+        // the flag (Desktop first → true); reversing the fleet order flips it.
+        var tieResults = new[]
+        {
+            new BenchmarkTargetResult(Desktop, BenchmarkRunStatus.Succeeded, FixedStamp, FixedStamp,
+            [
+                Row("engram/moe:q4", 131_072, 40.0, useMmap: true)
+            ]),
+            new BenchmarkTargetResult(AiServer, BenchmarkRunStatus.Succeeded, FixedStamp, FixedStamp,
+            [
+                Row("engram/moe:q4", 131_072, 35.0, useMmap: false)
+            ])
+        };
+        var tieMatrix = new RecommendationEngine().Generate(tieResults, [model], generatedAt: FixedStamp);
+        Assert.All(tieMatrix.Roles.Values, r => Assert.True(r.UseMmap));
+
+        var reversedMatrix = new RecommendationEngine().Generate([tieResults[1], tieResults[0]], [model], generatedAt: FixedStamp);
+        Assert.All(reversedMatrix.Roles.Values, r => Assert.False(r.UseMmap));
+    }
+
+    [Fact]
+    public void Generate_MixedMmapFixture_BasicAndJuniorPreferRamResident_ExpertRolesTakeQualityRank()
+    {
+        // AC 9 (normative fixture): q4 (QualityRank 2) row UseMmap=false vs q8 (QualityRank 1)
+        // row UseMmap=true, both eligible (131 072 = exactly the floor), single target.
+        // BasicModel / JuniorDeveloper resolve to the RAM-RESIDENT q4 (the UseMmap key is the
+        // FIRST comparator key — ahead of QualityRank); the expert roles get no UseMmap key
+        // and resolve to q8 by QualityRank.
+        var q8 = RankedMoe("engram/moe:q8", qualityRank: 1, "q8");
+        var q4 = RankedMoe("engram/moe:q4", qualityRank: 2, "q4");
+        var results = new[]
+        {
+            new BenchmarkTargetResult(Desktop, BenchmarkRunStatus.Succeeded, FixedStamp, FixedStamp,
+            [
+                Row("engram/moe:q8", 131_072, 40.0, useMmap: true),
+                Row("engram/moe:q4", 131_072, 45.0, useMmap: false)
+            ])
+        };
+
+        // Declaration order q8-first AND q4-first must both yield the same winners.
+        foreach (var catalog in new[] { new[] { q8, q4 }, new[] { q4, q8 } })
+        {
+            var matrix = new RecommendationEngine().Generate(results, catalog, generatedAt: FixedStamp);
+
+            Assert.Equal(5, matrix.Roles.Count);
+            Assert.Equal("engram/moe:q4", matrix.Roles[RoleAlias.Basic].Model);
+            Assert.Equal("engram/moe:q4", matrix.Roles[RoleAlias.JuniorDeveloper].Model);
+            Assert.Equal("engram/moe:q8", matrix.Roles[RoleAlias.AgenticChat].Model);
+            Assert.Equal("engram/moe:q8", matrix.Roles[RoleAlias.SoftwareArchitect].Model);
+            Assert.Equal("engram/moe:q8", matrix.Roles[RoleAlias.SeniorDeveloper].Model);
+
+            // The role flags pair with the winners: basic/junior → q4 (false), expert → q8 (true).
+            Assert.False(matrix.Roles[RoleAlias.Basic].UseMmap);
+            Assert.False(matrix.Roles[RoleAlias.JuniorDeveloper].UseMmap);
+            Assert.True(matrix.Roles[RoleAlias.AgenticChat].UseMmap);
+            Assert.True(matrix.Roles[RoleAlias.SoftwareArchitect].UseMmap);
+            Assert.True(matrix.Roles[RoleAlias.SeniorDeveloper].UseMmap);
+        }
+    }
+
+    [Fact]
+    public void Generate_NoMmapFlags_ComparatorUnchanged_RamPreferenceIsNoOp()
+    {
+        // Regression guard: with NO UseMmap flags anywhere the task #184 first key is a no-op
+        // (candidateMmap == winnerMmap == false) — the #168 QualityRank outcome is unchanged.
+        var q8 = RankedMoe("engram/moe:q8", qualityRank: 1, "q8");
+        var q4 = RankedMoe("engram/moe:q4", qualityRank: 2, "q4");
+        var results = new[]
+        {
+            new BenchmarkTargetResult(Desktop, BenchmarkRunStatus.Succeeded, FixedStamp, FixedStamp,
+            [
+                Row("engram/moe:q8", 131_072, 40.0),
+                Row("engram/moe:q4", 131_072, 45.0)
+            ])
+        };
+
+        var matrix = new RecommendationEngine().Generate(results, [q8, q4], generatedAt: FixedStamp);
+
+        Assert.All(matrix.Roles.Values, r => Assert.Equal("engram/moe:q8", r.Model));
+        Assert.All(matrix.Roles.Values, r => Assert.False(r.UseMmap));
+    }
+
+    [Fact]
+    public void FleetRecommendations_Json_UseMmapOmittedWhenFalse_RoundTripsWhenTrue_LegacyDefaults()
+    {
+        // AC 10 (mixed-version wire): WhenWritingDefault omits useMmap when false (legacy
+        // payloads/clients unaffected); true survives the round-trip; a legacy JSON without
+        // the key deserializes to the default false.
+        var profile = new NodeRoleProfile(Desktop, 49_152, null, 33.0, 16_384, "qwen3.8:27b-48k");
+        var json = JsonSerializer.Serialize(profile, OllamaRouterJsonSerializerContext.Default.NodeRoleProfile);
+        Assert.Null(JsonNode.Parse(json)!["useMmap"]); // WhenWritingDefault: omitted when false
+
+        var mmapProfile = profile with { UseMmap = true };
+        var mmapJson = JsonSerializer.Serialize(mmapProfile, OllamaRouterJsonSerializerContext.Default.NodeRoleProfile);
+        Assert.True((bool)JsonNode.Parse(mmapJson)!["useMmap"]!);
+        var roundTripped = JsonSerializer.Deserialize(mmapJson, OllamaRouterJsonSerializerContext.Default.NodeRoleProfile);
+        Assert.True(roundTripped!.UseMmap);
+
+        var legacy = JsonSerializer.Deserialize(
+            """{"target":"Desktop","contextCeiling":49152,"tokensPerSecond":33.0}""",
+            OllamaRouterJsonSerializerContext.Default.NodeRoleProfile);
+        Assert.NotNull(legacy);
+        Assert.False(legacy!.UseMmap); // legacy payloads deserialize to the default false
+
+        // RoleRecommendation: same WhenWritingDefault behavior.
+        var role = new RoleRecommendation(RoleAlias.Basic, "m", 131_072, "d", [profile]);
+        var roleJson = JsonSerializer.Serialize(role, OllamaRouterJsonSerializerContext.Default.RoleRecommendation);
+        Assert.Null(JsonNode.Parse(roleJson)!["useMmap"]);
+    }
+
+    // ------------------------------------------------------------------
     //  Store: fail-soft load + activation
     // ------------------------------------------------------------------
 
@@ -856,6 +1048,41 @@ public class RecommendationEngineTests
         Assert.False(store.TryGetNodeContextCeiling("Nope", "qwen3.8:27b", out _));
         Assert.False(store.TryGetNodeContextCeiling("desktop ", "qwen3.8:27b", out int ceilingMiss)); // not a real target name
         Assert.Equal(0, ceilingMiss);
+    }
+
+    [Fact]
+    public void Store_TryGetNodeUseMmap_MatchesCeilingMatchingSemantics_FailOpen()
+    {
+        // Task #184: the runtime-injection lookup mirrors TryGetNodeContextCeiling's normalize
+        // + OrdinalIgnoreCase matching; false (fail-open) for every miss shape.
+        using var file = new TempFile();
+        var store = new RecommendationStore(file.Path);
+        store.Activate(new FleetRecommendations(
+            FixedStamp,
+            new Dictionary<string, RoleRecommendation>(StringComparer.OrdinalIgnoreCase),
+            new Dictionary<string, ModelNodeProfile>(StringComparer.OrdinalIgnoreCase)
+            {
+                ["qwen3.8:27b"] = new ModelNodeProfile(
+                    "qwen3.8:27b", "Dense", 131_072, "q4",
+                    [
+                        new NodeRoleProfile(Desktop, 49_152, null, 33.0, 16_384, "qwen3.8:27b-48k", UseMmap: true),
+                        new NodeRoleProfile(AiServer, 262_144, null, 22.5, 98_304, "qwen3.8:27b-256k")
+                    ])
+            }));
+
+        Assert.True(store.TryGetNodeUseMmap("Desktop", "qwen3.8:27b"));   // exact native name
+        Assert.True(store.TryGetNodeUseMmap("desktop", "QWEN3.8"));       // case + tag-strip variants
+        Assert.False(store.TryGetNodeUseMmap("Aiserver", "qwen3.8:27b")); // node present, flag false
+        Assert.False(store.TryGetNodeUseMmap("Nope", "qwen3.8:27b"));     // unknown target
+        Assert.False(store.TryGetNodeUseMmap("Desktop", "gemma4:e4b"));   // unknown model
+        Assert.False(store.TryGetNodeUseMmap("", "qwen3.8:27b"));         // blank target
+        Assert.False(store.TryGetNodeUseMmap("Desktop", " "));            // blank model
+        Assert.False(store.TryGetNodeUseMmap("desktop ", "qwen3.8:27b")); // target is NOT trimmed (fail-open)
+
+        // Inactive store (no file → empty matrix) → fail-open false.
+        using var emptyFile = new TempFile();
+        var inactive = new RecommendationStore(emptyFile.Path);
+        Assert.False(inactive.TryGetNodeUseMmap("Desktop", "qwen3.8:27b"));
     }
 
     [Fact]

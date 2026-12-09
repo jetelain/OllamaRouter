@@ -23,9 +23,14 @@ public sealed record OllamaDaemonCreateRequest(
     [property: JsonPropertyName("parameters")] OllamaDaemonCreateParameters Parameters,
     [property: JsonPropertyName("stream")] bool Stream);
 
-/// <summary>The Modelfile parameters of <see cref="OllamaDaemonCreateRequest"/>.</summary>
+/// <summary>The Modelfile parameters of <see cref="OllamaDaemonCreateRequest"/>.
+/// <see cref="UseMmap"/> (task #184): the mmap-offload flag pin — <c>null</c>/absent
+/// (<see cref="JsonIgnoreCondition.WhenWritingNull"/>) emits a byte-identical body for
+/// non-mmap alias creates; <c>true</c> pins <c>parameters.use_mmap = true</c> in the
+/// alias Modelfile.</summary>
 public sealed record OllamaDaemonCreateParameters(
-    [property: JsonPropertyName("num_ctx")] int NumCtx);
+    [property: JsonPropertyName("num_ctx")] int NumCtx,
+    [property: JsonPropertyName("use_mmap")][property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] bool? UseMmap = null);
 
 /// <summary>
 /// One NDJSON line of a daemon <c>/api/pull</c> stream (task #125): the status text, the

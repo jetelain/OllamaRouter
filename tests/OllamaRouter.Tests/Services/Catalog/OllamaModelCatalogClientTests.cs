@@ -476,6 +476,55 @@ public class OllamaModelCatalogClientTests
         Assert.Null(body["options"]); // 0 is not a positive num_ctx
     }
 
+    // ------------------------------------------------------------------
+    //  PreloadModelAsync use_mmap (task #184, SSD engram offloading — AC 8)
+    // ------------------------------------------------------------------
+
+    [Fact]
+    public async Task PreloadModelAsync_UseMmapTrue_PinsUseMmap_OmitsNumCtxWhenAbsent()
+    {
+        // AC 8: useMmap == true → options.use_mmap = true in the generate body; num_ctx stays
+        // OMITTED when not positive (the #187 node-default-preserving behavior is preserved).
+        var (sut, handler) = CreateSut(_ => new HttpResponseMessage(HttpStatusCode.OK) { Content = new StringContent("{}", Encoding.UTF8, "application/json") });
+
+        var outcome = await sut.PreloadModelAsync("http://127.0.0.1:11435", "llama3:8b", 900, null, useMmap: true);
+
+        Assert.True(outcome.Accepted);
+        var body = System.Text.Json.Nodes.JsonNode.Parse(handler.LastRequestBody!)!.AsObject()!;
+        var options = body["options"]!.AsObject();
+        Assert.True(options["use_mmap"]!.GetValue<bool>());
+        Assert.False(options.ContainsKey("num_ctx")); // num_ctx omitted (null)
+    }
+
+    [Fact]
+    public async Task PreloadModelAsync_UseMmapTrueWithNumCtx_PinsBoth()
+    {
+        var (sut, handler) = CreateSut(_ => new HttpResponseMessage(HttpStatusCode.OK) { Content = new StringContent("{}", Encoding.UTF8, "application/json") });
+
+        await sut.PreloadModelAsync("http://127.0.0.1:11435", "llama3:8b", 900, 8192, useMmap: true);
+
+        var body = System.Text.Json.Nodes.JsonNode.Parse(handler.LastRequestBody!)!.AsObject()!;
+        var options = body["options"]!.AsObject();
+        Assert.True(options["use_mmap"]!.GetValue<bool>());
+        Assert.Equal(8192, options["num_ctx"]!.GetValue<int>());
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(null)]
+    public async Task PreloadModelAsync_UseMmapFalseOrAbsent_NoUseMmapKey(bool? useMmap)
+    {
+        // Mixed-version: useMmap false/absent → no use_mmap key (byte-identical to the #187 body).
+        var (sut, handler) = CreateSut(_ => new HttpResponseMessage(HttpStatusCode.OK) { Content = new StringContent("{}", Encoding.UTF8, "application/json") });
+
+        await sut.PreloadModelAsync("http://127.0.0.1:11435", "llama3:8b", 900, 8192, useMmap);
+
+        var body = System.Text.Json.Nodes.JsonNode.Parse(handler.LastRequestBody!)!.AsObject()!;
+        var options = body["options"]!.AsObject();
+        Assert.Equal(8192, options["num_ctx"]!.GetValue<int>());
+        Assert.False(options.ContainsKey("use_mmap"));
+    }
+
     [Fact]
     public async Task PreloadModelAsync_MissingBaseUrl_ReturnsFailureWithoutHttp()
     {

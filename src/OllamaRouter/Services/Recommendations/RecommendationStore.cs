@@ -83,6 +83,33 @@ public sealed class RecommendationStore : IRecommendationStore
     }
 
     /// <inheritdoc/>
+    public bool TryGetNodeUseMmap(string targetName, string modelName)
+    {
+        if (string.IsNullOrWhiteSpace(targetName) || string.IsNullOrWhiteSpace(modelName))
+        {
+            return false;
+        }
+
+        var matrix = _matrix;
+        var requested = RoutingDecisionService.NormalizeModelName(modelName);
+        var profile = FindModel(matrix, requested);
+        if (profile is null)
+        {
+            return false;
+        }
+
+        foreach (var node in profile.Nodes)
+        {
+            if (string.Equals(node.Target, targetName, StringComparison.OrdinalIgnoreCase))
+            {
+                return node.UseMmap;
+            }
+        }
+
+        return false; // no matching node → fail-open (no injection)
+    }
+
+    /// <inheritdoc/>
     public bool TryGetModelProfile(string normalizedModelName, out ModelNodeProfile? profile)
     {
         if (string.IsNullOrWhiteSpace(normalizedModelName))

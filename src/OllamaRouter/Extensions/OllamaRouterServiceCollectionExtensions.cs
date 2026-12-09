@@ -478,7 +478,11 @@ public static class OllamaRouterServiceCollectionExtensions
             sp.GetService<ITargetAvailabilityService>(),
             sp.GetService<ITargetExecutionTracker>(),
             sp.GetService<IFleetHardwareService>(),
-            sp.GetRequiredService<ILogger<ModelPreloadService>>()));
+            sp.GetRequiredService<ILogger<ModelPreloadService>>(),
+            // Task #184 (SSD engram offloading): the recommendation store supplies the
+            // per-(target, model) mmap flag for the preload generate body (nullable — minimal
+            // test hosts without the store keep working; fail-open when absent).
+            sp.GetService<IRecommendationStore>()));
 
         // Model pull (task #125): the dedicated "ModelPull" client carries NO client-level
         // timeout (pulls are legitimately long; per-request CTS budgets apply — same shape as

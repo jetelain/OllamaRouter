@@ -107,14 +107,18 @@ public interface IOllamaRouterApiClient
     /// failures (400/404/409) surface as <see cref="OllamaRouterApiException"/>; in-stream
     /// failures surface as a <see cref="OllamaRouterModelPullResult"/> with
     /// <c>Succeeded: false</c> + <c>Error</c> (no exception); cancellation surfaces as
-    /// <c>OperationCanceledException</c>.
+    /// <c>OperationCanceledException</c>. <paramref name="useMmap"/> (task #184, SSD engram
+    /// offloading): pins <c>parameters.use_mmap = true</c> on the alias Modelfile when true
+    /// (REQUIRES <paramref name="aliasContext"/> — the server answers 400 otherwise); it
+    /// TRAILS <paramref name="ct"/> so every existing positional call site compiles unchanged.
     /// </summary>
     Task<OllamaRouterModelPullResult> PullModelAsync(
         string model,
         string? target = null,
         int? aliasContext = null,
         IProgress<OllamaRouterModelPullProgress>? progress = null,
-        CancellationToken ct = default);
+        CancellationToken ct = default,
+        bool? useMmap = null);
 
     /// <summary>
     /// <c>POST /api/router/models/{*modelName}/preload</c>: loads the model on the selected fleet
@@ -491,9 +495,10 @@ public sealed class OllamaRouterApiClient : IOllamaRouterApiClient, IDisposable
         string? target = null,
         int? aliasContext = null,
         IProgress<OllamaRouterModelPullProgress>? progress = null,
-        CancellationToken ct = default)
+        CancellationToken ct = default,
+        bool? useMmap = null)
     {
-        var request = new OllamaRouterModelPullRequest(model, target, aliasContext);
+        var request = new OllamaRouterModelPullRequest(model, target, aliasContext, useMmap);
 
         // The request is re-created on the 401 retry (a content stream can only be consumed
         // once), exactly like CoreAsync. HttpCompletionOption.ResponseHeadersRead: the
@@ -571,25 +576,25 @@ public sealed class OllamaRouterApiClient : IOllamaRouterApiClient, IDisposable
                         servedTarget = evt.Target ?? servedTarget;
                         break;
                     case "present":
-                        progress?.Report(new OllamaRouterModelPullProgress("pull", "present", null, null, null, null));
+                        progress?.Report(new OllamaRouterModelPullProgress("pull", "present", null, null, null, null, evt.UseMmap));
                         break;
                     case "progress":
                         progress?.Report(new OllamaRouterModelPullProgress(
                             "pull", evt.Status ?? string.Empty, evt.TotalBytes, evt.CompletedBytes, null, null));
                         break;
                     case "alias_started":
-                        progress?.Report(new OllamaRouterModelPullProgress("alias", "started", null, null, evt.Alias, evt.Context));
+                        progress?.Report(new OllamaRouterModelPullProgress("alias", "started", null, null, evt.Alias, evt.Context, evt.UseMmap));
                         break;
                     case "alias_created":
                         seenAlias = evt.Alias ?? seenAlias;
-                        progress?.Report(new OllamaRouterModelPullProgress("alias", "created", null, null, evt.Alias, evt.Context));
+                        progress?.Report(new OllamaRouterModelPullProgress("alias", "created", null, null, evt.Alias, evt.Context, evt.UseMmap));
                         break;
                     case "success":
                         return new OllamaRouterModelPullResult(
-                            true, evt.Target ?? servedTarget, model, evt.Alias ?? seenAlias, aliasContext, null, evt.DurationMs);
+                            true, evt.Target ?? servedTarget, model, evt.Alias ?? seenAlias, aliasContext, null, evt.DurationMs, useMmap);
                     case "error":
                         return new OllamaRouterModelPullResult(
-                            false, evt.Target ?? servedTarget, model, seenAlias, aliasContext, evt.Error ?? "pull failed", null);
+                            false, evt.Target ?? servedTarget, model, seenAlias, aliasContext, evt.Error ?? "pull failed", null, useMmap);
                 }
             }
         }

@@ -554,7 +554,8 @@ internal sealed class FakeRouterApiClient : IOllamaRouterApiClient, IDisposable
         string? target = null,
         int? aliasContext = null,
         IProgress<OllamaRouterModelPullProgress>? progress = null,
-        CancellationToken ct = default)
+        CancellationToken ct = default,
+        bool? useMmap = null)
     {
         Log(nameof(PullModelAsync));
         PullCalls.Add((model, target, aliasContext));

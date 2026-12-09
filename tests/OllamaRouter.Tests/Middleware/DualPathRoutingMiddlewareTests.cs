@@ -15,6 +15,7 @@ using OllamaRouter.Services;
 using OllamaRouter.Services.Catalog;
 using OllamaRouter.Services.ContextSizing;
 using OllamaRouter.Services.Monitoring;
+using OllamaRouter.Services.Recommendations;
 using OllamaRouter.Services.Routing;
 using OllamaRouter.Tests.TestHelpers;
 using OllamaSharp.Models.Exceptions;
@@ -170,7 +171,8 @@ public class DualPathRoutingMiddlewareTests
         ITargetChatClientProvider? chatClientProvider,
         Mock<IHttpForwarder> forwarder,
         Mock<ITargetFailureStreakService> streak,
-        out SutBuilder builder)
+        out SutBuilder builder,
+        IRecommendationStore? recommendations = null)
     {
         var tokenEstimator = new Mock<ITokenEstimator>();
         tokenEstimator.Setup(t => t.EstimateTokens(It.IsAny<IReadOnlyList<string>>())).Returns(100);
@@ -220,7 +222,8 @@ public class DualPathRoutingMiddlewareTests
             tokenMetricsRecorder: null,
             ollamaRequestParser: new OllamaChatRequestParser(),
             openAiRequestParser: new OpenAIChatRequestParser(),
-            targetChatClientProvider: chatClientProvider);
+            targetChatClientProvider: chatClientProvider,
+            recommendations: recommendations);
 
         builder = new SutBuilder(options, chatClientProvider, forwarder, streak, liveness, tokenEstimator, decision);
         return sut;
@@ -1069,6 +1072,94 @@ public class DualPathRoutingMiddlewareTests
             It.IsAny<ForwarderRequestConfig>(), It.IsAny<HttpTransformer>(), It.IsAny<CancellationToken>()),
             Times.Never);
         streak.Verify(s => s.RecordFailure(It.IsAny<RoutingTarget>()), Times.Never);
+    }
+
+    // ------------------------------------------------------------------
+    //  Task #184: SSD engram offloading — converter-path UseMmap injection (AC 5)
+    // ------------------------------------------------------------------
+
+    /// <summary>
+    /// A fail-soft <see cref="RecommendationStore"/> (no file) pre-activated with a models-only
+    /// matrix carrying the per-(model, node) UseMmap flag (the dispatch injection lookup reads
+    /// <c>Models</c> via TryGetNodeUseMmap).
+    /// </summary>
+    private static RecommendationStore MmapStore(string model, string target, bool useMmap)
+    {
+        var store = new RecommendationStore(Path.Combine(Path.GetTempPath(), $"unused-{Guid.NewGuid():N}.json"));
+        store.Activate(new FleetRecommendations(
+            DateTimeOffset.UtcNow,
+            new Dictionary<string, RoleRecommendation>(StringComparer.OrdinalIgnoreCase),
+            new Dictionary<string, ModelNodeProfile>(StringComparer.OrdinalIgnoreCase)
+            {
+                [model] = new ModelNodeProfile(
+                    model, "Dense", 131_072, "q4",
+                    [new NodeRoleProfile(target, 131_072, null, 30.0, null, UseMmap: useMmap)])
+            }));
+        return store;
+    }
+
+    [Fact]
+    public async Task OpenAiChat_ToMmapOllamaTarget_ConverterPath_SetsBoxedUseMmapOnRequestOptions()
+    {
+        // AC 5: an OpenAI-protocol request to an Ollama-type target whose (target, model)
+        // profile carries UseMmap == true reaches the IChatClient with
+        // requestOptions.AdditionalProperties["use_mmap"] == true as a BOXED bool (never a
+        // JsonElement — OllamaSharp's native mapper casts (bool?)v).
+        var context = BuildContext("/v1/chat/completions", """
+            { "model": "engram-conv", "stream": false, "messages": [ { "role": "user", "content": "hello" } ] }
+            """);
+        var client = new FakeChatClient(new ChatResponse
+        {
+            ModelId = "engram-conv",
+            Messages = [new ChatMessage(ChatRole.Assistant, "ok")]
+        });
+
+        var forwarder = new Mock<IHttpForwarder>();
+        var streak = new Mock<ITargetFailureStreakService>();
+        var sut = BuildSut(_ => Task.CompletedTask, HeterogeneousFleetOptions(), new RoutingTarget(Local),
+            new FakeTargetChatClientProvider(new Dictionary<string, IChatClient> { [Local] = client }),
+            forwarder, streak, out _,
+            recommendations: MmapStore("engram-conv", Local, useMmap: true));
+
+        await sut.InvokeAsync(context);
+
+        Assert.Equal(200, context.Response.StatusCode);
+        var (_, options) = client.LastRequest!.Value;
+        Assert.NotNull(options);
+        Assert.NotNull(options!.AdditionalProperties);
+        Assert.True(options.AdditionalProperties!.TryGetValue("use_mmap", out var useMmapValue));
+        Assert.IsType<bool>(useMmapValue);          // BOXED bool, never a JsonElement
+        Assert.True((bool)useMmapValue);
+        Assert.Equal("converter", context.Response.Headers["X-OllamaRouter-Dispatch-Mode"].ToString());
+    }
+
+    [Fact]
+    public async Task OpenAiChat_ToNonMmapOllamaTarget_ConverterPath_DoesNotSetUseMmap()
+    {
+        // AC 5 (negative): a non-mmap target never sets the key — the converter options carry
+        // no use_mmap (the request body/options stay exactly as the parser produced them).
+        var context = BuildContext("/v1/chat/completions", """
+            { "model": "engram-conv", "stream": false, "messages": [ { "role": "user", "content": "hello" } ] }
+            """);
+        var client = new FakeChatClient(new ChatResponse
+        {
+            ModelId = "engram-conv",
+            Messages = [new ChatMessage(ChatRole.Assistant, "ok")]
+        });
+
+        var forwarder = new Mock<IHttpForwarder>();
+        var streak = new Mock<ITargetFailureStreakService>();
+        var sut = BuildSut(_ => Task.CompletedTask, HeterogeneousFleetOptions(), new RoutingTarget(Local),
+            new FakeTargetChatClientProvider(new Dictionary<string, IChatClient> { [Local] = client }),
+            forwarder, streak, out _,
+            recommendations: MmapStore("engram-conv", Local, useMmap: false));
+
+        await sut.InvokeAsync(context);
+
+        Assert.Equal(200, context.Response.StatusCode);
+        var (_, options) = client.LastRequest!.Value;
+        Assert.True(options is null || options.AdditionalProperties is null ||
+                    !options.AdditionalProperties.ContainsKey("use_mmap"));
     }
 
     // ------------------------------------------------------------------

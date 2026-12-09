@@ -37,7 +37,11 @@ namespace OllamaRouter.Services.Recommendations;
 /// <c>QualityRank</c> ascending so higher-scoring flagship MoE models (e.g.
 /// <c>Qwen4-35B-A3B</c>) outrank lower-scoring dense <c>Expert</c> models (e.g.
 /// <c>Qwen3.8-27B</c>).</item>
-/// <item><b>Winner comparator</b> (first non-tie wins): (1) <c>QualityRank</c> ascending —
+/// <item><b>Winner comparator</b> (first non-tie wins): (0) for the latency-sensitive roles
+/// (<c>basic</c> / <c>junior_developer</c>) only — the task #184 RAM-resident preference:
+/// a candidate with NO mmap-offloaded node profile beats an mmap candidate (candidate-level
+/// projection: ANY eligible node carrying <c>UseMmap</c> counts); expert roles get no such
+/// key; (1) <c>QualityRank</c> ascending —
 /// the curated catalog encodes empirical accuracy/quantization tiers (<c>Qwen4-35B-A3B:q8</c>
 /// 1 &gt; <c>Qwen4-35B-A3B:q4</c> 2 &gt; <c>Qwen3.8-27B:latest</c> 3 &gt;
 /// <c>Qwen3.8-27B:iq3</c> 4 &gt; <c>Qwen3.6-35B-A3B:code</c> 5 &gt;
@@ -141,9 +145,15 @@ public sealed class RecommendationEngine : IRecommendationEngine
                     TokensPerSecond: ceilingRow.DecodeTokensPerSecond,
                     VramMB: vramMB,
                     // The context-sized alias the Setup Wizard creates on this target.
-                    Alias: ModelPullNaming.TryComputeAliasName(model.Name, nodeAliasContext, out var nodeAlias)
+                    // Task #184: the flag rides the recommendation (the alias NAME stays the
+                    // plain {name}:{tag}-{ctx}k shape — one alias per model+context);
+                    // useMmap is passed through for caller validation/branching only.
+                    Alias: ModelPullNaming.TryComputeAliasName(model.Name, nodeAliasContext, out var nodeAlias, ceilingRow.UseMmap)
                         ? nodeAlias
-                        : null);
+                        : null,
+                    // Task #184 (SSD engram offloading): the ceiling row's use_mmap latch —
+                    // the runtime injection seam (middleware/preload) reads it per node.
+                    UseMmap: ceilingRow.UseMmap);
 
                 if (!modelNodes.TryGetValue(model.Name, out var nodes))
                 {
@@ -205,13 +215,18 @@ public sealed class RecommendationEngine : IRecommendationEngine
             var roleAlias = ModelPullNaming.TryComputeAliasName(winner.Name, roleAliasContext, out var computedRoleAlias)
                 ? computedRoleAlias
                 : null;
+            // Task #184: the role-level flag is the flag of the node SUPPLYING the alias
+            // context (first in fleet order among ties) — keeps the alias↔flag pairing
+            // consistent. The per-node flags remain authoritative at runtime.
+            var roleUseMmap = winnerNodes.FirstOrDefault(n => (n.BaselineContext ?? n.ContextCeiling) == roleAliasContext)?.UseMmap ?? false;
             roles[RoleAlias.ToAlias(usageRole)] = new RoleRecommendation(
                 Role: RoleAlias.ToAlias(usageRole),
                 Model: winner.Name,
                 RecommendedContextWindow: winnerNodes.Max(n => n.ContextCeiling),
                 Description: RoleDescription(usageRole),
                 Nodes: winnerNodes,
-                Alias: roleAlias);
+                Alias: roleAlias,
+                UseMmap: roleUseMmap);
 
             // Models index: catalog declaration order (first role win registers the model).
             if (!models.ContainsKey(winner.Name))
@@ -232,15 +247,24 @@ public sealed class RecommendationEngine : IRecommendationEngine
     }
 
     /// <summary>
-    /// The role comparator, first non-tie decides: (1) <c>QualityRank</c> ascending —
+    /// The role comparator, first non-tie decides: (0) for the LATENCY-SENSITIVE roles
+    /// (<see cref="UsageRole.BasicModel"/> / <see cref="UsageRole.JuniorDeveloper"/>) only,
+    /// a RAM-resident preference (task #184): a candidate whose eligible nodes all run the
+    /// model WITHOUT mmap-offloaded weights beats an mmap candidate (the RAM-resident model
+    /// serves casual traffic faster and never risks the SSD-engram latency/OOM path);
+    /// candidate-level projection — a candidate counts as mmap iff ANY of its eligible
+    /// <see cref="NodeRoleProfile"/>s carries <see cref="NodeRoleProfile.UseMmap"/>;
+    /// (1) <c>QualityRank</c> ascending —
     /// positive ranks sort in ascending order (catalog: Qwen4-35B-A3B:q8 1 &gt;
     /// Qwen4-35B-A3B:q4 2 &gt; Qwen3.8-27B:latest 3 &gt; Qwen3.8-27B:iq3 4 &gt;
     /// Qwen3.6-35B-A3B:code 5 &gt; Qwen3.6-35B-A3B:q4 6 &gt; Flint:q8 7 &gt; Flint:q4 8), while
     /// non-positive values (<c>&lt;= 0</c>, e.g. omitted/unranked default <c>0</c>) sort
     /// after all positive ranks and tie with one another; (2) role-specific family preference,
     /// (3) max-node <c>ContextCeiling</c> descending, (4) max-node <c>TokensPerSecond</c>
-    /// descending. Catalog declaration order is the final tie-break, realized by the caller's
-    /// stable winner scan (pool in catalog order, replace only on a strict improvement).
+    /// descending. Expert roles (<c>AgenticChat</c> / <c>SoftwareArchitect</c> /
+    /// <c>SeniorDeveloper</c>) get NO UseMmap key — QualityRank decides. Catalog declaration
+    /// order is the final tie-break, realized by the caller's stable winner scan (pool in
+    /// catalog order, replace only on a strict improvement).
     /// <returns>Negative when the candidate beats the winner (the ascending keys compare
     /// candidate − winner; the descending keys, winner − candidate, so that "higher wins" also
     /// yields a negative result).</returns>
@@ -250,6 +274,21 @@ public sealed class RecommendationEngine : IRecommendationEngine
         UsageRole usageRole, CandidateModel winner, IReadOnlyList<NodeRoleProfile> winnerNodes,
         IReadOnlyDictionary<UsageRole, IReadOnlyList<string>> familyPreference)
     {
+        // Task #184 (SSD engram offloading) — the FIRST key for the latency-sensitive roles:
+        // a RAM-resident candidate beats an mmap winner (and vice versa). A candidate counts
+        // as mmap iff ANY of its eligible node profiles carries the flag (conservative: the
+        // node's flag means its only eligible configuration requires mmap). Empty/absent
+        // nodes → non-mmap (fail-open). Expert roles skip this key entirely.
+        if (usageRole is UsageRole.BasicModel or UsageRole.JuniorDeveloper)
+        {
+            var candidateMmap = candidateNodes.Any(n => n.UseMmap);
+            var winnerMmap = winnerNodes.Any(n => n.UseMmap);
+            if (candidateMmap != winnerMmap)
+            {
+                return candidateMmap ? 1 : -1; // RAM-resident candidate beats mmap winner
+            }
+        }
+
         var byQuality = EffectiveQualityRank(candidate.QualityRank)
             .CompareTo(EffectiveQualityRank(winner.QualityRank));
         if (byQuality != 0)

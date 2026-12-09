@@ -360,6 +360,61 @@ public class OllamaChatClientTests
     }
 
     [Fact]
+    public async Task GetStreamingResponse_BoxedUseMmapTrue_ReachesTheWireAsOptionsUseMmap()
+    {
+        // AC 5 (the converter wire fact — the ONLY end-to-end proof that OllamaSharp 5.5.2's
+        // native option whitelist carries use_mmap): BuildNarrowedOptions copies EXACTLY ONE
+        // key through the narrowing — use_mmap — and only when the incoming value is a BOXED
+        // bool true. OllamaSharp's AbstractionMapper then maps it to request.Options.UseMmap
+        // and emits options.use_mmap on the outgoing /api/chat body.
+        var handler = new FakeOllamaHandler(Ndjson(
+            """{"model":"m","message":{"role":"assistant","content":"ok"},"done":true,"done_reason":"stop"}"""));
+
+        using var client = CreateClient(handler);
+        var options = new ChatOptions
+        {
+            ModelId = "m",
+            Temperature = 0.3f,
+        };
+        options.AdditionalProperties = new AdditionalPropertiesDictionary
+        {
+            ["use_mmap"] = true, // BOXED bool (the middleware converter seam's value shape)
+            ["num_ctx"] = JsonSerializer.SerializeToElement(8192), // still dropped (narrowing intact)
+        };
+        await client.GetStreamingResponseAsync([new ChatMessage(ChatRole.User, "hi")], options).ToListAsync();
+
+        var raw = handler.RequestBodies.Single();
+        var body = JsonDocument.Parse(raw).RootElement;
+        Assert.True(body.GetProperty("options").GetProperty("use_mmap").GetBoolean()); // on the wire
+        Assert.Equal(0.3, body.GetProperty("options").GetProperty("temperature").GetDouble());
+        Assert.DoesNotContain("num_ctx", raw, StringComparison.Ordinal); // other keys still dropped
+    }
+
+    [Fact]
+    public async Task GetStreamingResponse_JsonElementUseMmap_StaysDropped_NoCrash()
+    {
+        // The value-shape trap (A4): the native setter casts (bool?)v on the raw value, so a
+        // CLIENT-SENT JsonElement use_mmap must stay dropped (never a crash, never on the wire).
+        // Only the middleware's boxed-bool seam survives the narrowing.
+        var handler = new FakeOllamaHandler(Ndjson(
+            """{"model":"m","message":{"role":"assistant","content":"ok"},"done":true,"done_reason":"stop"}"""));
+
+        using var client = CreateClient(handler);
+        var options = new ChatOptions
+        {
+            ModelId = "m",
+        };
+        options.AdditionalProperties = new AdditionalPropertiesDictionary
+        {
+            ["use_mmap"] = JsonSerializer.SerializeToElement(true), // JsonElement — NOT a boxed bool
+        };
+        await client.GetStreamingResponseAsync([new ChatMessage(ChatRole.User, "hi")], options).ToListAsync();
+
+        var raw = handler.RequestBodies.Single();
+        Assert.DoesNotContain("use_mmap", raw, StringComparison.Ordinal); // dropped, no crash
+    }
+
+    [Fact]
     public async Task GetStreamingResponse_FunctionToolsSerialized_WithoutToolChoice()
     {
         var handler = new FakeOllamaHandler(Ndjson(

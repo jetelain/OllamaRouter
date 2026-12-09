@@ -95,4 +95,38 @@ public class ModelPullNamingTests
         Assert.True(ok);
         Assert.Equal("llama3:latest-8k-8k", alias);
     }
+
+    // ------------------------------------------------------------------ task #184: useMmap arg
+
+    [Theory]
+    [InlineData("llama3.2:13b-q4_K_M", 8192, "llama3.2:13b-q4_K_M-8k")]
+    [InlineData("qwen3", 131072, "qwen3:latest-128k")]
+    [InlineData("org/model:tag", 16384, "org/model:tag-16k")]
+    public void TryComputeAliasName_UseMmapFlag_YieldsTheSamePlainAliasName(string modelReference, int context, string expectedAlias)
+    {
+        // AC 3 (maintainer decision): the trailing useMmap flag is accepted for caller
+        // validation/branching ONLY — the computed name is IDENTICAL to the 3-argument call
+        // (one plain {name}:{tag}-{ctx}k alias per model+context, NO -mmap suffix).
+        var ok3 = ModelPullNaming.TryComputeAliasName(modelReference, context, out var alias3);
+        var ok4 = ModelPullNaming.TryComputeAliasName(modelReference, context, out var alias4, useMmap: true);
+
+        Assert.True(ok3);
+        Assert.True(ok4);
+        Assert.Equal(alias3, alias4);
+        Assert.Equal(expectedAlias, alias4);
+        Assert.DoesNotContain("mmap", alias4, StringComparison.OrdinalIgnoreCase);
+    }
+
+    [Theory]
+    [InlineData("llama3", 0)]
+    [InlineData("llama3", -1)]
+    [InlineData("a:b:c", 4096)] // invalid reference
+    [InlineData("", 4096)]
+    public void TryComputeAliasName_UseMmapFlag_InvalidInputStillReturnsFalse(string modelReference, int context)
+    {
+        var ok = ModelPullNaming.TryComputeAliasName(modelReference, context, out var alias, useMmap: true);
+
+        Assert.False(ok);
+        Assert.Equal(string.Empty, alias);
+    }
 }

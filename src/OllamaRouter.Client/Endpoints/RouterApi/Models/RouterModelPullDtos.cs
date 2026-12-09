@@ -12,11 +12,16 @@ namespace OllamaRouter.Endpoints.RouterApi.Models;
 /// <c>{name}:{tag}-{ctx}</c> via <c>POST /api/create</c> with
 /// <c>parameters.num_ctx = aliasContext</c> AFTER the pull (Ollama reuses the base blobs;
 /// only a new Modelfile blob is written).
+/// <see cref="UseMmap"/> (task #184) — when <c>true</c> — additionally pins
+/// <c>parameters.use_mmap = true</c> on the alias create (the alias Modelfile carries the
+/// mmap-offload flag); it REQUIRES <see cref="AliasContext"/> (the endpoint answers 400
+/// otherwise, because <c>use_mmap</c> is persisted in the alias Modelfile only).
 /// </summary>
 public sealed record OllamaRouterModelPullRequest(
     [property: JsonPropertyName("model")] string Model,
     [property: JsonPropertyName("target")][property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] string? Target = null,
-    [property: JsonPropertyName("aliasContext")][property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] int? AliasContext = null);
+    [property: JsonPropertyName("aliasContext")][property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] int? AliasContext = null,
+    [property: JsonPropertyName("useMmap")][property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] bool? UseMmap = null);
 
 /// <summary>
 /// One NDJSON event line of the <c>POST /api/router/models/pull</c> streaming response
@@ -25,6 +30,9 @@ public sealed record OllamaRouterModelPullRequest(
 /// <c>alias_created</c> | <c>success</c> | <c>error</c>); every other field is nullable and
 /// omitted from the JSON when null (<see cref="JsonIgnoreCondition.WhenWritingNull"/>).
 /// <c>success</c> / <c>error</c> are TERMINAL (the stream ends after them).
+/// <see cref="UseMmap"/> (task #184): the server echo of the request's <c>useMmap</c> flag
+/// on service-synthesized events (<c>started</c> / <c>present</c> / <c>alias_started</c> /
+/// <c>alias_created</c> / <c>success</c> / <c>error</c>; daemon progress lines keep it null).
 /// </summary>
 public sealed record OllamaRouterModelPullEvent(
     [property: JsonPropertyName("event")] string Event,
@@ -38,7 +46,8 @@ public sealed record OllamaRouterModelPullEvent(
     [property: JsonPropertyName("context")][property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] int? Context = null,
     [property: JsonPropertyName("stage")][property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] string? Stage = null,
     [property: JsonPropertyName("error")][property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] string? Error = null,
-    [property: JsonPropertyName("durationMs")][property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] long? DurationMs = null);
+    [property: JsonPropertyName("durationMs")][property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] long? DurationMs = null,
+    [property: JsonPropertyName("useMmap")][property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] bool? UseMmap = null);
 
 /// <summary>
 /// Client-side (NOT wire) progress item reported by
@@ -46,7 +55,8 @@ public sealed record OllamaRouterModelPullEvent(
 /// <c>"pull"</c> or <c>"alias"</c>; <see cref="Status"/> is the daemon status text (or
 /// <c>"present"</c> / <c>"started"</c> / <c>"created"</c> for the mapped lifecycle events).
 /// The client reports on the caller's synchronization context (the desktop view model wraps
-/// the handler with UI-thread marshaling).
+/// the handler with UI-thread marshaling). <see cref="UseMmap"/> (task #184) is the server
+/// echo on alias-lifecycle reports (null on daemon progress lines and for non-mmap pulls).
 /// </summary>
 public sealed record OllamaRouterModelPullProgress(
     string Stage,
@@ -54,14 +64,16 @@ public sealed record OllamaRouterModelPullProgress(
     long? TotalBytes,
     long? CompletedBytes,
     string? Alias,
-    int? Context);
+    int? Context,
+    bool? UseMmap = null);
 
 /// <summary>
 /// Client-side (NOT wire) terminal result of <see cref="IOllamaRouterApiClient.PullModelAsync"/>
 /// (task #125). <see cref="Succeeded"/> is false for an in-stream <c>error</c> event or an
 /// unexpected end of the stream (both surface here, NOT as an exception — pre-stream HTTP
 /// failures 400/404/409 surface as <see cref="OllamaRouterApiException"/>; a cancelled
-/// request surfaces as <c>OperationCanceledException</c>).
+/// request surfaces as <c>OperationCanceledException</c>). <see cref="UseMmap"/> (task
+/// #184) is the client-known <c>useMmap</c> argument the pull was issued with.
 /// </summary>
 public sealed record OllamaRouterModelPullResult(
     bool Succeeded,
@@ -70,7 +82,8 @@ public sealed record OllamaRouterModelPullResult(
     string? Alias,
     int? AliasContext,
     string? Error,
-    long? DurationMs);
+    long? DurationMs,
+    bool? UseMmap = null);
 
 /// <summary>
 /// Pure, allocation-light model-reference + alias naming rules shared by the router pull
@@ -148,8 +161,13 @@ public static class ModelPullNaming
     /// <paramref name="context"/> (see the class summary for the shape). Returns false when
     /// the reference is invalid, <paramref name="context"/> &lt; 1, or the computed alias
     /// collides with the model reference (case-insensitive equality).
+    /// <paramref name="useMmap"/> (task #184) is accepted for caller validation/branching
+    /// ONLY — the computed name is IDENTICAL to the 3-argument call (maintainer decision:
+    /// one plain <c>{name}:{tag}-{ctx}k</c> alias per model+context, no <c>-mmap</c> suffix;
+    /// pulling <c>useMmap: true</c> over an existing alias replaces its Modelfile
+    /// parameters, and runtime safety comes from request-time injection, not the alias).
     /// </summary>
-    public static bool TryComputeAliasName(string modelReference, int context, out string alias)
+    public static bool TryComputeAliasName(string modelReference, int context, out string alias, bool useMmap = false)
     {
         alias = string.Empty;
         if (context < 1 || !TryParseModelReference(modelReference, out var name, out string? tag))

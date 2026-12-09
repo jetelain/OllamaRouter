@@ -152,6 +152,17 @@ public static class RouterModelsEndpoints
                 statusCode: StatusCodes.Status400BadRequest);
         }
 
+        // Task #184 (SSD engram offloading): use_mmap is persisted in the ALIAS Modelfile
+        // (POST /api/create parameters) — without an alias there is nothing to persist it
+        // on, so the combination is rejected with an actionable message BEFORE any stream.
+        if (body.UseMmap == true && aliasContext is null)
+        {
+            return Results.Json(
+                new OllamaErrorResponse("useMmap requires aliasContext (the use_mmap parameter is persisted in the context alias Modelfile; omit useMmap or provide aliasContext >= 1)"),
+                OllamaRouterJsonSerializerContext.Default.OllamaErrorResponse,
+                statusCode: StatusCodes.Status400BadRequest);
+        }
+
         string? alias = null;
         if (aliasContext is { } context)
         {
@@ -190,7 +201,7 @@ public static class RouterModelsEndpoints
         // silently (no terminal event, no phantom success).
         return Results.Stream(async stream =>
         {
-            await foreach (var evt in service.PullAsync(model, resolvedTarget, aliasContext, alias, ct))
+            await foreach (var evt in service.PullAsync(model, resolvedTarget, aliasContext, alias, body.UseMmap, ct))
             {
                 // Compact one-event-per-line (the shared context pretty-prints for the
                 // Results.Json responses — the NDJSON wire shape needs the dedicated

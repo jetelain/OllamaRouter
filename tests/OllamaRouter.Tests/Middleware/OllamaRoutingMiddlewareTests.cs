@@ -2361,7 +2361,8 @@ public class OllamaRoutingMiddlewareTests
         OllamaRouterOptions options,
         Mock<IHttpForwarder> forwarder,
         ITargetFailureStreakService streak,
-        Mock<IActivityMonitorService>? activityMonitor = null)
+        Mock<IActivityMonitorService>? activityMonitor = null,
+        IRecommendationStore? recommendations = null)
     {
         return new OllamaRoutingMiddleware(
             _ => Task.CompletedTask,
@@ -2378,7 +2379,8 @@ public class OllamaRoutingMiddlewareTests
             NullLogger<OllamaRoutingMiddleware>.Instance,
             forwarder.Object,
             streak,
-            new Mock<ITargetExecutionTracker>().Object);
+            new Mock<ITargetExecutionTracker>().Object,
+            recommendations: recommendations);
     }
 
     private static Mock<ITokenEstimator> Estimator()
@@ -4971,6 +4973,325 @@ public class OllamaRoutingMiddlewareTests
         using (var doc2 = JsonDocument.Parse(captured2[0]!))
         {
             Assert.Equal(131_072, doc2.RootElement.GetProperty("options").GetProperty("num_ctx").GetInt32());
+        }
+    }
+
+    // ------------------------------------------------------------------
+    //  Task #184: SSD engram offloading — per-candidate UseMmap runtime injection
+    //  (YARP path; AC 4 / AC 6 / AC 7)
+    // ------------------------------------------------------------------
+
+    /// <summary>
+    /// A models-only matrix (no roles) carrying per-(model, node) UseMmap flags — the exact
+    /// shape the dispatch-loop injection lookup reads (TryGetNodeUseMmap). Dense profiles with
+    /// a 131 072 ceiling; the flag is the task #184 payload.
+    /// </summary>
+    private static FleetRecommendations UseMmapMatrix(params (string Model, string Target, bool UseMmap)[] nodes)
+    {
+        var models = new Dictionary<string, ModelNodeProfile>(StringComparer.OrdinalIgnoreCase);
+        foreach (var (model, target, useMmap) in nodes)
+        {
+            var node = new NodeRoleProfile(target, 131_072, null, 30.0, null, UseMmap: useMmap);
+            if (models.TryGetValue(model, out var existing))
+            {
+                models[model] = existing with { Nodes = [.. existing.Nodes, node] };
+            }
+            else
+            {
+                models[model] = new ModelNodeProfile(model, "Dense", 131_072, "q4", [node]);
+            }
+        }
+
+        return new FleetRecommendations(
+            DateTimeOffset.UtcNow,
+            new Dictionary<string, RoleRecommendation>(StringComparer.OrdinalIgnoreCase),
+            models);
+    }
+
+    [Fact]
+    public async Task Dispatch_MmapProfile_YarpPath_ForwardsUseMmapTrue_PreservesOtherProperties()
+    {
+        // AC 4: a request routed to a candidate whose (target, model) profile carries
+        // UseMmap == true forwards options.use_mmap = true. The default harness has dynamic
+        // sizing DISABLED (DynamicContext.Enabled defaults false) / PassThrough — the injection
+        // lives in the dispatch loop and is independent of sizing. Every other property survives.
+        var context = BuildContext("/api/chat",
+            """{ "model": "qwen3.8:27b", "messages": [ { "role": "user", "content": "hi" } ], "options": { "temperature": 0.5 } }""");
+
+        var tokenEstimator = new Mock<ITokenEstimator>();
+        tokenEstimator.Setup(t => t.EstimateTokens(It.IsAny<IReadOnlyList<string>>())).Returns(2_000);
+
+        var routingDecisionService = new Mock<IRoutingDecisionService>();
+        routingDecisionService
+            .Setup(r => r.DecideAsync(2_000, "qwen3.8:27b", It.IsAny<int?>(), It.IsAny<CancellationToken>()))
+            .ReturnsAsync(RoutingTarget.Local);
+
+        var captured = new string[1];
+        var sut = CreateSut(
+            CaptureBodyDelegate(captured),
+            tokenEstimator,
+            routingDecisionService,
+            recommendations: StoreWith(UseMmapMatrix(("qwen3.8:27b", "Local", true))));
+
+        await sut.InvokeAsync(context);
+
+        Assert.NotNull(captured[0]);
+        using var doc = JsonDocument.Parse(captured[0]!);
+        var root = doc.RootElement;
+        Assert.Equal("qwen3.8:27b", root.GetProperty("model").GetString());
+        Assert.Equal(1, root.GetProperty("messages").GetArrayLength());
+        var options = root.GetProperty("options");
+        Assert.True(options.GetProperty("use_mmap").GetBoolean());   // injected
+        Assert.Equal(0.5, options.GetProperty("temperature").GetDouble()); // preserved
+        // No sizing headers (sizing was disabled / PassThrough — injection is orthogonal).
+        Assert.False(context.Response.Headers.ContainsKey("X-OllamaRouter-Context-Mode"));
+    }
+
+    [Fact]
+    public async Task Dispatch_MmapProfile_DynamicContextDisabled_StillInjectsUseMmap()
+    {
+        // AC 4 (explicit Disabled fixture): with DynamicContext.Enabled == false the sizing path
+        // early-returns — the dispatch-loop mmap injection must STILL fire.
+        var context = BuildContext("/api/chat", """{ "model": "engram-moe", "messages": [ { "role": "user", "content": "hi" } ] }""");
+
+        var tokenEstimator = new Mock<ITokenEstimator>();
+        tokenEstimator.Setup(t => t.EstimateTokens(It.IsAny<IReadOnlyList<string>>())).Returns(2_000);
+
+        var routingDecisionService = new Mock<IRoutingDecisionService>();
+        routingDecisionService
+            .Setup(r => r.DecideAsync(2_000, "engram-moe", It.IsAny<int?>(), It.IsAny<CancellationToken>()))
+            .ReturnsAsync(RoutingTarget.Local);
+
+        var options = TwoTargetOptions(); // legacy two-tier targets (avoids new obsolete-member warnings)
+        options.DynamicContext.Enabled = false; // explicit
+
+        var captured = new string[1];
+        var sut = CreateSizingSut(
+            CaptureBodyDelegate(captured),
+            tokenEstimator,
+            routingDecisionService,
+            options,
+            new ModelCapabilityEngine(new Mock<IOllamaModelCatalogClient>().Object, new MemoryCache(new MemoryCacheOptions()), NullLogger<ModelCapabilityEngine>.Instance),
+            new Mock<IModelCatalogCacheService>(),
+            enableDynamicContext: false,
+            recommendations: StoreWith(UseMmapMatrix(("engram-moe", "Local", true))));
+
+        await sut.InvokeAsync(context);
+
+        Assert.NotNull(captured[0]);
+        using var doc = JsonDocument.Parse(captured[0]!);
+        Assert.True(doc.RootElement.GetProperty("options").GetProperty("use_mmap").GetBoolean());
+        Assert.False(context.Response.Headers.ContainsKey("X-OllamaRouter-Context-Mode"));
+    }
+
+    [Fact]
+    public async Task Dispatch_NonMmapProfile_BodyByteIdentical_StoreAbsentOrFlagFalse()
+    {
+        // AC 4 (byte-identical invariant): a non-mmap candidate's forwarded body is byte-for-byte
+        // identical — with NO store (fail-open) and with a store whose node flag is false.
+        const string Body = """{ "model": "qwen3.8:27b", "messages": [ { "role": "user", "content": "hi" } ], "options": { "temperature": 0.5 } }""";
+
+        var tokenEstimator = new Mock<ITokenEstimator>();
+        tokenEstimator.Setup(t => t.EstimateTokens(It.IsAny<IReadOnlyList<string>>())).Returns(2_000);
+
+        var routingDecisionService = new Mock<IRoutingDecisionService>();
+        routingDecisionService
+            .Setup(r => r.DecideAsync(2_000, "qwen3.8:27b", It.IsAny<int?>(), It.IsAny<CancellationToken>()))
+            .ReturnsAsync(RoutingTarget.Local);
+
+        // (a) No store at all → fail-open, body untouched.
+        var capturedNone = new string[1];
+        var sutNone = CreateSut(CaptureBodyDelegate(capturedNone), tokenEstimator, routingDecisionService);
+        await sutNone.InvokeAsync(BuildContext("/api/chat", Body));
+        Assert.Equal(Body, capturedNone[0]);
+
+        // (b) Store present but the node flag is false → body untouched.
+        var capturedFalse = new string[1];
+        var sutFalse = CreateSut(
+            CaptureBodyDelegate(capturedFalse),
+            tokenEstimator,
+            routingDecisionService,
+            recommendations: StoreWith(UseMmapMatrix(("qwen3.8:27b", "Local", false))));
+        await sutFalse.InvokeAsync(BuildContext("/api/chat", Body));
+        Assert.Equal(Body, capturedFalse[0]);
+
+        // (c) Store present but the NODE is a different target → fail-open, body untouched.
+        var capturedOtherTarget = new string[1];
+        var sutOther = CreateSut(
+            CaptureBodyDelegate(capturedOtherTarget),
+            tokenEstimator,
+            routingDecisionService,
+            recommendations: StoreWith(UseMmapMatrix(("qwen3.8:27b", "Remote", true))));
+        await sutOther.InvokeAsync(BuildContext("/api/chat", Body));
+        Assert.Equal(Body, capturedOtherTarget[0]);
+    }
+
+    [Fact]
+    public async Task Dispatch_DirectRequest_NativeNameLookup_InjectsUseMmap()
+    {
+        // AC 7: a NON-virtual-role (direct) request whose target model matches a profile node
+        // with UseMmap == true injects identically (the native-name lookup path).
+        var context = BuildContext("/api/chat", """{ "model": "direct-engram", "prompt": "hello" }""");
+
+        var tokenEstimator = new Mock<ITokenEstimator>();
+        tokenEstimator.Setup(t => t.EstimateTokens(It.IsAny<IReadOnlyList<string>>())).Returns(500);
+
+        var routingDecisionService = new Mock<IRoutingDecisionService>();
+        routingDecisionService
+            .Setup(r => r.DecideAsync(500, "direct-engram", It.IsAny<int?>(), It.IsAny<CancellationToken>()))
+            .ReturnsAsync(RoutingTarget.Local);
+
+        var captured = new string[1];
+        var sut = CreateSut(
+            CaptureBodyDelegate(captured),
+            tokenEstimator,
+            routingDecisionService,
+            recommendations: StoreWith(UseMmapMatrix(("direct-engram", "Local", true))));
+
+        await sut.InvokeAsync(context);
+
+        Assert.NotNull(captured[0]);
+        using var doc = JsonDocument.Parse(captured[0]!);
+        Assert.Equal("direct-engram", doc.RootElement.GetProperty("model").GetString());
+        Assert.True(doc.RootElement.GetProperty("options").GetProperty("use_mmap").GetBoolean());
+    }
+
+    [Fact]
+    public async Task Dispatch_VirtualRole_MmapProfile_TranslatesThenInjectsUseMmap()
+    {
+        // AC 7 (pairing): a virtual-role request is translated to the NATIVE model name BEFORE
+        // the target decision, so the dispatch-loop lookup sees the native name and injects.
+        var context = BuildContext("/api/chat", """{ "model": "senior_developer", "messages": [ { "role": "user", "content": "hi" } ] }""");
+
+        var tokenEstimator = new Mock<ITokenEstimator>();
+        tokenEstimator.Setup(t => t.EstimateTokens(It.IsAny<IReadOnlyList<string>>())).Returns(2_000);
+
+        // The routing decision runs on the TRANSLATED native name.
+        var routingDecisionService = new Mock<IRoutingDecisionService>();
+        routingDecisionService
+            .Setup(r => r.DecideAsync(2_000, "qwen3.8:27b", It.IsAny<int?>(), It.IsAny<CancellationToken>()))
+            .ReturnsAsync(RoutingTarget.Local);
+
+        // The matrix: the senior_developer role recommends qwen3.8:27b, whose Local node is mmap.
+        // RoleMatrix builds flag-free nodes; flip the model profile's node flag (the dispatch
+        // injection reads Models, the role translation reads Roles — both from this matrix).
+        var matrix = RoleMatrix(("senior_developer", "qwen3.8:27b", "Local", 131_072, null));
+        var mmapMatrix = matrix with
+        {
+            Models = new Dictionary<string, ModelNodeProfile>(StringComparer.OrdinalIgnoreCase)
+            {
+                ["qwen3.8:27b"] = matrix.Models["qwen3.8:27b"] with
+                {
+                    Nodes = [.. matrix.Models["qwen3.8:27b"].Nodes.Select(n => n with { UseMmap = true })]
+                }
+            }
+        };
+
+        var captured = new string[1];
+        var sut = CreateSut(
+            CaptureBodyDelegate(captured),
+            tokenEstimator,
+            routingDecisionService,
+            recommendations: StoreWith(mmapMatrix));
+
+        await sut.InvokeAsync(context);
+
+        Assert.NotNull(captured[0]);
+        using var doc = JsonDocument.Parse(captured[0]!);
+        Assert.Equal("qwen3.8:27b", doc.RootElement.GetProperty("model").GetString()); // translated
+        Assert.True(doc.RootElement.GetProperty("options").GetProperty("use_mmap").GetBoolean());
+    }
+
+    [Fact]
+    public async Task Dispatch_Failover_RamPrimaryToMmapFailover_InjectsUseMmapOnFailoverAttempt()
+    {
+        // AC 6 (the exact OOM this PR prevents): the decided RAM primary fails uncommitted and
+        // the loop fails over to the mmap candidate — the failover attempt MUST carry use_mmap.
+        var (availability, liveness) = OnlineMocks();
+        var context = BuildContext("/api/chat", """{ "model": "engram-fail", "prompt": "hi" }""");
+        context.Response.Body = new MemoryStream();
+
+        var sentUrls = new List<string>();
+        var failoverBody = new string[1];
+        var forwarder = new Mock<IHttpForwarder>();
+        WireForwarder(forwarder,
+        [
+            (ctx, url) => Uncommitted(ctx, url), // attempt 1: Local (RAM primary) fails uncommitted
+            (ctx, url) =>
+            {
+                var stream = (MemoryStream)ctx.Request.Body;
+                stream.Position = 0;
+                failoverBody[0] = new StreamReader(stream).ReadToEnd();
+                return Ok(ctx, url);             // attempt 2: Remote (mmap) serves 200
+            }
+        ], sentUrls);
+
+        // Decision = Local (RAM) → candidates [Local, Remote]; Remote carries the mmap flag.
+        var sut = BuildFailoverSut(Estimator(), DecisionFor(RoutingTarget.Local), availability, liveness,
+            TwoTargetOptions(), forwarder, new TargetFailureStreakService(),
+            recommendations: StoreWith(UseMmapMatrix(("engram-fail", "Remote", true))));
+        await sut.InvokeAsync(context);
+
+        Assert.Equal(new[] { FailoverLocalUrl, FailoverRemoteUrl }, sentUrls);
+        Assert.NotNull(failoverBody[0]);
+        using (var doc = JsonDocument.Parse(failoverBody[0]!))
+        {
+            Assert.True(doc.RootElement.GetProperty("options").GetProperty("use_mmap").GetBoolean());
+        }
+    }
+
+    [Fact]
+    public async Task Dispatch_Failover_MmapPrimaryToRamFailover_FailoverAttemptStaysClean()
+    {
+        // AC 6 (no needless forcing): the decided mmap primary fails uncommitted and the loop
+        // fails over to the RAM candidate — the RAM failover attempt must NOT carry use_mmap
+        // (clean body), even though the primary's attempt was injected.
+        var (availability, liveness) = OnlineMocks();
+        var context = BuildContext("/api/chat", """{ "model": "engram-fail", "prompt": "hi" }""");
+        context.Response.Body = new MemoryStream();
+
+        var sentUrls = new List<string>();
+        var primaryBody = new string[1];
+        var failoverBody = new string[1];
+        var forwarder = new Mock<IHttpForwarder>();
+        WireForwarder(forwarder,
+        [
+            (ctx, url) =>
+            {
+                var stream = (MemoryStream)ctx.Request.Body;
+                stream.Position = 0;
+                primaryBody[0] = new StreamReader(stream).ReadToEnd();
+                return Uncommitted(ctx, url);    // attempt 1: Remote (mmap primary) fails uncommitted
+            },
+            (ctx, url) =>
+            {
+                var stream = (MemoryStream)ctx.Request.Body;
+                stream.Position = 0;
+                failoverBody[0] = new StreamReader(stream).ReadToEnd();
+                return Ok(ctx, url);             // attempt 2: Local (RAM) serves 200
+            }
+        ], sentUrls);
+
+        // Decision = Remote (mmap) → candidates [Remote, Local]; Local carries NO mmap flag.
+        var sut = BuildFailoverSut(Estimator(), DecisionFor(RoutingTarget.Remote), availability, liveness,
+            TwoTargetOptions(), forwarder, new TargetFailureStreakService(),
+            recommendations: StoreWith(UseMmapMatrix(("engram-fail", "Remote", true))));
+        await sut.InvokeAsync(context);
+
+        Assert.Equal(new[] { FailoverRemoteUrl, FailoverLocalUrl }, sentUrls);
+        // The mmap primary attempt WAS injected …
+        Assert.NotNull(primaryBody[0]);
+        using (var doc = JsonDocument.Parse(primaryBody[0]!))
+        {
+            Assert.True(doc.RootElement.GetProperty("options").GetProperty("use_mmap").GetBoolean());
+        }
+
+        // … while the RAM failover attempt stays clean (no use_mmap key).
+        Assert.NotNull(failoverBody[0]);
+        using (var doc = JsonDocument.Parse(failoverBody[0]!))
+        {
+            var root = doc.RootElement;
+            Assert.False(root.TryGetProperty("options", out var options) && options.TryGetProperty("use_mmap", out _));
         }
     }
 }

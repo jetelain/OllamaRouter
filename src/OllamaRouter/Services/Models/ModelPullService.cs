@@ -109,18 +109,19 @@ public sealed class ModelPullService : IModelPullService
         OllamaTargetOptions target,
         int? aliasContext,
         string? alias,
+        bool? useMmap = null,
         [EnumeratorCancellation] CancellationToken cancellationToken = default)
     {
         var name = target.Name!;
         var url = target.Url!.TrimEnd('/');
         var stopwatch = Stopwatch.StartNew();
-        yield return new OllamaRouterModelPullEvent("started", Target: name, Model: model);
+        yield return new OllamaRouterModelPullEvent("started", Target: name, Model: model, UseMmap: useMmap);
 
         // 1. Presence short-circuit (the 30 s single-flight catalog cache): re-runs skip the
         //    daemon pull entirely; a stale cache just costs one daemon no-op pull.
         if (await IsModelPresentAsync(url, model, cancellationToken).ConfigureAwait(false))
         {
-            yield return new OllamaRouterModelPullEvent("present", Target: name, Model: model);
+            yield return new OllamaRouterModelPullEvent("present", Target: name, Model: model, UseMmap: useMmap);
         }
         else
         {
@@ -185,7 +186,7 @@ public sealed class ModelPullService : IModelPullService
             if (daemonFailed)
             {
                 yield return new OllamaRouterModelPullEvent(
-                    "error", Target: name, Model: model, Stage: "pull", Error: pullError);
+                    "error", Target: name, Model: model, Stage: "pull", Error: pullError, UseMmap: useMmap);
                 yield break;
             }
         }
@@ -196,28 +197,28 @@ public sealed class ModelPullService : IModelPullService
         //    daemon call.
         if (aliasContext is { } context && alias is not null)
         {
-            yield return new OllamaRouterModelPullEvent("alias_started", Target: name, Alias: alias, Context: context);
+            yield return new OllamaRouterModelPullEvent("alias_started", Target: name, Alias: alias, Context: context, UseMmap: useMmap);
             if (await IsModelPresentAsync(url, alias, cancellationToken).ConfigureAwait(false))
             {
                 _logger.LogInformation("Alias {Alias} already present on target {Target}; skipping /api/create.", alias, name);
             }
             else
             {
-                var aliasError = await CreateAliasAsync(url, name, model, alias, context, cancellationToken).ConfigureAwait(false);
+                var aliasError = await CreateAliasAsync(url, name, model, alias, context, useMmap, cancellationToken).ConfigureAwait(false);
                 if (aliasError is not null)
                 {
                     yield return new OllamaRouterModelPullEvent(
-                        "error", Target: name, Model: model, Stage: "alias", Error: aliasError);
+                        "error", Target: name, Model: model, Stage: "alias", Error: aliasError, UseMmap: useMmap);
                     yield break;
                 }
             }
 
-            yield return new OllamaRouterModelPullEvent("alias_created", Target: name, Alias: alias, Context: context);
+            yield return new OllamaRouterModelPullEvent("alias_created", Target: name, Alias: alias, Context: context, UseMmap: useMmap);
         }
 
         stopwatch.Stop();
         yield return new OllamaRouterModelPullEvent(
-            "success", Target: name, Model: model, Alias: alias, DurationMs: stopwatch.ElapsedMilliseconds);
+            "success", Target: name, Model: model, Alias: alias, DurationMs: stopwatch.ElapsedMilliseconds, UseMmap: useMmap);
 
         // 3. Best-effort catalog refresh so the cartography matrix shows the model + alias
         //    immediately (failure logged, NEVER fails the install).
@@ -348,14 +349,16 @@ public sealed class ModelPullService : IModelPullService
     }
 
     private async Task<string?> CreateAliasAsync(
-        string url, string targetName, string model, string alias, int context, CancellationToken cancellationToken)
+        string url, string targetName, string model, string alias, int context, bool? useMmap, CancellationToken cancellationToken)
     {
         using var aliasCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
         aliasCts.CancelAfter(AliasCreateBudget);
         try
         {
+            // Task #184: pin use_mmap in the alias Modelfile when requested (null when false/
+            // absent → byte-identical create body for non-mmap alias creates).
             var body = JsonSerializer.SerializeToUtf8Bytes(
-                new OllamaDaemonCreateRequest(alias, model, new OllamaDaemonCreateParameters(context), false),
+                new OllamaDaemonCreateRequest(alias, model, new OllamaDaemonCreateParameters(context, useMmap == true ? true : null), false),
                 OllamaRouterJsonSerializerContext.Default.OllamaDaemonCreateRequest);
             using var response = await _httpClient
                 .PostAsync(new Uri(new Uri(url), "api/create"), new ByteArrayContent(body), aliasCts.Token)

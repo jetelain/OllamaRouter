@@ -62,7 +62,7 @@ public class TargetExecutionTrackerTests : IDisposable
         public Task<JsonObject?> GetShowAsync(string? baseUrl, string modelName, CancellationToken cancellationToken = default) => Task.FromResult<JsonObject?>(null);
         public Task<IReadOnlyList<string>> GetRunningModelNamesAsync(string? baseUrl, CancellationToken cancellationToken = default) => Task.FromResult<IReadOnlyList<string>>([]);
         public Task<bool> UnloadModelAsync(string? baseUrl, string modelName, CancellationToken cancellationToken = default) => Task.FromResult(false);
-        public Task<PreloadOutcome> PreloadModelAsync(string? baseUrl, string modelName, int keepAliveSeconds, int? numCtx, CancellationToken cancellationToken = default)
+        public Task<PreloadOutcome> PreloadModelAsync(string? baseUrl, string modelName, int keepAliveSeconds, int? numCtx, bool? useMmap = null, CancellationToken cancellationToken = default)
             => Task.FromResult(new PreloadOutcome(false, "not supported by test double"));
         public Task<ModelDeleteOutcome> DeleteModelAsync(string? baseUrl, string modelName, CancellationToken cancellationToken = default)
             => Task.FromResult(new ModelDeleteOutcome(false, "not supported by test double"));

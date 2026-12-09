@@ -113,7 +113,7 @@ public class RouterModelPreloadTests
         if (scriptLoad)
         {
             catalog
-                .Setup(c => c.PreloadModelAsync(It.IsAny<string?>(), It.IsAny<string>(), It.IsAny<int>(), It.IsAny<int?>(), It.IsAny<CancellationToken>()))
+                .Setup(c => c.PreloadModelAsync(It.IsAny<string?>(), It.IsAny<string>(), It.IsAny<int>(), It.IsAny<int?>(), It.IsAny<bool?>(), It.IsAny<CancellationToken>()))
                 .ReturnsAsync(new PreloadOutcome(true));
             catalog
                 .Setup(c => c.GetRunningModelNamesAsync(It.IsAny<string?>(), It.IsAny<CancellationToken>()))
@@ -214,7 +214,7 @@ public class RouterModelPreloadTests
     {
         await using var harness = await CreateTestAppAsync(TwoTargetOptions(), BothTargetsHost(), scriptLoad: false);
         harness.Catalog
-            .Setup(c => c.PreloadModelAsync(It.IsAny<string?>(), It.IsAny<string>(), It.IsAny<int>(), It.IsAny<int?>(), It.IsAny<CancellationToken>()))
+            .Setup(c => c.PreloadModelAsync(It.IsAny<string?>(), It.IsAny<string>(), It.IsAny<int>(), It.IsAny<int?>(), It.IsAny<bool?>(), It.IsAny<CancellationToken>()))
             .ReturnsAsync(new PreloadOutcome(false, "http 503"));
         harness.Catalog
             .Setup(c => c.GetRunningModelNamesAsync(It.IsAny<string?>(), It.IsAny<CancellationToken>()))

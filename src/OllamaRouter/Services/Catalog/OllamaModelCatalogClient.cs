@@ -249,7 +249,7 @@ public sealed class OllamaModelCatalogClient(HttpClient httpClient, IHttpClientF
         }
     }
 
-    public async Task<PreloadOutcome> PreloadModelAsync(string? baseUrl, string modelName, int keepAliveSeconds, int? numCtx, CancellationToken cancellationToken = default)
+    public async Task<PreloadOutcome> PreloadModelAsync(string? baseUrl, string modelName, int keepAliveSeconds, int? numCtx, bool? useMmap = null, CancellationToken cancellationToken = default)
     {
         if (string.IsNullOrWhiteSpace(baseUrl) || string.IsNullOrWhiteSpace(modelName))
         {
@@ -268,10 +268,23 @@ public sealed class OllamaModelCatalogClient(HttpClient httpClient, IHttpClientF
 
             // Pin the context size only when requested (a positive num_ctx): when absent the
             // daemon keeps its Modelfile default — preloading with a forced reallocation to
-            // the same size would waste a full KV refill on a resident model.
+            // the same size would waste a full KV refill on a resident model. Task #184: the
+            // options object is ALSO built when the mmap flag is true (use_mmap alone must
+            // reach the wire; num_ctx stays omitted unless positive — #187 behavior preserved).
+            var options = new JsonObject();
             if (numCtx is { } value and > 0)
             {
-                payload["options"] = new JsonObject { ["num_ctx"] = value };
+                options["num_ctx"] = value;
+            }
+
+            if (useMmap == true)
+            {
+                options["use_mmap"] = true;
+            }
+
+            if (options.Count > 0)
+            {
+                payload["options"] = options;
             }
 
             using var content = new StringContent(payload.ToJsonString(), Encoding.UTF8, "application/json");

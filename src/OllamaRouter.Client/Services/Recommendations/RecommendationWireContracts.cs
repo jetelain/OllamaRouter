@@ -11,6 +11,11 @@ namespace OllamaRouter.Services.Recommendations;
 /// Setup Wizard's Step 5 creates exactly this alias on the target and reports it back, so
 /// external consumers (e.g. NightCodeForge) can address the recommended model per node.
 /// The field is omitted from the JSON when null (legacy payloads deserialize to null).
+/// <see cref="UseMmap"/> (task #184) carries the ceiling benchmark row's <c>use_mmap</c>
+/// latch for this (model, node) pair: true when the node's ONLY viable configuration of the
+/// model runs with mmap-offloaded weights (SSD engram offloading) — the runtime injection
+/// seam (routing middleware / preload) reads it per node. Omitted when false (legacy
+/// payloads deserialize to the default false).
 /// </summary>
 public sealed record NodeRoleProfile(
     [property: JsonPropertyName("target")] string Target,
@@ -18,7 +23,8 @@ public sealed record NodeRoleProfile(
     [property: JsonPropertyName("baselineContext")] int? BaselineContext,
     [property: JsonPropertyName("tokensPerSecond")] double TokensPerSecond,
     [property: JsonPropertyName("vramMB")] int? VramMB,
-    [property: JsonPropertyName("alias")][property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] string? Alias = null);
+    [property: JsonPropertyName("alias")][property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] string? Alias = null,
+    [property: JsonPropertyName("useMmap")][property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)] bool UseMmap = false);
 
 /// <summary>
 /// One role's recommended assignment (task #66): the winning NATIVE model name (never an
@@ -29,6 +35,10 @@ public sealed record NodeRoleProfile(
 /// <c>BaselineContext ?? ContextCeiling</c> across <see cref="Nodes"/>), so addressing
 /// <c>roles[alias]</c> at the role level always points at an alias that exists on at least
 /// one target; null (JSON-omitted) when the name cannot be computed.
+/// <see cref="UseMmap"/> (task #184) is the flag of the node SUPPLYING the role alias
+/// context (first in fleet order among ties) — it keeps the alias↔flag pairing consistent;
+/// the per-node <see cref="NodeRoleProfile.UseMmap"/> values remain authoritative at
+/// runtime (the middleware reads per node). Omitted when false.
 /// </summary>
 public sealed record RoleRecommendation(
     [property: JsonPropertyName("role")] string Role,
@@ -36,7 +46,8 @@ public sealed record RoleRecommendation(
     [property: JsonPropertyName("recommendedContextWindow")] int RecommendedContextWindow,
     [property: JsonPropertyName("description")] string Description,
     [property: JsonPropertyName("nodes")] IReadOnlyList<NodeRoleProfile> Nodes,
-    [property: JsonPropertyName("alias")][property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] string? Alias = null);
+    [property: JsonPropertyName("alias")][property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] string? Alias = null,
+    [property: JsonPropertyName("useMmap")][property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)] bool UseMmap = false);
 
 /// <summary>
 /// The per-node profiles for one native model across all roles it won (task #66; union

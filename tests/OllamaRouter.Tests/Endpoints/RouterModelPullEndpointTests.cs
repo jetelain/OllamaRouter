@@ -292,7 +292,7 @@ public class RouterModelPullEndpointTests
         return new Harness(app, new HttpClient { BaseAddress = new Uri(app.Urls.First()) }, daemon, catalogCache, liveness);
     }
 
-    private static StringContent PullBody(object model, object? target = null, object? aliasContext = null)
+    private static StringContent PullBody(object model, object? target = null, object? aliasContext = null, bool? useMmap = null)
     {
         var payload = new Dictionary<string, object?> { ["model"] = model };
         if (target is not null)
@@ -303,6 +303,11 @@ public class RouterModelPullEndpointTests
         if (aliasContext is not null)
         {
             payload["aliasContext"] = aliasContext;
+        }
+
+        if (useMmap is not null)
+        {
+            payload["useMmap"] = useMmap;
         }
 
         return new StringContent(JsonSerializer.Serialize(payload), Encoding.UTF8, "application/json");
@@ -353,6 +358,95 @@ public class RouterModelPullEndpointTests
         Assert.Null(harness.Daemon.PullRequestBody);
         var body = (JsonObject)JsonNode.Parse(await response.Content.ReadAsStringAsync())!;
         Assert.Contains("aliasContext", body["error"]!.GetValue<string>());
+    }
+
+    // ------------------------------------------------------------------
+    //  Task #184: useMmap (SSD engram offloading) — 400 guard + create-body wire
+    // ------------------------------------------------------------------
+
+    [Fact]
+    public async Task Pull_UseMmapWithoutAliasContext_Returns400WithActionableMessage()
+    {
+        // AC 2: use_mmap is persisted in the ALIAS Modelfile — without aliasContext there is
+        // nothing to persist it on → 400 BEFORE any stream starts (the daemon is never called).
+        await using var harness = await CreateTestAppAsync(OllamaOptions());
+
+        var response = await harness.Client.PostAsync("/api/router/models/pull", PullBody(Model, useMmap: true));
+
+        Assert.Equal(HttpStatusCode.BadRequest, response.StatusCode);
+        Assert.Null(harness.Daemon.PullRequestBody);
+        Assert.Null(harness.Daemon.CreateRequestBody);
+        var body = (JsonObject)JsonNode.Parse(await response.Content.ReadAsStringAsync())!;
+        var error = body["error"]!.GetValue<string>();
+        Assert.Contains("useMmap", error);
+        Assert.Contains("aliasContext", error);
+    }
+
+    [Fact]
+    public async Task Pull_UseMmapWithAliasContext_CreateBodyCarriesUseMmap_EventsEchoIt()
+    {
+        // AC 2: with aliasContext the daemon /api/create body carries
+        // parameters:{num_ctx, use_mmap:true} and every service-synthesized event echoes
+        // useMmap (daemon progress lines keep it null).
+        await using var harness = await CreateTestAppAsync(OllamaOptions());
+
+        var response = await harness.Client.PostAsync(
+            "/api/router/models/pull", PullBody(Model, aliasContext: 8192, useMmap: true));
+
+        Assert.Equal(HttpStatusCode.OK, response.StatusCode);
+        var lines = await ReadNdjsonAsync(response);
+
+        // The service-synthesized events echo the flag; the daemon progress line does not.
+        foreach (var line in lines.Where(l => l["event"]!.GetValue<string>() != "progress"))
+        {
+            Assert.True(line["useMmap"]!.GetValue<bool>());
+        }
+
+        var createRequest = (JsonObject)JsonNode.Parse(harness.Daemon.CreateRequestBody!)!;
+        Assert.Equal("llama3.2:13b-q4_K_M-8k", createRequest["name"]!.GetValue<string>());
+        Assert.Equal(Model, createRequest["from"]!.GetValue<string>());
+        var parameters = (JsonObject)createRequest["parameters"]!;
+        Assert.Equal(8192, parameters["num_ctx"]!.GetValue<int>());
+        Assert.True(parameters["use_mmap"]!.GetValue<bool>());
+        Assert.False((bool)createRequest["stream"]!);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(null)]
+    public async Task Pull_UseMmapFalseOrAbsent_CreateBodyOmitsUseMmap_ByteIdenticalToToday(bool? useMmap)
+    {
+        // AC 2 (mixed-version): useMmap false/absent → the daemon create body omits use_mmap
+        // entirely (WhenWritingNull) — byte-identical to the pre-#184 wire shape. The service
+        // events echo the RECEIVED flag (false → "useMmap":false; absent → key omitted).
+        await using var harness = await CreateTestAppAsync(OllamaOptions());
+
+        var response = await harness.Client.PostAsync(
+            "/api/router/models/pull", PullBody(Model, aliasContext: 8192, useMmap: useMmap));
+
+        Assert.Equal(HttpStatusCode.OK, response.StatusCode);
+        var lines = await ReadNdjsonAsync(response);
+        foreach (var line in lines)
+        {
+            if (line["event"]!.GetValue<string>() == "progress")
+            {
+                Assert.False(line.ContainsKey("useMmap")); // daemon-sourced lines keep it null
+            }
+            else if (useMmap is null)
+            {
+                Assert.False(line.ContainsKey("useMmap")); // absent flag → no echo key
+            }
+            else
+            {
+                Assert.False(line["useMmap"]!.GetValue<bool>()); // false flag → echoed false, never true
+            }
+        }
+
+        var createRequest = (JsonObject)JsonNode.Parse(harness.Daemon.CreateRequestBody!)!;
+        var parameters = (JsonObject)createRequest["parameters"]!;
+        Assert.Equal(8192, parameters["num_ctx"]!.GetValue<int>());
+        Assert.False(parameters.ContainsKey("use_mmap"));
+        Assert.Equal("""{"num_ctx":8192}""", parameters.ToJsonString()); // exact legacy shape
     }
 
     [Fact]

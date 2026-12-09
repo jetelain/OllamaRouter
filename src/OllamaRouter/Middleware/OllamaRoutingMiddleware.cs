@@ -1601,8 +1601,11 @@ public sealed class OllamaRoutingMiddleware(
         }
 
         var isCloud = target == RoutingTarget.Cloud;
-        var cloudAvailable = (isCloud || IsCloudOverflowAvailable(
-            OllamaRequestParser.ParseCompletionRequest(body).ModelName ?? string.Empty))
+        // Task #184: ONE model-name parse hoisted at the dispatch-loop top — shared by the
+        // cloud-availability check, the cloud relay body rewrite and the per-candidate mmap
+        // resolution (all read the PRE-swap body; every fleet candidate precedes the cloud tail).
+        var loopModelName = OllamaRequestParser.ParseCompletionRequest(body).ModelName;
+        var cloudAvailable = (isCloud || IsCloudOverflowAvailable(loopModelName ?? string.Empty))
             // A location scope that excludes Cloud never takes the terminal Cloud relay step:
             // exhausting the in-scope candidates produces the existing terminal 503 instead.
             && (allowedLocations is null || allowedLocations.Contains(TargetLocation.Cloud));
@@ -1673,9 +1676,14 @@ public sealed class OllamaRoutingMiddleware(
 
         // Buffer the (possibly dynamically-sized) body as a seekable stream; it is rewound to
         // position 0 before each attempt. The cloud-rewritten bytes replace it only when the
-        // terminal Cloud step begins (binding §6).
+        // terminal Cloud step begins (binding §6). Task #184 (SSD engram offloading): the
+        // per-candidate mmap variant (options.use_mmap = true injected through the shared
+        // transformer) is computed lazily ONCE per loop; the original bytes stay untouched so
+        // every non-mmap attempt remains byte-for-byte identical.
         var bodyBytes = Encoding.UTF8.GetBytes(body);
         var bodyStream = new MemoryStream(bodyBytes);
+        byte[]? mmapBodyBytes = null;
+        Stream? mmapBodyStream = null;
         context.Request.Body = bodyStream;
         context.Request.ContentLength = bodyStream.Length;
         bodyStream.Position = 0;
@@ -1688,7 +1696,7 @@ public sealed class OllamaRoutingMiddleware(
             {
                 // Cloud terminal step: swap in the cloud-rewritten body (per-model CloudModel
                 // precedence over CloudOverflow.DefaultModel) and never restore it afterwards.
-                var requestedModel = OllamaRequestParser.ParseCompletionRequest(body).ModelName ?? string.Empty;
+                var requestedModel = loopModelName ?? string.Empty;
                 var cloudModel = CloudRelayResolver.ResolveCloudModel(options.CurrentValue, requestedModel);
                 if (!string.IsNullOrEmpty(cloudModel))
                 {
@@ -1701,10 +1709,51 @@ public sealed class OllamaRoutingMiddleware(
                 cloudBodySwapped = true;
             }
 
-            if (bodyStream.CanSeek)
+            // Task #184 (SSD engram offloading): PER-CANDIDATE mmap resolution — the
+            // recommendation store reports whether this (target, model) pair's only viable
+            // configuration runs with mmap-offloaded weights (SSD engram); the injection then
+            // rides THIS candidate's attempt only (YARP: per-attempt body stream; converter:
+            // requestOptions option). This closes both failover gaps: a RAM-primary →
+            // mmap-failover attempt still gets use_mmap (the exact OOM this prevents), and an
+            // mmap-primary → RAM-failover attempt is NOT needlessly forced to mmap. Excluded:
+            // the isCloud loop, the Cloud relay entries and the post-rewrite cloud tail (cloud
+            // models are never in the recommendation matrix). Fail-open: no store / no profile /
+            // no matching node → false (the body stays byte-for-byte untouched).
+            var candidateRequiresMmap = !isCloud
+                && candidate != RoutingTarget.Cloud
+                && !cloudBodySwapped
+                && targetOptions.Type == TargetType.Ollama
+                && !string.IsNullOrWhiteSpace(targetOptions.Name)
+                && _recommendations is not null
+                && _recommendations.TryGetNodeUseMmap(targetOptions.Name, loopModelName ?? string.Empty);
+
+            Stream attemptStream;
+            if (candidateRequiresMmap)
             {
-                bodyStream.Position = 0; // rewind before every attempt (acceptance criterion).
+                // Lazily compute the mmap body variant ONCE per loop (the pre-loop `body` string
+                // stays UNTOUCHED — sizing-derived num_ctx and every other property survive;
+                // an unparseable body is returned unchanged by ApplyOptionFlags: tolerant,
+                // never blocks).
+                mmapBodyBytes ??= Encoding.UTF8.GetBytes(
+                    DynamicContextPayloadTransformer.ApplyOptionFlags(body, injectedNumCtx: null, useMmap: true).NewBody);
+                mmapBodyStream ??= new MemoryStream(mmapBodyBytes);
+                attemptStream = mmapBodyStream;
             }
+            else
+            {
+                attemptStream = bodyStream;
+            }
+
+            if (attemptStream.CanSeek)
+            {
+                attemptStream.Position = 0; // rewind before every attempt (acceptance criterion).
+            }
+
+            // Re-assign the request body per attempt (the cloud-swap block already re-assigns
+            // mid-loop, so this is the established pattern; the rewind above becomes a no-op
+            // on the fresh per-attempt streams).
+            context.Request.Body = attemptStream;
+            context.Request.ContentLength = attemptStream.Length;
 
             // Protocol-eligibility gate (task #61): a candidate that CANNOT serve this
             // request's protocol family is skipped WITHOUT streak or liveness side effects —
@@ -1762,7 +1811,7 @@ public sealed class OllamaRoutingMiddleware(
             }
 
             var outcome = useConverter
-                ? await TryConverterDispatchAsync(context, bodyBytes, protocol, targetOptions, context.RequestAborted)
+                ? await TryConverterDispatchAsync(context, bodyBytes, protocol, targetOptions, context.RequestAborted, candidateRequiresMmap)
                 : await TryYarpDispatchAsync(context, targetOptions);
 
             if (outcome == ConverterOutcome.FallbackToYarp)
@@ -2076,7 +2125,7 @@ public sealed class OllamaRoutingMiddleware(
     //      failure before the first byte ⇒ uncommitted (rewind/strike/failover); failure
     //      after the first byte ⇒ terminal + IForwarderErrorFeature.Exception; client abort
     //      ⇒ terminal, never retry, never streak.
-    private async Task<ConverterOutcome> TryConverterDispatchAsync(HttpContext context, byte[] bodyBytes, RequestProtocol protocol, OllamaTargetOptions targetOptions, CancellationToken ct)
+    private async Task<ConverterOutcome> TryConverterDispatchAsync(HttpContext context, byte[] bodyBytes, RequestProtocol protocol, OllamaTargetOptions targetOptions, CancellationToken ct, bool useMmap)
     {
         IChatRequestConverter parser = protocol == RequestProtocol.OllamaChat ? _ollamaRequestParser! : _openAiRequestParser!;
         if (parser is null || _targetChatClientProvider is null)
@@ -2128,6 +2177,19 @@ public sealed class OllamaRoutingMiddleware(
             modelName = string.Empty;
         }
         requestOptions.ModelId = modelName;
+
+        // Task #184 (SSD engram offloading): the converter-path injection seam — a BOXED bool
+        // true (NEVER a JsonElement: OllamaSharp 5.5.2's native option mapper casts (bool?)v
+        // on the raw AdditionalProperties value, so a JsonElement would throw). The request
+        // parsers store JsonElements for client-sent options; this overwrites any client-sent
+        // use_mmap with the authoritative boxed value. BuildNarrowedOptions copies exactly
+        // this one key through the narrowing; OllamaSharp then emits options.use_mmap on the
+        // outgoing /api/chat wire body.
+        if (useMmap)
+        {
+            requestOptions.AdditionalProperties ??= new AdditionalPropertiesDictionary();
+            requestOptions.AdditionalProperties["use_mmap"] = true;
+        }
 
         // Content type BEFORE the first byte (the terminal error path may still set the status
         // while uncommitted — headers are not yet flushed). A non-streaming OpenAI-family
