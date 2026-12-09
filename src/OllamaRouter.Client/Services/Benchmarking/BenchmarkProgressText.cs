@@ -71,11 +71,16 @@ public static class BenchmarkProgressText
     /// <summary>
     /// The pinned message of the <c>benchmarking</c> phase: the model, the rung context and
     /// the 1-based model/rung indices (e.g. <c>"Benchmarking qwen3:8b @ 32768 ctx (model
-    /// 2/5, rung 1/3)"</c>).
+    /// 2/5, rung 1/3)"</c>). When <paramref name="useMmap"/> is true (task #183, SSD Engram
+    /// offloading — the rung runs with <c>options.use_mmap = true</c>) a <c>" (mmap)"</c>
+    /// suffix is appended directly after the ctx token; the default-false output is
+    /// byte-identical to the pre-task-#183 string.
     /// </summary>
     public static string BenchmarkingMessage(
-        string model, int numCtx, int candidateIndex, int candidateCount, int rungIndex, int rungCount)
-        => $"Benchmarking {model} @ {numCtx} ctx (model {candidateIndex + 1}/{candidateCount}, rung {rungIndex + 1}/{rungCount})";
+        string model, int numCtx, int candidateIndex, int candidateCount, int rungIndex, int rungCount,
+        bool useMmap = false)
+        => $"Benchmarking {model} @ {numCtx} ctx{(useMmap ? " (mmap)" : "")} " +
+           $"(model {candidateIndex + 1}/{candidateCount}, rung {rungIndex + 1}/{rungCount})";
 
     /// <summary>The pinned message of the <c>persisting</c> phase.</summary>
     public static string PersistingMessage() => "Persisting results…";

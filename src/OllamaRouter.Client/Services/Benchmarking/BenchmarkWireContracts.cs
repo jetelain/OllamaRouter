@@ -85,6 +85,14 @@ public sealed class BenchmarkPhaseJsonConverter : JsonConverter<BenchmarkPhase>
 /// One measured (candidate × context) benchmark row. <see cref="Reason"/> is null for
 /// measured rows and one of <c>"below-threshold"</c>, <c>"oom"</c>, <c>"sizing-pruned"</c>
 /// or <c>"error:..."</c> for non-measured / non-viable rows.
+/// <para>
+/// <see cref="UseMmap"/> (task #183, SSD Engram offloading) is <c>true</c> when the rung was
+/// measured with <c>options.use_mmap = true</c> (sizing-required, latched-after-OOM, or
+/// mmap-retry row). It is a TRAILING optional wire field with
+/// <see cref="JsonIgnoreCondition.WhenWritingDefault"/>: omitted from the JSON when false,
+/// so old persisted <c>benchmarks.json</c> files and older clients are unaffected in both
+/// directions.
+/// </para>
 /// </summary>
 public sealed record BenchmarkContextResult(
     [property: JsonPropertyName("model")] string Model,
@@ -95,7 +103,10 @@ public sealed record BenchmarkContextResult(
     [property: JsonPropertyName("decodeTokensPerSecond")] double DecodeTokensPerSecond,
     [property: JsonPropertyName("prefillTokensPerSecond")] double PrefillTokensPerSecond,
     [property: JsonPropertyName("viable")] bool Viable,
-    [property: JsonPropertyName("reason")] string? Reason);
+    [property: JsonPropertyName("reason")] string? Reason,
+    [property: JsonPropertyName("useMmap")]
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)]
+    bool UseMmap = false);
 
 /// <summary>
 /// The live in-flight progress of ONE Running benchmark target (task #174, in-memory only —

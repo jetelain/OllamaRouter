@@ -33,9 +33,12 @@ public sealed class MicroBenchmarkRunnerTests : IDisposable
 
     /// <summary>
     /// Records every request (method, absolute path, body) and answers /api/generate from a
-    /// first-in-first-out queue of response bodies — STRICT 1:1 with the measurement
-    /// generates (task #167: no warmup generates exist and cold-start evictions never reach
-    /// this handler; they ride the Moq'd catalog client). /api/pull answers from a FIFO queue
+    /// first-in-first-out queue of response bodies — STRICT 1:1 with the generates a rung
+    /// issues (task #167 standard rungs: exactly one measured generate and no warmup; task
+    /// #183 mmap rungs: one unmeasured warmup + one measured generate — the queue is consumed
+    /// by BOTH). Cold-start evictions never reach this handler; they ride the Moq'd catalog
+    /// client. Task #183 adds a FIFO queue of exceptions to THROW on /api/generate (the
+    /// deterministic daemon-crash seam). /api/pull answers from a FIFO queue
     /// of scriptable NDJSON bodies (task #174; the default — nothing enqueued — is the
     /// single-line {"status":"success"} response, which IS valid one-line NDJSON), and an
     /// optional mid-stream gate can stall a pull after a configurable number of lines so
@@ -51,6 +54,12 @@ public sealed class MicroBenchmarkRunnerTests : IDisposable
         private readonly object _requestsLock = new();
         public List<Request> Requests { get; } = new();
         private readonly Queue<string> _generateResponses = new();
+
+        /// <summary>Task #183: scriptable /api/generate daemon-crash exceptions (FIFO). Each
+        /// queued exception is thrown from the NEXT /api/generate call BEFORE gate pickup and
+        /// response dequeue — the runner's generic catch turns it into
+        /// <c>error:exception:{Type}:{Message}</c> (the detectable crash-retry shape).</summary>
+        private readonly Queue<Exception> _generateExceptions = new();
 
         /// <summary>Task #174: scriptable NDJSON /api/pull bodies (FIFO; default single-line
         /// success). <paramref name="LinesBeforeGate"/> (0-based count; null = no stall): when
@@ -128,6 +137,16 @@ public sealed class MicroBenchmarkRunnerTests : IDisposable
 
         public void EnqueueGenerateResponse(string body) => _generateResponses.Enqueue(body);
 
+        /// <summary>Task #183: queues an exception to THROW on the next /api/generate call
+        /// (deterministic daemon-crash simulation; no sleeps involved).</summary>
+        public void EnqueueGenerateException(Exception ex)
+        {
+            lock (_generateExceptions)
+            {
+                _generateExceptions.Enqueue(ex);
+            }
+        }
+
         /// <summary>Task #174: enqueues a scriptable NDJSON /api/pull response (newline-
         /// separated lines; the default single-line success body is the pre-#174 daemon
         /// behavior).</summary>
@@ -179,6 +198,16 @@ public sealed class MicroBenchmarkRunnerTests : IDisposable
 
             if (absolutePath == "/api/generate")
             {
+                // Task #183: a queued daemon-crash exception takes precedence — thrown BEFORE
+                // gate pickup and response dequeue (the request is already recorded above).
+                lock (_generateExceptions)
+                {
+                    if (_generateExceptions.Count > 0)
+                    {
+                        throw _generateExceptions.Dequeue();
+                    }
+                }
+
                 // Task #174: one-shot generate gates — the call picks up (dequeues) the oldest
                 // pending gate and blocks on it until released.
                 TaskCompletionSource? gate;
@@ -473,6 +502,20 @@ public sealed class MicroBenchmarkRunnerTests : IDisposable
             unified ? SystemRamType.AppleUnified : SystemRamType.Ddr5,
             [], fastMB, 0);
 
+    /// <summary>
+    /// Task #183 fixture: the single-candidate curated catalog
+    /// (jetelain/Qwen4-35B-A3B:q8 — MmapOffloadableWeightsMB 20,760) with a compact ladder
+    /// (default [16 384, 32 768]) so the mmap / OOM-recovery facts keep their generate and
+    /// eviction queues small. The /api/pull request issued because the tags fixture lists
+    /// only TestModel.Name is harmless (default single-line success; the assertions scope to
+    /// /api/generate and the Moq eviction list).
+    /// </summary>
+    private static CandidateModelCatalogOptions Qwen4Q8MmapCatalog(IReadOnlyList<int>? ladder = null) => new()
+    {
+        Models = [CandidateModelCatalogOptions.DefaultModels.Single(m => m.Name == "jetelain/Qwen4-35B-A3B:q8")],
+        BenchmarkContextLadder = ladder ?? [16_384, 32_768]
+    };
+
     private static string GenerateJson(long evalCount, long evalDurationNs) =>
         new JsonObject
         {
@@ -636,11 +679,18 @@ public sealed class MicroBenchmarkRunnerTests : IDisposable
             (JsonNode.Parse(generates[0].Body) as JsonObject)?["prompt"]?.GetValue<string>(),
             (JsonNode.Parse(generates[1].Body) as JsonObject)?["prompt"]?.GetValue<string>());
 
-        // No request body anywhere carries the removed warmup shape.
+        // Task #183 (M2): the standard path records UseMmap: false on every row.
+        var results = runner.GetAllResults().Single();
+        Assert.Equal(2, results.Results.Count);
+        Assert.All(results.Results, r => Assert.False(r.UseMmap));
+
+        // No request body anywhere carries the removed warmup shape — and (task #183) the
+        // standard path NEVER carries the use_mmap key (byte-identical pre-#183 bodies).
         foreach (var request in _handler.Requests)
         {
             Assert.DoesNotContain("Write a short sentence.", request.Body);
             Assert.DoesNotContain("\"num_predict\":16", request.Body);
+            Assert.DoesNotContain("use_mmap", request.Body);
         }
     }
 
@@ -1427,6 +1477,20 @@ public sealed class MicroBenchmarkRunnerTests : IDisposable
         // All 8 fit on the 96 GB node at the full 256k ladder rung.
         Assert.All(rows, r => Assert.Equal(BenchmarkCandidateFit.Fits, r.Fit));
         Assert.All(rows, r => Assert.Equal(262_144, r.MaxFitsContext));
+
+        // Task #183 (M3): on the 96 GB node every curated model fits STANDARD at its max
+        // surviving rung (262,144) → requiresMmap is false everywhere; the curated
+        // mmap-offloadable anchors pass through for the two Qwen4-35B entries only
+        // (row order: q4 = index 6, q8 = index 7).
+        Assert.All(rows, r => Assert.False(r.RequiresMmap));
+        Assert.Equal(10_987.0, rows[6].MmapOffloadableWeightsMB);
+        Assert.Equal(20_760.0, rows[7].MmapOffloadableWeightsMB);
+        Assert.Null(rows[0].MmapOffloadableWeightsMB);
+        Assert.Null(rows[1].MmapOffloadableWeightsMB);
+        Assert.Null(rows[2].MmapOffloadableWeightsMB);
+        Assert.Null(rows[3].MmapOffloadableWeightsMB);
+        Assert.Null(rows[4].MmapOffloadableWeightsMB);
+        Assert.Null(rows[5].MmapOffloadableWeightsMB);
     }
 
     // ------------------------------------------------------------------
@@ -2131,12 +2195,16 @@ public sealed class MicroBenchmarkRunnerTests : IDisposable
     }
 
     [Fact]
-    public void GetBenchmarkCandidates_CuratedCatalogWithMmapMetadata_EmitsNoNewWireKeys_InClientJsonContext()
+    public void GetBenchmarkCandidates_CuratedCatalogWithMmapMetadata_EmitsPopulatedMmapKeys_InClientJsonContext()
     {
-        // PR 1 byte-stable wire guarantee: on a profile where the curated q8 entry actually
-        // flips to Fits-via-mmap INTERNALLY (60 416 MiB unified: standard 63 338 > limit
-        // 55 582.72, mmap 44 626.0 ≤ limit), the candidate-plan JSON still contains NO new
-        // keys — both fields ride at defaults; population lands in PR 2.
+        // Task #183 (M1 — INVERTS the PR-1 byte-stability guarantee, deliberately): on a
+        // profile where the curated q8 entry flips to Fits-via-mmap INTERNALLY (60 416 MiB
+        // unified: standard 63 338 > limit 55 582.72, mmap 44 626.0 ≤ limit), the candidate
+        // plan now EMITS the populated mmap keys: q8's max surviving rung (262 144) is
+        // mmap-required → requiresMmap: true + mmapOffloadableWeightsMB: 20760; q4 fits
+        // STANDARD at its max (35 422 + 3 072 KV = 38 494 ≤ 55 582.72) →
+        // mmapOffloadableWeightsMB: 10987 but NO requiresMmap key; the other six curated
+        // rows carry neither key (no offloadable Engram weights).
         var runner = CreateRunner(
             Profile(60_416, systemRamMB: 65_536, unified: true),
             new CandidateModelCatalogOptions
@@ -2152,17 +2220,485 @@ public sealed class MicroBenchmarkRunnerTests : IDisposable
         // MaxFitsContext flips automatically with ZERO runner changes.
         Assert.Equal(BenchmarkCandidateFit.Fits, q8.Fit);
         Assert.Equal(262_144, q8.MaxFitsContext);
-        Assert.False(q8.RequiresMmap);
-        Assert.Null(q8.MmapOffloadableWeightsMB);
+        // Task #183: the rung AT the max surviving context requires mmap → the wire flag is true.
+        Assert.True(q8.RequiresMmap);
+        Assert.Equal(20_760.0, q8.MmapOffloadableWeightsMB);
+
+        var q4 = Assert.Single(localTarget.Candidates, c => c.Model == "jetelain/Qwen4-35B-A3B:q4");
+        Assert.False(q4.RequiresMmap);
+        Assert.Equal(10_987.0, q4.MmapOffloadableWeightsMB);
 
         var json = JsonSerializer.Serialize(
             response, OllamaRouter.Client.OllamaRouterClientJsonContext.Default.RouterBenchmarkCandidatesResponse);
         var doc = JsonNode.Parse(json)!;
+        var seen = 0;
         foreach (var candidateNode in doc["targets"]![0]!["candidates"]!.AsArray())
         {
             var candidate = candidateNode!.AsObject();
-            Assert.False(candidate.ContainsKey("requiresMmap"));
-            Assert.False(candidate.ContainsKey("mmapOffloadableWeightsMB"));
+            var name = candidate["model"]!.GetValue<string>();
+            seen++;
+            switch (name)
+            {
+                case "jetelain/Qwen4-35B-A3B:q8":
+                    Assert.True(candidate["requiresMmap"]!.GetValue<bool>());
+                    Assert.Equal(20_760.0, candidate["mmapOffloadableWeightsMB"]!.GetValue<double>());
+                    break;
+                case "jetelain/Qwen4-35B-A3B:q4":
+                    Assert.False(candidate.ContainsKey("requiresMmap"));
+                    Assert.Equal(10_987.0, candidate["mmapOffloadableWeightsMB"]!.GetValue<double>());
+                    break;
+                default:
+                    // The other six curated rows carry NEITHER key (no mmap metadata).
+                    Assert.False(candidate.ContainsKey("requiresMmap"));
+                    Assert.False(candidate.ContainsKey("mmapOffloadableWeightsMB"));
+                    break;
+            }
         }
+
+        Assert.Equal(8, seen);
+    }
+
+    // ------------------------------------------------------------------
+    //  Task #183: SSD Engram offloading — use_mmap rungs, NVMe page-cache
+    //  warmup, bounded reactive OOM recovery & the useMmap wire field
+    // ------------------------------------------------------------------
+
+    [Fact]
+    public async Task MmapRung_WarmupThenMeasured_UseMmapInBothBodies_RowUseMmapTrue()
+    {
+        // Task #183 AC#1: a sizing-required (mmap) rung performs exactly 1 eviction → 1
+        // unmeasured warmup generate (num_predict: 16, use_mmap: true) → 1 measured generate
+        // (num_predict: 64, use_mmap: true); NO eviction between warmup and measurement; the
+        // row records UseMmap: true; the in-flight progress carries the " (mmap)" suffix.
+        // 60,416 MiB unified: q8 standard 63,338 > limit 55,582.72, mmap 44,626.0 ≤ limit
+        // → EVERY rung is Fits + RequiresMmap.
+        var runner = CreateRunner(
+            Profile(60_416, systemRamMB: 65_536, unified: true),
+            Qwen4Q8MmapCatalog(),
+            modelPresent: true);
+
+        // 2 rungs × (warmup + measured). The warmup responses are ignored by the runner;
+        // both measured rows are viable 32 t/s.
+        for (var i = 0; i < 4; i++)
+        {
+            _handler.EnqueueGenerateResponse(GenerateJson(64, 2_000_000_000));
+        }
+
+        // Gate the FIRST generate call (the rung-1 warmup) to observe the live mmap progress.
+        var gate = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        _handler.SetGenerateGate(gate);
+
+        Assert.True(runner.TryStartRun(target: null, roles: null, model: null));
+        try
+        {
+            await WaitUntilAsync(
+                () => runner.GetAllResults().FirstOrDefault() is { } r
+                      && r.Progress is { Phase: BenchmarkPhase.Benchmarking } p
+                      && p.Message!.Contains(" (mmap)"),
+                "the in-flight Benchmarking progress with the (mmap) suffix");
+        }
+        finally
+        {
+            _handler.ReleaseGenerateGate();
+        }
+
+        await WaitUntilRunCompleteAsync(runner);
+
+        var results = runner.GetAllResults().Single();
+        Assert.Equal(BenchmarkRunStatus.Succeeded, results.Status);
+        Assert.Equal(2, results.Results.Count);
+        Assert.All(results.Results, r =>
+        {
+            Assert.True(r.Viable);
+            Assert.True(r.UseMmap);
+            Assert.Null(r.Reason);
+        });
+
+        var generates = _handler.RequestsByPath("/api/generate");
+        Assert.Equal(4, generates.Count);
+        var expectedLadder = new[] { 16_384, 32_768 };
+        for (var rung = 0; rung < 2; rung++)
+        {
+            var warmup = Assert.IsType<JsonObject>(JsonNode.Parse(generates[rung * 2].Body));
+            var measured = Assert.IsType<JsonObject>(JsonNode.Parse(generates[rung * 2 + 1].Body));
+
+            // Warmup shape: same rung num_ctx, num_predict 16, use_mmap true, temp 0, stream false.
+            Assert.Equal(expectedLadder[rung], warmup["options"]!["num_ctx"]!.GetValue<int>());
+            Assert.Equal(16, warmup["options"]!["num_predict"]!.GetValue<int>());
+            Assert.True(warmup["options"]!["use_mmap"]!.GetValue<bool>());
+            Assert.Equal(0, warmup["options"]!["temperature"]!.GetValue<int>());
+            Assert.False(warmup["stream"]!.GetValue<bool>());
+
+            // Measured shape: num_predict 64 + use_mmap true (the only delta vs standard).
+            Assert.Equal(expectedLadder[rung], measured["options"]!["num_ctx"]!.GetValue<int>());
+            Assert.Equal(64, measured["options"]!["num_predict"]!.GetValue<int>());
+            Assert.True(measured["options"]!["use_mmap"]!.GetValue<bool>());
+
+            // The warmup reuses the SAME rung-invariant filler prompt as the measurement.
+            Assert.Equal(warmup["prompt"]!.GetValue<string>(), measured["prompt"]!.GetValue<string>());
+        }
+
+        // Per-rung evictions ONLY (q8 × 2) — no eviction between warmup and measurement.
+        _catalogClient.Verify(
+            c => c.UnloadModelAsync(TargetUrl, "jetelain/Qwen4-35B-A3B:q8", It.IsAny<CancellationToken>()),
+            Times.Exactly(2));
+    }
+
+    [Fact]
+    public async Task StandardRung_RowUseMmapFalse_NoWarmup()
+    {
+        // Task #183 AC#2 (complements M2's wire-level absence asserts): the standard rung
+        // performs the single measured generate with NO warmup (TestModel carries no mmap
+        // metadata) and the rows record UseMmap: false.
+        var runner = CreateRunner(Profile(32_768), modelPresent: true);
+        _handler.EnqueueGenerateResponse(GenerateJson(64, 2_000_000_000)); // 16k
+        _handler.EnqueueGenerateResponse(GenerateJson(64, 2_000_000_000)); // 32k
+
+        Assert.True(runner.TryStartRun(target: null, roles: null, model: null));
+        await WaitUntilRunCompleteAsync(runner);
+
+        var results = runner.GetAllResults().Single();
+        Assert.Equal(2, results.Results.Count);
+        Assert.All(results.Results, r =>
+        {
+            Assert.True(r.Viable);
+            Assert.False(r.UseMmap);
+        });
+        Assert.Equal(2, _handler.GenerateCallCount); // exactly one generate per rung — no warmup
+        Assert.All(
+            _handler.RequestsByPath("/api/generate"),
+            g => Assert.DoesNotContain("use_mmap", g.Body));
+    }
+
+    [Fact]
+    public async Task OomRung_RetriesOnceWithMmap_ViableRowReplacesAndLatchesHigherRungs()
+    {
+        // Task #183 AC#3: 65,536 non-unified (residency 98,304 → limit 90,439.68): q8 fits
+        // STANDARD at both rungs (60,458 / 60,650) → the rung-1 runtime OOM is recoverable
+        // by design. The bounded recovery + ONE mmap retry produces a VIABLE row that
+        // REPLACES the failed standard row (one row per rung — no oom row survives, so the
+        // run may legitimately end Succeeded) and LATCHES the candidate: rung 2 runs with
+        // use_mmap WITHOUT retrying.
+        var runner = CreateRunner(Profile(65_536), Qwen4Q8MmapCatalog(), modelPresent: true);
+        _handler.EnqueueGenerateResponse("{\"error\":\"out of memory\"}"); // rung-1 standard OOM
+        _handler.EnqueueGenerateResponse(GenerateJson(64, 2_000_000_000)); // retry warmup (ignored)
+        _handler.EnqueueGenerateResponse(GenerateJson(64, 2_000_000_000)); // retry measured
+        _handler.EnqueueGenerateResponse(GenerateJson(64, 2_000_000_000)); // rung-2 warmup (latched)
+        _handler.EnqueueGenerateResponse(GenerateJson(64, 2_000_000_000)); // rung-2 measured (latched)
+
+        Assert.True(runner.TryStartRun(target: null, roles: null, model: null));
+        await WaitUntilRunCompleteAsync(runner);
+
+        var results = runner.GetAllResults().Single();
+        Assert.Equal(BenchmarkRunStatus.Succeeded, results.Status);
+        Assert.Equal(2, results.Results.Count);
+
+        var rung1 = results.Results.Single(r => r.NumCtx == 16_384);
+        Assert.True(rung1.Viable);
+        Assert.True(rung1.UseMmap);
+        Assert.Null(rung1.Reason); // replacement — the oom row is gone
+
+        var rung2 = results.Results.Single(r => r.NumCtx == 32_768);
+        Assert.True(rung2.Viable);
+        Assert.True(rung2.UseMmap); // LATCH: rung 2 ran with use_mmap without a retry
+
+        // 5 generates: oom + (warmup + measured) retry + (warmup + measured) latched rung 2.
+        Assert.Equal(5, _handler.GenerateCallCount);
+
+        var generates = _handler.RequestsByPath("/api/generate");
+
+        // The rung-1 STANDARD body carries NO use_mmap key (byte-identical pre-#183 shape).
+        var rung1Standard = Assert.IsType<JsonObject>(JsonNode.Parse(generates[0].Body));
+        Assert.False(rung1Standard["options"]!.AsObject().ContainsKey("use_mmap"));
+
+        // The rung-2 measured body carries use_mmap: true WITHOUT any retry (the latch).
+        var rung2Measured = Assert.IsType<JsonObject>(JsonNode.Parse(generates[4].Body));
+        Assert.True(rung2Measured["options"]!["use_mmap"]!.GetValue<bool>());
+        Assert.Equal(64, rung2Measured["options"]!["num_predict"]!.GetValue<int>());
+
+        // Evictions: rung-1 evict + recovery unload + rung-2 evict (no eviction between any
+        // warmup and its measurement).
+        _catalogClient.Verify(
+            c => c.UnloadModelAsync(TargetUrl, "jetelain/Qwen4-35B-A3B:q8", It.IsAny<CancellationToken>()),
+            Times.Exactly(3));
+    }
+
+    [Fact]
+    public async Task OomRung_RetryStillOoms_RecordsRetryRowAndStopsLadder()
+    {
+        // Task #183 AC#4: a retry that STILL ooms records the RETRY's row (oom, UseMmap:
+        // true — it replaced the original failed row) and stops the ladder: rung 2 is never
+        // requested; the run ends Failed (hasOom, no measured rows).
+        var runner = CreateRunner(Profile(65_536), Qwen4Q8MmapCatalog(), modelPresent: true);
+        _handler.EnqueueGenerateResponse("{\"error\":\"out of memory\"}"); // rung-1 standard OOM
+        _handler.EnqueueGenerateResponse(GenerateJson(64, 2_000_000_000)); // retry warmup (ignored)
+        _handler.EnqueueGenerateResponse("{\"error\":\"out of memory\"}"); // retry measured OOMs again
+
+        Assert.True(runner.TryStartRun(target: null, roles: null, model: null));
+        await WaitUntilRunCompleteAsync(runner);
+
+        var results = runner.GetAllResults().Single();
+        var row = Assert.Single(results.Results);
+        Assert.Equal(16_384, row.NumCtx);
+        Assert.False(row.Viable);
+        Assert.Equal("oom", row.Reason);
+        Assert.True(row.UseMmap); // the retry's row replaced the original
+
+        Assert.Equal(3, _handler.GenerateCallCount); // rung 2 never requested
+
+        // Evictions: rung-1 evict + recovery unload only.
+        _catalogClient.Verify(
+            c => c.UnloadModelAsync(TargetUrl, "jetelain/Qwen4-35B-A3B:q8", It.IsAny<CancellationToken>()),
+            Times.Exactly(2));
+
+        Assert.Equal(BenchmarkRunStatus.Failed, results.Status);
+    }
+
+    [Fact]
+    public async Task OomRung_RetryBelowThreshold_RecordsRetryRowAndStopsLadder()
+    {
+        // Task #183 AC#4: a sub-20.0-t/s retry records the RETRY's row (below-threshold,
+        // UseMmap: true) and stops the ladder — no rung-2 generate. The latch is NOT set
+        // (only a viable retry latches).
+        var runner = CreateRunner(Profile(65_536), Qwen4Q8MmapCatalog(), modelPresent: true);
+        _handler.EnqueueGenerateResponse("{\"error\":\"out of memory\"}"); // rung-1 standard OOM
+        _handler.EnqueueGenerateResponse(GenerateJson(64, 2_000_000_000)); // retry warmup (ignored)
+        _handler.EnqueueGenerateResponse(GenerateJson(64, 6_400_000_000)); // retry measured → 10 t/s
+
+        Assert.True(runner.TryStartRun(target: null, roles: null, model: null));
+        await WaitUntilRunCompleteAsync(runner);
+
+        var results = runner.GetAllResults().Single();
+        var row = Assert.Single(results.Results);
+        Assert.Equal(16_384, row.NumCtx);
+        Assert.False(row.Viable);
+        Assert.Equal("below-threshold", row.Reason);
+        Assert.True(row.UseMmap);
+        Assert.Equal(10.0, row.DecodeTokensPerSecond, precision: 3);
+
+        Assert.Equal(3, _handler.GenerateCallCount); // no rung-2 generate
+    }
+
+    [Theory]
+    [InlineData("HttpRequestException")]
+    [InlineData("IOException")]
+    public async Task CrashRung_RetryableException_TriggersRecoveryRetry(string exceptionTypeName)
+    {
+        // Task #183 AC#6: daemon-crash disconnect rows (error:exception:HttpRequestException:…
+        // / error:exception:IOException:…) are retryable exactly like "oom" — the runner's
+        // generic catch turns the thrown exception into the detectable shape. The crash row
+        // is REPLACED by the viable retry row; the candidate latches; the run succeeds.
+        Exception crash = exceptionTypeName == "HttpRequestException"
+            ? new HttpRequestException("simulated daemon crash")
+            : new IOException("simulated oom-kill stream reset");
+
+        var runner = CreateRunner(Profile(65_536), Qwen4Q8MmapCatalog(), modelPresent: true);
+        _handler.EnqueueGenerateException(crash); // rung-1 measured throws (no response consumed)
+        _handler.EnqueueGenerateResponse(GenerateJson(64, 2_000_000_000)); // retry warmup
+        _handler.EnqueueGenerateResponse(GenerateJson(64, 2_000_000_000)); // retry measured
+        _handler.EnqueueGenerateResponse(GenerateJson(64, 2_000_000_000)); // rung-2 warmup (latched)
+        _handler.EnqueueGenerateResponse(GenerateJson(64, 2_000_000_000)); // rung-2 measured (latched)
+
+        Assert.True(runner.TryStartRun(target: null, roles: null, model: null));
+        await WaitUntilRunCompleteAsync(runner);
+
+        var results = runner.GetAllResults().Single();
+        Assert.Equal(BenchmarkRunStatus.Succeeded, results.Status);
+        Assert.Equal(2, results.Results.Count);
+
+        var rung1 = results.Results.Single(r => r.NumCtx == 16_384);
+        Assert.True(rung1.Viable);
+        Assert.True(rung1.UseMmap);
+        Assert.Null(rung1.Reason); // the crash row was replaced
+        Assert.True(results.Results.Single(r => r.NumCtx == 32_768).UseMmap);
+
+        Assert.Equal(5, _handler.GenerateCallCount);
+
+        // Evictions: rung-1 evict + recovery unload + rung-2 evict.
+        _catalogClient.Verify(
+            c => c.UnloadModelAsync(TargetUrl, "jetelain/Qwen4-35B-A3B:q8", It.IsAny<CancellationToken>()),
+            Times.Exactly(3));
+    }
+
+    [Fact]
+    public async Task MmapRung_Oom_NoRetryWhenRungAlreadyMmap()
+    {
+        // Task #183 AC#5: a rung that ALREADY ran with mmap (sizing-required here) does NOT
+        // retry on OOM — the mmap fallback is exhausted; the oom row stands, no recovery
+        // unload happens and rung 2 is never reached.
+        var runner = CreateRunner(
+            Profile(60_416, systemRamMB: 65_536, unified: true),
+            Qwen4Q8MmapCatalog(),
+            modelPresent: true);
+        _handler.EnqueueGenerateResponse(GenerateJson(64, 2_000_000_000)); // rung-1 warmup (ignored)
+        _handler.EnqueueGenerateResponse("{\"error\":\"out of memory\"}"); // rung-1 measured OOMs
+
+        Assert.True(runner.TryStartRun(target: null, roles: null, model: null));
+        await WaitUntilRunCompleteAsync(runner);
+
+        var results = runner.GetAllResults().Single();
+        var row = Assert.Single(results.Results);
+        Assert.Equal(16_384, row.NumCtx);
+        Assert.Equal("oom", row.Reason);
+        Assert.True(row.UseMmap);
+
+        // Exactly 2 generates (warmup + failed measured) — no retry, no rung 2.
+        Assert.Equal(2, _handler.GenerateCallCount);
+
+        // Only the per-rung eviction — no recovery unload (a third eviction would show).
+        _catalogClient.Verify(
+            c => c.UnloadModelAsync(TargetUrl, "jetelain/Qwen4-35B-A3B:q8", It.IsAny<CancellationToken>()),
+            Times.Exactly(1));
+    }
+
+    [Fact]
+    public async Task DaemonRecovery_PollsTagsWithBackoff_ThenRetriesOnce()
+    {
+        // Task #183 AC#7: the recovery poll rides the catalog client's /api/tags with a
+        // bounded backoff — call 1 = the presence check, call 2 = the poll (daemon still
+        // down → HttpRequestException), call 3 = recovered. One scripted 250 ms backoff:
+        // the run completes far inside the 8 s WaitUntilRunCompleteAsync bound.
+        var runner = CreateRunner(Profile(65_536), Qwen4Q8MmapCatalog([16_384]), modelPresent: true);
+
+        // Moq last-setup-wins: re-setup AFTER CreateRunner so the sequence owns the whole run.
+        var tags = new JsonArray
+        {
+            new JsonObject { ["name"] = TestModel.Name, ["model"] = TestModel.Name }
+        };
+        _catalogClient
+            .SetupSequence(c => c.GetTagsAsync(It.IsAny<string?>(), It.IsAny<CancellationToken>()))
+            .ReturnsAsync(tags)
+            .Throws<HttpRequestException>()
+            .ReturnsAsync(tags);
+
+        _handler.EnqueueGenerateResponse("{\"error\":\"out of memory\"}"); // rung-1 standard OOM
+        _handler.EnqueueGenerateResponse(GenerateJson(64, 2_000_000_000)); // retry warmup
+        _handler.EnqueueGenerateResponse(GenerateJson(64, 2_000_000_000)); // retry measured
+
+        Assert.True(runner.TryStartRun(target: null, roles: null, model: null));
+        await WaitUntilRunCompleteAsync(runner);
+
+        var results = runner.GetAllResults().Single();
+        var row = Assert.Single(results.Results);
+        Assert.True(row.Viable);
+        Assert.True(row.UseMmap);
+        Assert.Null(row.Reason);
+
+        // Presence check + down-poll + recovered-poll = exactly 3 tags calls.
+        _catalogClient.Verify(
+            c => c.GetTagsAsync(It.IsAny<string?>(), It.IsAny<CancellationToken>()),
+            Times.Exactly(3));
+
+        // oom + (warmup + measured) retry — single rung ladder, no higher rung.
+        Assert.Equal(3, _handler.GenerateCallCount);
+    }
+
+    [Fact]
+    public void BenchmarkingMessage_MmapSuffix_Pinned()
+    {
+        // Task #183 AC#1: the default (standard rung) message is byte-identical to the
+        // pre-#183 pinned string; an mmap rung appends " (mmap)" directly after the ctx token.
+        Assert.Equal(
+            "Benchmarking m @ 32768 ctx (model 1/1, rung 1/2)",
+            BenchmarkProgressText.BenchmarkingMessage("m", 32_768, 0, 1, 0, 2));
+        Assert.Equal(
+            "Benchmarking m @ 32768 ctx (mmap) (model 1/1, rung 1/2)",
+            BenchmarkProgressText.BenchmarkingMessage("m", 32_768, 0, 1, 0, 2, useMmap: true));
+    }
+
+    [Fact]
+    public void BenchmarkContextResult_UseMmap_OmittedWhenFalse_PresentWhenTrue_BothJsonContexts()
+    {
+        // Task #183 AC#9: useMmap is a trailing optional wire field — omitted when false on
+        // BOTH serializer contexts (old persisted files / older clients unaffected), present
+        // when true, and field-wise round-trippable.
+        var standard = new BenchmarkContextResult(
+            "m", UsageRole.BasicModel, 16_384, 64, 2_000_000_000, 32.0, 100.0,
+            Viable: true, Reason: null);
+        var mmap = standard with { UseMmap = true };
+
+        // Server context (the persistence/wire surface).
+        var standardJson = JsonSerializer.Serialize(
+            standard, OllamaRouterJsonSerializerContext.Default.BenchmarkContextResult);
+        Assert.False(Assert.IsType<JsonObject>(JsonNode.Parse(standardJson)).ContainsKey("useMmap"));
+
+        var mmapJson = JsonSerializer.Serialize(
+            mmap, OllamaRouterJsonSerializerContext.Default.BenchmarkContextResult);
+        Assert.True(Assert.IsType<JsonObject>(JsonNode.Parse(mmapJson))["useMmap"]!.GetValue<bool>());
+
+        // Client context (the App's wire surface) — identical behavior.
+        var clientStandardJson = JsonSerializer.Serialize(
+            standard, OllamaRouter.Client.OllamaRouterClientJsonContext.Default.BenchmarkContextResult);
+        Assert.False(Assert.IsType<JsonObject>(JsonNode.Parse(clientStandardJson)).ContainsKey("useMmap"));
+
+        var clientMmapJson = JsonSerializer.Serialize(
+            mmap, OllamaRouter.Client.OllamaRouterClientJsonContext.Default.BenchmarkContextResult);
+        Assert.True(Assert.IsType<JsonObject>(JsonNode.Parse(clientMmapJson))["useMmap"]!.GetValue<bool>());
+
+        // Round-trip field pins (JsonNode stays format-agnostic across both contexts).
+        var roundTripped = JsonSerializer.Deserialize(
+            clientMmapJson, OllamaRouter.Client.OllamaRouterClientJsonContext.Default.BenchmarkContextResult);
+        Assert.NotNull(roundTripped);
+        Assert.Equal("m", roundTripped!.Model);
+        Assert.Equal(16_384, roundTripped.NumCtx);
+        Assert.True(roundTripped.UseMmap);
+    }
+
+    [Fact]
+    public void BenchmarksJson_LegacyFileWithoutUseMmap_LoadsFalse_NewFileRoundTripsTrue()
+    {
+        // Task #183 AC#9: a legacy benchmarks.json (rows written before task #183 — no
+        // useMmap key) loads with UseMmap == false; a row carrying "useMmap": true loads as
+        // true; re-serializing through the runner's EXACT persistence context writes the key
+        // back for the mmap row and omits it for the legacy row (round-trip).
+        const string LegacyJson = """
+            {
+              "bench-node": {
+                "target": "bench-node",
+                "status": "Succeeded",
+                "startedAt": "2026-12-09T00:00:00Z",
+                "finishedAt": "2026-12-09T00:01:00Z",
+                "updatedAt": "2026-12-09T00:01:00Z",
+                "sizingSource": "profile",
+                "results": [
+                  { "model": "bench:27b", "role": "AgenticChat", "numCtx": 16384,
+                    "evalCount": 64, "evalDurationNs": 2000000000,
+                    "decodeTokensPerSecond": 32.0, "prefillTokensPerSecond": 100.0,
+                    "viable": true, "reason": null },
+                  { "model": "jetelain/Qwen4-35B-A3B:q8", "role": "BasicModel", "numCtx": 32768,
+                    "evalCount": 64, "evalDurationNs": 2000000000,
+                    "decodeTokensPerSecond": 32.0, "prefillTokensPerSecond": 100.0,
+                    "viable": true, "reason": null, "useMmap": true }
+                ]
+              }
+            }
+            """;
+        File.WriteAllText(Path.Combine(_stateDirectory, "benchmarks.json"), LegacyJson);
+
+        // The fresh runner's ctor (LoadPersistedState) loads the legacy file.
+        var runner = CreateRunner(Profile(32_768), modelPresent: true);
+        var state = Assert.Single(runner.GetAllResults());
+        Assert.Equal(2, state.Results.Count);
+        Assert.False(state.Results[0].UseMmap); // legacy row — key absent → default false
+        Assert.True(state.Results[1].UseMmap);
+
+        // Re-persist round-trip through the EXACT persistence context the runner writes with.
+        var loaded = JsonSerializer.Deserialize(
+            LegacyJson, OllamaRouterJsonSerializerContext.Default.DictionaryStringBenchmarkTargetState);
+        Assert.NotNull(loaded);
+        var repersisted = JsonSerializer.Serialize(
+            loaded, OllamaRouterJsonSerializerContext.Default.DictionaryStringBenchmarkTargetState);
+        var doc = Assert.IsType<JsonObject>(JsonNode.Parse(repersisted));
+        var rows = doc[TargetName]!["results"]!.AsArray();
+        Assert.False(rows[0]!.AsObject().ContainsKey("useMmap"));
+        Assert.True(rows[1]!.AsObject()["useMmap"]!.GetValue<bool>());
+
+        // And the re-serialized document re-loads field-identically (full round-trip).
+        var reloaded = JsonSerializer.Deserialize(
+            repersisted, OllamaRouterJsonSerializerContext.Default.DictionaryStringBenchmarkTargetState);
+        Assert.NotNull(reloaded);
+        Assert.False(reloaded[TargetName]!.Results[0].UseMmap);
+        Assert.True(reloaded[TargetName]!.Results[1].UseMmap);
+        Assert.Equal("jetelain/Qwen4-35B-A3B:q8", reloaded[TargetName]!.Results[1].Model);
     }
 }

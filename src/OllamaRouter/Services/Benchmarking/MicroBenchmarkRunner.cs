@@ -1,4 +1,5 @@
 using System.Collections.Concurrent;
+using System.Diagnostics;
 using System.Globalization;
 using System.Net;
 using System.Text;
@@ -46,6 +47,18 @@ public sealed class MicroBenchmarkRunner : IMicroBenchmarkRunner
     private static readonly string SizingSourceAssumed = "assumed";
     private const string SpeedSourceBenchmark = "benchmark";
     private const string SpeedSourceLearned = "learned";
+
+    // Task #183 (SSD Engram offloading): the unmeasured NVMe page-cache warmup generate of
+    // an mmap rung (the measured generate must not pay the cold NVMe read of the Engram
+    // weights — the warmup touches them first at a tiny predict budget).
+    private const int MmapWarmupPredictTokens = 16;
+
+    // Task #183: the bounded reactive daemon-recovery polling after an OOM/daemon-crash on
+    // a standard rung — poll /api/tags with a doubling backoff inside the ~10 s budget;
+    // exhaustion returns normally (the caller still performs the unload + the single retry).
+    private const int DaemonRecoveryBudgetMs = 10_000;
+    private const int DaemonRecoveryInitialDelayMs = 250;
+    private const int DaemonRecoveryMaxDelayMs = 2_000;
 
     private readonly IOptions<CandidateModelCatalogOptions> _catalogOptions;
     private readonly IFleetHardwareService _fleetHardware;
@@ -278,7 +291,12 @@ public sealed class MicroBenchmarkRunner : IMicroBenchmarkRunner
                     candidate.ModelClass.ToString(),
                     candidate.AllowCpuOffload,
                     candidate.EstimatedWeightsMB,
-                    candidate.Benchmarks is { Count: > 0 } ? candidate.Benchmarks : null));
+                    candidate.Benchmarks is { Count: > 0 } ? candidate.Benchmarks : null,
+                    // Task #183: the wire POPULATION of the PR-1 shape — requiresMmap is the
+                    // rung AT MaxSurvivingCtx (true only when THAT rung is mmap-required);
+                    // mmapOffloadableWeightsMB passes the curated catalog anchor through.
+                    fit.MaxSurvivingRequiresMmap,
+                    candidate.MmapOffloadableWeightsMB));
             }
 
             groups.Add(new RouterBenchmarkCandidateTarget(name, profile, rows));
@@ -645,15 +663,24 @@ public sealed class MicroBenchmarkRunner : IMicroBenchmarkRunner
             }
 
             // 6. Benchmark loop (ascending ladder): evict → measure at every surviving rung.
-            // There is NO warmup (removed in task #167 — the proven benchmark.py methodology
-            // is evict → single generate): the first measurement generate of a rung loads the
-            // weights + allocates the KV buffer at EXACTLY this rung's num_ctx + prefills +
-            // decodes, and llama.cpp builds its compute graph at load time, so
-            // eval_count/eval_duration (the viability gate input) are representative
-            // steady-state decode.
+            // There is NO warmup for STANDARD rungs (removed in task #167 — the proven
+            // benchmark.py methodology is evict → single generate): the first measurement
+            // generate of a rung loads the weights + allocates the KV buffer at EXACTLY this
+            // rung's num_ctx + prefills + decodes, and llama.cpp builds its compute graph at
+            // load time, so eval_count/eval_duration (the viability gate input) are
+            // representative steady-state decode. Task #183 exception: an MMAP rung
+            // (options.use_mmap = true — sizing-required or latched after a viable retry)
+            // is preceded by ONE unmeasured NVMe page-cache warmup generate inside
+            // RunSingleBenchmarkAsync.
             var survivingRungs = ladder.Where(c => c <= effectiveMaxCtx).ToList();
             var rungCount = survivingRungs.Count;
             var rungIndex = 0;
+
+            // Task #183: the per-candidate mmap latch — set when a reactive OOM/crash retry
+            // with use_mmap = true proved VIABLE; higher rungs of THIS candidate then run
+            // with use_mmap without retrying (a failed / sub-threshold retry never latches).
+            // Reset per candidate (declared inside the candidate loop).
+            bool forceMmapForCandidate = false;
             foreach (var ctx in survivingRungs)
             {
                 if (ct.IsCancellationRequested)
@@ -685,15 +712,64 @@ public sealed class MicroBenchmarkRunner : IMicroBenchmarkRunner
                     UpdatedAt: DateTimeOffset.UtcNow));
                 await UnloadModelAsync(url, candidate.Name, ct).ConfigureAwait(false);
 
+                // Task #183: an mmap rung (sizing-required OR latched after a viable retry)
+                // runs options.use_mmap = true; a standard rung omits the key entirely.
+                var effectiveUseMmap = est.RequiresMmap || forceMmapForCandidate;
+
                 SetProgress(name, new BenchmarkTargetProgress(
                     BenchmarkPhase.Benchmarking, candidate.Name, role, ctx,
                     CandidateIndex: candidateIndex, CandidateCount: candidateCount,
                     RungIndex: rungIndex, RungCount: rungCount,
                     Message: BenchmarkProgressText.BenchmarkingMessage(
-                        candidate.Name, ctx, candidateIndex, candidateCount, rungIndex, rungCount),
+                        candidate.Name, ctx, candidateIndex, candidateCount, rungIndex, rungCount,
+                        useMmap: effectiveUseMmap),
                     UpdatedAt: DateTimeOffset.UtcNow));
                 var (viable, result) = await RunSingleBenchmarkAsync(
-                    url, candidate, role, ctx, ct).ConfigureAwait(false);
+                    url, candidate, role, ctx, effectiveUseMmap, ct).ConfigureAwait(false);
+
+                // Task #183 — bounded reactive OOM recovery: a STANDARD rung (use_mmap
+                // omitted) that failed with "oom" or a daemon-crash disconnect on an
+                // mmap-offloadable candidate gets bounded daemon-recovery polling, a
+                // best-effort eviction and EXACTLY ONE retry with use_mmap = true (warmup
+                // included — the full mmap rung contract). The retry row REPLACES the failed
+                // row (one row per rung — the BenchmarkTargetResult invariant); a VIABLE
+                // retry latches the candidate so higher rungs run with use_mmap without
+                // retrying. At-most-once is structural (no loop).
+                if (result is not null && !viable && !effectiveUseMmap &&
+                    candidate.MmapOffloadableWeightsMB is { } offloadMB && offloadMB > 0 &&
+                    IsRetryableDaemonFailure(result.Reason))
+                {
+                    _logger.LogWarning(
+                        "Standard rung {NumCtx} for {Model} failed retryably ({Reason}) on an " +
+                        "mmap-offloadable candidate — bounded recovery + one mmap retry.",
+                        ctx, candidate.Name, result.Reason);
+
+                    await WaitForDaemonRecoveryAsync(url, ct).ConfigureAwait(false);
+
+                    try
+                    {
+                        // The recovery unload doubles as the retry's cold-start eviction.
+                        await UnloadModelAsync(url, candidate.Name, ct).ConfigureAwait(false);
+                    }
+                    catch (OperationCanceledException) when (ct.IsCancellationRequested)
+                    {
+                        throw;
+                    }
+                    catch (Exception ex)
+                    {
+                        _logger.LogWarning(ex,
+                            "Recovery eviction for {Model} failed; the bounded mmap retry proceeds anyway.",
+                            candidate.Name);
+                    }
+
+                    (viable, result) = await RunSingleBenchmarkAsync(
+                        url, candidate, role, ctx, useMmap: true, ct).ConfigureAwait(false);
+
+                    if (viable)
+                    {
+                        forceMmapForCandidate = true;
+                    }
+                }
 
                 if (result is not null)
                 {
@@ -848,12 +924,20 @@ public sealed class MicroBenchmarkRunner : IMicroBenchmarkRunner
     /// architectural ceiling (a no-op for every curated model, whose GGUF context_length
     /// equals NativeContext = 262,144). The Modelfile <c>PARAMETER num_ctx</c> is never a cap.
     /// </para>
+    /// <para>
+    /// <see cref="MaxSurvivingRequiresMmap"/> (task #183, SSD Engram offloading): true ONLY
+    /// when the rung AT <see cref="MaxSurvivingCtx"/> itself requires mmap sizing
+    /// (<see cref="CandidateSizingEstimate.RequiresMmap"/>) — not "any rung". It feeds the
+    /// wire <c>requiresMmap</c> flag of the candidate plan; the run loop ignores it (it reads
+    /// the per-rung <c>est.RequiresMmap</c> directly).
+    /// </para>
     /// </summary>
     internal sealed record CandidateFitEvaluation(
         Dictionary<int, CandidateSizingEstimate> SizingByContext,
         bool AnySurvived,
         int MaxSurvivingCtx,
-        bool AssumedSizing);
+        bool AssumedSizing,
+        bool MaxSurvivingRequiresMmap);
 
     internal CandidateFitEvaluation EvaluateCandidateFit(
         CandidateModel candidate,
@@ -881,8 +965,15 @@ public sealed class MicroBenchmarkRunner : IMicroBenchmarkRunner
             }
         }
 
+        // Task #183: the rung AT the max surviving context decides the wire RequiresMmap flag
+        // (true only when THAT rung is mmap-required — not "any rung"). maxSurvivingCtx == 0
+        // means no rung survived → nothing is measured with mmap → false.
+        var maxSurvivingRequiresMmap = maxSurvivingCtx > 0 &&
+            sizingByContext[maxSurvivingCtx].RequiresMmap;
+
         var assumedSizing = profile is null || profile.TotalFastMemoryMB <= 0;
-        return new CandidateFitEvaluation(sizingByContext, anySurvived, maxSurvivingCtx, assumedSizing);
+        return new CandidateFitEvaluation(
+            sizingByContext, anySurvived, maxSurvivingCtx, assumedSizing, maxSurvivingRequiresMmap);
     }
 
     /// <summary>
@@ -1117,40 +1208,165 @@ public sealed class MicroBenchmarkRunner : IMicroBenchmarkRunner
     }
 
     /// <summary>
+    /// Task #183 (SSD Engram offloading): the retryable daemon-failure whitelist for the
+    /// bounded reactive OOM recovery — EXACTLY <c>"oom"</c> (an Ollama error body) and the
+    /// daemon-crash disconnect shapes <c>error:exception:HttpRequestException:…</c> /
+    /// <c>error:exception:IOException:…</c> (the oom-kill restart resets the stream). The
+    /// whitelist is exhaustive by construction: <c>error:no-url</c>, <c>error:bad-response</c>,
+    /// <c>error:bad-metrics</c> and linked-CTS timeout shapes
+    /// (<c>error:exception:TaskCanceledException:…</c>) are NOT retryable.
+    /// </summary>
+    private static bool IsRetryableDaemonFailure(string? reason)
+        => reason is { } r &&
+           (r == "oom" ||
+            r.StartsWith("error:exception:HttpRequestException", StringComparison.Ordinal) ||
+            r.StartsWith("error:exception:IOException", StringComparison.Ordinal));
+
+    /// <summary>
+    /// Task #183 (SSD Engram offloading): bounded reactive daemon-recovery polling after an
+    /// OOM/daemon-crash on a standard rung — polls the daemon's <c>/api/tags</c> (via the
+    /// catalog client, whose own timeout bounds a single call) with a 250 ms → 2 s doubling
+    /// backoff inside a ~10 s budget. Returns as soon as the daemon answers again; when the
+    /// budget is exhausted it returns NORMALLY — the caller still performs the best-effort
+    /// eviction and the single bounded retry (which then fails → the stop rule). Cancellation
+    /// propagates everywhere (never swallowed): the run CTS aborts the polling immediately.
+    /// Worst-case wall time ≈ the budget + one in-flight catalog call — no unbounded wait.
+    /// </summary>
+    private async Task WaitForDaemonRecoveryAsync(string? baseUrl, CancellationToken ct)
+    {
+        if (string.IsNullOrWhiteSpace(baseUrl) || ct.IsCancellationRequested)
+        {
+            return;
+        }
+
+        var sw = Stopwatch.StartNew();
+        var delayMs = DaemonRecoveryInitialDelayMs;
+        while (sw.ElapsedMilliseconds < DaemonRecoveryBudgetMs)
+        {
+            ct.ThrowIfCancellationRequested();
+            try
+            {
+                await _catalogClient.GetTagsAsync(baseUrl, ct).ConfigureAwait(false);
+                return; // the daemon answers again
+            }
+            catch (OperationCanceledException) when (ct.IsCancellationRequested)
+            {
+                throw;
+            }
+            catch (Exception)
+            {
+                // Daemon still down — keep polling within the budget.
+            }
+
+            await Task.Delay(delayMs, ct).ConfigureAwait(false); // OCE propagates (never swallowed)
+            delayMs = Math.Min(delayMs * 2, DaemonRecoveryMaxDelayMs);
+        }
+        // Budget exhausted → return normally; the caller still performs the unload + the
+        // single retry (which will fail → the stop rule).
+    }
+
+    /// <summary>
     /// Runs a single benchmark generation at the given context size and returns
     /// (viable, resultRow). The result row is null on HTTP/parse failure (the caller
     /// records an error row).
     /// </summary>
+    /// <param name="useMmap">
+    /// Task #183 (SSD Engram offloading): when true the rung runs with
+    /// <c>options.use_mmap = true</c> — preceded by ONE unmeasured NVMe page-cache warmup
+    /// generate (<see cref="MmapWarmupPredictTokens"/> predicted tokens) and every returned
+    /// row carries <see cref="BenchmarkContextResult.UseMmap"/> = true. When false the
+    /// generate body OMITS the <c>use_mmap</c> key entirely — byte-identical to the
+    /// pre-task-#183 request shape.
+    /// </param>
     private async Task<(bool Viable, BenchmarkContextResult? Result)> RunSingleBenchmarkAsync(
         string? baseUrl,
         CandidateModel candidate,
         UsageRole role,
         int numCtx,
+        bool useMmap,
         CancellationToken ct)
     {
         if (string.IsNullOrWhiteSpace(baseUrl))
         {
             return (false, new BenchmarkContextResult(
                 candidate.Name, role, numCtx, 0, 0, 0, 0,
-                Viable: false, Reason: "error:no-url"));
+                Viable: false, Reason: "error:no-url", UseMmap: useMmap));
         }
 
         try
         {
             // Build the deterministic fixed-size filler prompt (rung-invariant, task #167).
+            // ONE construction path shared by the warmup and the measured generate (task #183).
             var filler = BuildFillerPrompt(numCtx, candidate.Name);
+
+            if (useMmap)
+            {
+                // Task #183 — unmeasured NVMe page-cache warmup (mmap rungs ONLY): one
+                // generate with num_predict: 16 that touches the Engram weights so the
+                // measured generate decodes from a warm page cache. NO eviction runs between
+                // the warmup and the measurement (the residency IS the point). Best-effort:
+                // a warmup hiccup never fabricates an error row — the measured generate
+                // always gets its own honest attempt.
+                var warmupBody = new JsonObject
+                {
+                    ["model"] = candidate.Name,
+                    ["prompt"] = filler,
+                    ["stream"] = false,
+                    ["options"] = new JsonObject
+                    {
+                        ["num_ctx"] = numCtx,
+                        ["num_predict"] = MmapWarmupPredictTokens,
+                        ["temperature"] = 0,
+                        ["use_mmap"] = true
+                    }
+                };
+
+                using (var warmupContent = new StringContent(warmupBody.ToJsonString(), Encoding.UTF8, "application/json"))
+                using (var warmupCts = CancellationTokenSource.CreateLinkedTokenSource(ct))
+                {
+                    warmupCts.CancelAfter(GenerateTimeout);
+                    try
+                    {
+                        using var warmupRequest = new HttpRequestMessage(HttpMethod.Post, new Uri(new Uri(baseUrl), GeneratePath)) { Content = warmupContent };
+                        using var warmupResponse = await _httpClient
+                            .SendAsync(warmupRequest, warmupCts.Token)
+                            .ConfigureAwait(false);
+                        // The warmup response body is intentionally ignored.
+                        _ = await warmupResponse.Content.ReadAsStringAsync(warmupCts.Token).ConfigureAwait(false);
+                    }
+                    catch (OperationCanceledException) when (ct.IsCancellationRequested)
+                    {
+                        throw;
+                    }
+                    catch (Exception ex)
+                    {
+                        _logger.LogWarning(ex,
+                            "NVMe page-cache warmup for {Model} at {NumCtx} ctx failed; the measured generate proceeds anyway.",
+                            candidate.Name, numCtx);
+                    }
+                }
+            }
+
+            var options = new JsonObject
+            {
+                ["num_ctx"] = numCtx,
+                ["num_predict"] = 64,
+                ["temperature"] = 0
+            };
+            if (useMmap)
+            {
+                // Appended LAST (insertion order: num_ctx, num_predict, temperature, use_mmap).
+                // When false the key is OMITTED entirely → the body stays byte-identical to
+                // the pre-task-#183 shape (AC #2).
+                options["use_mmap"] = true;
+            }
 
             var body = new JsonObject
             {
                 ["model"] = candidate.Name,
                 ["prompt"] = filler,
                 ["stream"] = false,
-                ["options"] = new JsonObject
-                {
-                    ["num_ctx"] = numCtx,
-                    ["num_predict"] = 64,
-                    ["temperature"] = 0
-                }
+                ["options"] = options
             };
 
             using var content = new StringContent(body.ToJsonString(), Encoding.UTF8, "application/json");
@@ -1169,7 +1385,7 @@ public sealed class MicroBenchmarkRunner : IMicroBenchmarkRunner
             {
                 return (false, new BenchmarkContextResult(
                     candidate.Name, role, numCtx, 0, 0, 0, 0,
-                    Viable: false, Reason: "error:bad-response"));
+                    Viable: false, Reason: "error:bad-response", UseMmap: useMmap));
             }
 
             // Ollama error body: {"error": "..."}.
@@ -1179,7 +1395,7 @@ public sealed class MicroBenchmarkRunner : IMicroBenchmarkRunner
                     candidate.Name, numCtx, error);
                 return (false, new BenchmarkContextResult(
                     candidate.Name, role, numCtx, 0, 0, 0, 0,
-                    Viable: false, Reason: "oom"));
+                    Viable: false, Reason: "oom", UseMmap: useMmap));
             }
 
             // Parse metrics.
@@ -1193,7 +1409,7 @@ public sealed class MicroBenchmarkRunner : IMicroBenchmarkRunner
             {
                 return (false, new BenchmarkContextResult(
                     candidate.Name, role, numCtx, evalCount, evalDurationNs, 0, 0,
-                    Viable: false, Reason: "error:bad-metrics"));
+                    Viable: false, Reason: "error:bad-metrics", UseMmap: useMmap));
             }
 
             var decodeTps = evalCount / (evalDurationNs * 1e-9);
@@ -1205,7 +1421,7 @@ public sealed class MicroBenchmarkRunner : IMicroBenchmarkRunner
             {
                 return (false, new BenchmarkContextResult(
                     candidate.Name, role, numCtx, evalCount, evalDurationNs, 0, 0,
-                    Viable: false, Reason: "error:bad-metrics"));
+                    Viable: false, Reason: "error:bad-metrics", UseMmap: useMmap));
             }
 
             // Threshold: exactly 20.0 is viable ("at least 20").
@@ -1218,7 +1434,8 @@ public sealed class MicroBenchmarkRunner : IMicroBenchmarkRunner
                 evalCount, evalDurationNs,
                 decodeTps, prefillTps,
                 Viable: viable,
-                Reason: reason));
+                Reason: reason,
+                UseMmap: useMmap));
         }
         catch (OperationCanceledException) when (ct.IsCancellationRequested)
         {
@@ -1229,7 +1446,7 @@ public sealed class MicroBenchmarkRunner : IMicroBenchmarkRunner
             _logger.LogWarning(ex, "Benchmark of {Model} at {NumCtx} ctx failed.", candidate.Name, numCtx);
             return (false, new BenchmarkContextResult(
                 candidate.Name, role, numCtx, 0, 0, 0, 0,
-                Viable: false, Reason: $"error:exception:{ex.GetType().Name}:{ex.Message}"));
+                Viable: false, Reason: $"error:exception:{ex.GetType().Name}:{ex.Message}", UseMmap: useMmap));
         }
     }
 
