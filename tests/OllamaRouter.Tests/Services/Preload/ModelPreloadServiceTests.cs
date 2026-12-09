@@ -67,6 +67,63 @@ public class ModelPreloadServiceTests
         return obj;
     }
 
+    /// <summary>
+    /// A MoE <c>/api/show</c> fixture (task #187): <c>*.expert_count &gt; 0</c> classifies the
+    /// model as MoE via <c>ClassifyArchitecture</c> (CPU-offload-capable → no hardware veto on
+    /// small targets), <c>*.context_length</c> is the native GGUF context limit, and the
+    /// Modelfile text pins <c>num_ctx</c> (same parser shape as <see cref="DenseShow"/>).
+    /// </summary>
+    private static JsonObject MoeShow(long parameterCount, int numCtx, long nativeContextLength, int expertCount = 256, string family = "qwen4moe") => new()
+    {
+        ["model_info"] = new JsonObject
+        {
+            ["general.parameter_count"] = parameterCount,
+            [$"{family}.expert_count"] = expertCount,
+            [$"{family}.context_length"] = nativeContextLength
+        },
+        ["details"] = new JsonObject { ["family"] = family },
+        ["modelfile"] = $"# Modelfile\nPARAMETER num_ctx {numCtx}\n"
+    };
+
+    /// <summary>
+    /// Records what the service passed to the bounded load call — the wire-level observation
+    /// point of the num_ctx preserve/expansion policy (task #187): <c>NumCtx == null</c> means
+    /// <c>options.num_ctx</c> was OMITTED from <c>POST /api/generate</c> (node default kept).
+    /// </summary>
+    private sealed class LoadCapture
+    {
+        public bool Called { get; set; }
+        public string? Url { get; set; }
+        public string? Model { get; set; }
+        public int? KeepAlive { get; set; }
+        public int? NumCtx { get; set; }
+    }
+
+    /// <summary>
+    /// Scripts the load + <c>/api/ps</c> residency paths on the strict mock (mirroring
+    /// <c>PreloadAsync_IssuesLoadAndConfirmsResidency</c>) and captures the call arguments.
+    /// </summary>
+    private static LoadCapture ScriptPreloadLoad(Fleet fleet, string runningModelsUrl, string modelName)
+    {
+        var capture = new LoadCapture();
+        fleet.Catalog
+            .Setup(c => c.PreloadModelAsync(
+                It.IsAny<string?>(), It.IsAny<string>(), It.IsAny<int>(), It.IsAny<int?>(), It.IsAny<CancellationToken>()))
+            .Callback<string?, string, int, int?, CancellationToken>((url, model, keepAlive, numCtx, _) =>
+            {
+                capture.Called = true;
+                capture.Url = url;
+                capture.Model = model;
+                capture.KeepAlive = keepAlive;
+                capture.NumCtx = numCtx;
+            })
+            .ReturnsAsync(new PreloadOutcome(true));
+        fleet.Catalog
+            .Setup(c => c.GetRunningModelNamesAsync(runningModelsUrl, It.IsAny<CancellationToken>()))
+            .Returns(Task.FromResult<IReadOnlyList<string>>(new[] { modelName }));
+        return capture;
+    }
+
     private static TargetExecutionState State(RoutingTarget target, int inFlight, params string[] loaded) =>
         new(target, inFlight, loaded.Select(n => new TargetLoadedModel(n, 1_000_000)).ToList(), 0, DateTimeOffset.UtcNow, false);
 
@@ -207,15 +264,127 @@ public class ModelPreloadServiceTests
     public async Task NoExplicitIntent_UsesRecommendedWindowSoftFallback()
     {
         // Recommended = max ceiling (270k); the 128k Desktop then fails the soft gate
-        // (upper-bound preference), the Server is selected with num_ctx = intent = 270k.
+        // (upper-bound preference), the Server is selected. A soft intent NEVER forces
+        // options.num_ctx: the node's default context is preserved (task #187).
         var fleet = DesktopThenServer(serverNumCtx: 270_000);
 
         var result = await fleet.Sut.PreviewAsync(Model, null, null, null);
 
         Assert.Equal("Server", result!.SelectedTarget);
         Assert.Equal(270_000, result.ContextIntentTokens);
-        Assert.Equal(270_000, result.AppliedNumCtx);
+        Assert.Null(result.AppliedNumCtx); // soft intent: node default preserved
         Assert.False(result.Candidates.First(c => c.Target == "Desktop").Eligible);
+    }
+
+    // ------------------------------------------------------------------
+    //  num_ctx preserve / expansion policy (task #187)
+    // ------------------------------------------------------------------
+
+    /// <summary>Single-target fleet hosting one MoE model (production Qwen4-35B-A3B shape).</summary>
+    private static Fleet MoeFleet(int modelfileNumCtx, long nativeContextLength, string model = "qwen4:35b-a3b") =>
+        CreateFleet(
+            [Target("Server", ServerUrl, 98_304)],
+            new Dictionary<string, (JsonArray, IReadOnlyDictionary<string, JsonObject>)>
+            {
+                [ServerUrl] = (TagsBody((model, 20_000_000_000L)),
+                    new Dictionary<string, JsonObject> { [model] = MoeShow(35_000_000_000L, modelfileNumCtx, nativeContextLength) })
+            });
+
+    [Fact]
+    public async Task ExplicitIntentBelowModelfileDefault_PreservesNodeDefaultAndOmitsNumCtx()
+    {
+        // Production Qwen4-35B-A3B shape: Modelfile pin 262,144 + native 1,048,576 -> the MoE
+        // extensible ceiling is 1,048,576. An explicit warm-up intent of 49,152 (Ideation
+        // session warmup) must NOT force options.num_ctx: the daemon keeps its 262,144 default
+        // instead of evicting/reloading the resident runner ("runner options changed").
+        const string MoeModel = "qwen4:35b-a3b";
+        var fleet = MoeFleet(262_144, 1_048_576, MoeModel);
+        var capture = ScriptPreloadLoad(fleet, ServerUrl, MoeModel);
+
+        var result = await fleet.Sut.PreloadAsync(MoeModel, null, 49_152, null);
+
+        Assert.Equal("Server", result!.SelectedTarget);
+        Assert.True(result.LoadAccepted);
+        Assert.Null(result.AppliedNumCtx); // node default (262,144) covers the intent
+        Assert.Equal(49_152, result.ContextIntentTokens); // the explicit intent still reports
+        Assert.True(capture.Called);
+        Assert.Null(capture.NumCtx); // options.num_ctx OMITTED from POST /api/generate
+    }
+
+    [Fact]
+    public async Task SoftIntent_NeverForcesNumCtx_WhenRecommendedExceedsNodeDefault()
+    {
+        // Soft intent (parameterless preload): the recommended window is the fleet's extensible
+        // ceiling (1,048,576) — forcing THAT as options.num_ctx would evict the node's resident
+        // 262,144-default runner. The warm-up must never force a context size.
+        const string MoeModel = "qwen4:35b-a3b";
+        var fleet = MoeFleet(262_144, 1_048_576, MoeModel);
+        var capture = ScriptPreloadLoad(fleet, ServerUrl, MoeModel);
+
+        var result = await fleet.Sut.PreloadAsync(MoeModel, null, null, null);
+
+        Assert.Equal("Server", result!.SelectedTarget);
+        Assert.True(result.LoadAccepted);
+        Assert.Null(result.AppliedNumCtx); // soft intent: never force
+        Assert.Equal(1_048_576, result.ContextIntentTokens); // soft fallback still reported
+        Assert.True(capture.Called);
+        Assert.Null(capture.NumCtx);
+    }
+
+    [Fact]
+    public async Task ExplicitIntentAboveModelfileDefault_PinsMinIntentCeiling()
+    {
+        // Expansion: 500,000 exceeds the node's 262,144 default (and fits the 1,048,576
+        // extensible ceiling) -> options.num_ctx = min(intent, ceiling) = 500,000.
+        const string MoeModel = "qwen4:35b-a3b";
+        var fleet = MoeFleet(262_144, 1_048_576, MoeModel);
+        var capture = ScriptPreloadLoad(fleet, ServerUrl, MoeModel);
+
+        var result = await fleet.Sut.PreloadAsync(MoeModel, null, 500_000, null);
+
+        Assert.Equal("Server", result!.SelectedTarget);
+        Assert.True(result.LoadAccepted);
+        Assert.Equal(500_000, result.AppliedNumCtx);
+        Assert.True(capture.Called);
+        Assert.Equal(500_000, capture.NumCtx);
+    }
+
+    [Fact]
+    public async Task ExplicitIntentBelowOllamaDefault_OnUnpinnedModel_PreservesDaemonDefault()
+    {
+        // Shrink guard: an UNPINNED model still runs at the daemon's Ollama 4096 default
+        // (the CDefault rule), so an explicit intent of 2,048 must also be preserved —
+        // forcing num_ctx = 2048 would shrink/evict a resident default-context runner.
+        var fleet = DesktopThenServer();
+        var capture = ScriptPreloadLoad(fleet, DesktopUrl, Model);
+
+        var result = await fleet.Sut.PreloadAsync(Model, null, 2_048, null);
+
+        Assert.Equal("Desktop", result!.SelectedTarget);
+        Assert.True(result.LoadAccepted);
+        Assert.Null(result.AppliedNumCtx); // effective default 4096 >= intent 2048
+        Assert.Equal(2_048, result.ContextIntentTokens);
+        Assert.True(capture.Called);
+        Assert.Null(capture.NumCtx);
+    }
+
+    [Fact]
+    public async Task ExplicitIntentAboveMoeExtensibleCeiling_StillRejected()
+    {
+        // Eligibility gating is UNCHANGED by the policy: pin 262,144 + native 262,144 ->
+        // ceiling 262,144; a 270,000 intent is still skipped (no expansion past the ceiling).
+        const string MoeModel = "qwen4:35b-a3b";
+        var fleet = MoeFleet(262_144, 262_144, MoeModel);
+
+        var result = await fleet.Sut.PreviewAsync(MoeModel, null, 270_000, null);
+
+        Assert.NotNull(result);
+        Assert.Null(result!.SelectedTarget);
+        Assert.Null(result.Error);
+        Assert.Contains("no eligible target", result.Reason);
+        var candidate = Assert.Single(result.Candidates);
+        Assert.False(candidate.Eligible);
+        Assert.Equal("context ceiling 262144 below intent 270000", candidate.SkipReason);
     }
 
     // ------------------------------------------------------------------

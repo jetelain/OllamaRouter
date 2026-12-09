@@ -39,9 +39,13 @@ public sealed record RouterModelPreloadCandidate(
 /// <summary>
 /// Response of <c>POST /api/router/models/{*modelName}/preload</c> and
 /// <c>GET /api/router/models/{*modelName}/preload/preview</c> (task #44): the selected
-/// target, the effective <c>keep_alive</c> (seconds; -1 = indefinitely) and the exact
-/// <c>num_ctx</c> actually applied (<c>min(intent, selected ceiling)</c>), the active context
-/// intent (request value or recommendedContextWindow soft fallback), the load acceptance
+/// target, the effective <c>keep_alive</c> (seconds; -1 = indefinitely) and the
+/// <c>num_ctx</c> outcome — null (the key is OMITTED from the JSON) = the selected node's
+/// default context is preserved (soft intent, or the node's effective default — Modelfile
+/// num_ctx ?? Ollama 4096 — already covers the explicit intent), otherwise the explicit
+/// expansion override <c>min(intent, selected ceiling)</c> (an explicit intent above the node
+/// default), the active context intent (request value or recommendedContextWindow soft
+/// fallback), the load acceptance
 /// and bounded /api/ps residency confirmation flags plus the load-call wall-clock (all
 /// null on the side-effect-free preview), the full candidate evaluation and the
 /// human-readable selection reason. This shape is only emitted for 200 — the 404/503

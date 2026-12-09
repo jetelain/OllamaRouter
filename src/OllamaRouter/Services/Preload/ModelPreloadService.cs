@@ -1,5 +1,6 @@
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Options;
+using System.Globalization;
 using OllamaRouter.Endpoints.RouterApi.Shared;
 using OllamaRouter.Options;
 using OllamaRouter.Services.Hardware;
@@ -132,7 +133,9 @@ public sealed class ModelPreloadService : IModelPreloadService
         var resolvedName = selection.ResolvedModel!;
         var intent = selection.Intent!.Value;
         var appliedKeepAlive = keepAliveSeconds ?? selected.GetEffectivePreloadKeepAliveSeconds(_options.CurrentValue, _fleetHardware);
-        var appliedNumCtx = Math.Min(intent, selection.SelectedCeiling!.Value);
+        // num_ctx policy (task #187): preserve the node's default context unless an explicit
+        // intent requires an expansion override (see ResolveAppliedNumCtx).
+        var appliedNumCtx = ResolveAppliedNumCtx(contextIntentTokens, selection.SelectedModelfileNumCtx, selection.SelectedCeiling!.Value);
 
         bool? loadAccepted = null;
         bool? residencyConfirmed = null;
@@ -163,10 +166,15 @@ public sealed class ModelPreloadService : IModelPreloadService
 
         var winner = selection.Candidates
             .FirstOrDefault(c => string.Equals(c.Target, selected.Name, StringComparison.OrdinalIgnoreCase));
-        var reason = $"selected {selected.Name}: in-flight {winner.InFlightRequests}, context ceiling {winner.ContextCeiling} covers intent {intent} tokens, keep_alive {appliedKeepAlive}";
+        var numCtxClause = appliedNumCtx is { } pinned
+            ? $", num_ctx {pinned} pinned (node default below intent)"
+            : contextIntentTokens is null
+                ? ", node default context preserved (soft intent)"
+                : ", node default context preserved (node default covers intent)";
+        var reason = $"selected {selected.Name}: in-flight {winner.InFlightRequests}, context ceiling {winner.ContextCeiling} covers intent {intent} tokens, keep_alive {appliedKeepAlive}{numCtxClause}";
         _logger.LogInformation(
             "Preload '{Model}' on '{Target}' (keep_alive {KeepAlive}, num_ctx {NumCtx}): accepted={Accepted}, residency={Residency}, {Duration} ms",
-            resolvedName, selected.Name, appliedKeepAlive, appliedNumCtx, loadAccepted, residencyConfirmed, durationMs);
+            resolvedName, selected.Name, appliedKeepAlive, appliedNumCtx?.ToString(CultureInfo.InvariantCulture) ?? "node-default", loadAccepted, residencyConfirmed, durationMs);
 
         return new ModelPreloadResult(
             Model: resolvedName,
@@ -188,7 +196,43 @@ public sealed class ModelPreloadService : IModelPreloadService
         OllamaTargetOptions? Selected,
         int? Intent,
         int? SelectedCeiling,
-        IReadOnlyList<PreloadCandidateEvaluation> Candidates);
+        IReadOnlyList<PreloadCandidateEvaluation> Candidates,
+        int? SelectedModelfileNumCtx);
+
+    /// <summary>
+    /// The <c>num_ctx</c> policy of the preload load call (task #187): a NULL result preserves
+    /// the selected node's default context — <c>options.num_ctx</c> is omitted from
+    /// <c>POST /api/generate</c> and the daemon keeps its Modelfile default, which avoids the
+    /// "runner options changed" eviction/reload of an already-resident runner (a large-model
+    /// reload can exceed the bounded PreloadLoad timeout and leave the node with no model).
+    /// A non-null result is the explicit expansion override <c>min(intent, selected ceiling)</c>,
+    /// sent ONLY when the caller specified an intent the node's default cannot satisfy.
+    /// The node's EFFECTIVE default is the codebase's <c>CDefault</c> rule (Modelfile num_ctx ??
+    /// <see cref="ModelCapabilityEngine.OllamaDefaultContext"/> — the daemon's actual default
+    /// context), read from the SAME merged metadata the ceiling was derived from; an unpinned
+    /// model still runs at the Ollama 4096 default, so an intent at or below it is preserved too
+    /// (no shrink/eviction of a resident default-context runner).
+    /// </summary>
+    private static int? ResolveAppliedNumCtx(int? contextIntentTokens, int? selectedModelfileNumCtx, int selectedCeiling)
+    {
+        if (contextIntentTokens is not { } intent)
+        {
+            // Soft intent (best-effort warm-up): NEVER force a context size.
+            return null;
+        }
+
+        var effectiveDefault = selectedModelfileNumCtx ?? ModelCapabilityEngine.OllamaDefaultContext;
+        if (effectiveDefault >= intent)
+        {
+            // The node's default context already covers the explicit intent — forcing
+            // num_ctx (even to the SAME size) would evict and reload the resident runner.
+            return null;
+        }
+
+        // Expansion: the node's default is below the explicit intent — provision at least the
+        // requested context, clamped to the node's ceiling.
+        return Math.Min(intent, selectedCeiling);
+    }
 
     /// <summary>
     /// One internal per-target gate result before ranking.
@@ -202,6 +246,13 @@ public sealed class ModelPreloadService : IModelPreloadService
         public int InFlightRequests { get; init; }
         public bool IsResident { get; init; }
         public int ContextCeiling { get; set; } = ModelCapabilityEngine.OllamaDefaultContext;
+
+        /// <summary>
+        /// The node's Modelfile <c>num_ctx</c> pin from the SAME merged metadata the ceiling was
+        /// derived from (null = unpinned → the daemon runs at its Ollama default context).
+        /// </summary>
+        public int? NodeModelfileNumCtx { get; set; }
+
         public bool ServerClass { get; init; }
         public ModelMetadata? Metadata { get; set; }
     }
@@ -233,7 +284,7 @@ public sealed class ModelPreloadService : IModelPreloadService
 
         if (resolved is null)
         {
-            return new Selection(null, "model not found", null, contextIntentTokens, null, []);
+            return new Selection(null, "model not found", null, contextIntentTokens, null, [], null);
         }
 
         // ---- 2. Optional pin: overrides SELECTION (not the safety gates) — a pinned-but-
@@ -245,7 +296,7 @@ public sealed class ModelPreloadService : IModelPreloadService
                 string.Equals(t.Name, pinnedTarget, StringComparison.OrdinalIgnoreCase));
             if (pinned is null)
             {
-                return new Selection(resolved, $"target not found: {pinnedTarget}", null, contextIntentTokens, null, []);
+                return new Selection(resolved, $"target not found: {pinnedTarget}", null, contextIntentTokens, null, [], null);
             }
 
             toEvaluate = [pinned];
@@ -334,8 +385,12 @@ public sealed class ModelPreloadService : IModelPreloadService
                 continue;
             }
 
+            // The SAME merged metadata feeds the capability derivation AND the node-default-
+            // context preserve decision: when the target's /api/show is degraded, the
+            // fleet-primary pin applies consistently and ceiling/default can never diverge.
+            var merged = RouterApiSharedHelpers.MergeMetadata(meta, primaryMetadata);
             var capability = _capabilityEngine!.DeriveCapability(
-                RouterApiSharedHelpers.MergeMetadata(meta, primaryMetadata),
+                merged,
                 entry.Target.Name!, entry.Target, pinnedArchitecture);
             if (!capability.HardwareCapable)
             {
@@ -350,6 +405,7 @@ public sealed class ModelPreloadService : IModelPreloadService
             entry.ContextCeiling = capability.IsCpuOffloadCapable
                 ? ModelCapabilityEngine.GetMoeExtensibleCapacity(capability, thresholds?.MaxContextTokens)
                 : capability.CMax;
+            entry.NodeModelfileNumCtx = merged.ModelfileNumCtx;
             recommended = Math.Max(recommended, entry.ContextCeiling);
         }
 
@@ -415,7 +471,8 @@ public sealed class ModelPreloadService : IModelPreloadService
             Selected: selected?.Target,
             Intent: intent,
             SelectedCeiling: selected?.ContextCeiling,
-            Candidates: candidates);
+            Candidates: candidates,
+            SelectedModelfileNumCtx: selected?.NodeModelfileNumCtx);
     }
 
     // ------------------------------------------------------------------

@@ -53,7 +53,9 @@ public class MeshPreloadScenarios
     public async Task Preload_LargeContextIntent_LandsOnCapableServerDaemon()
     {
         // Desktop dense ceiling = 49,152 (Modelfile pin) < 260k + margin -> ineligible;
-        // server dense ceiling = 270,000 -> the only eligible hoster.
+        // server dense ceiling = 270,000 -> the only eligible hoster. The server's 270,000
+        // Modelfile default COVERS the 260,000 intent, so the load preserves the node default
+        // (no options.num_ctx — no "runner options changed" eviction; task #187).
         var desktop = new FakeOllamaDaemon("desktop", [SmallDense("preload-big:latest", 49_152)], capacity: 1) { MaxVramMB = 16_384 };
         var server = new FakeOllamaDaemon("server", [SmallDense("preload-big:latest", 270_000)], capacity: 2) { MaxVramMB = 98_304 };
         await Task.WhenAll(desktop.StartAsync(), server.StartAsync());
@@ -71,18 +73,18 @@ public class MeshPreloadScenarios
         var body = ReadJson(response).AsObject()!;
         Assert.Equal("server", body["selectedTarget"]!.GetValue<string>());
         Assert.Equal(-1, body["keepAliveSeconds"]!.GetValue<int>()); // server class default (indefinite)
-        Assert.Equal(260_000, body["numCtx"]!.GetValue<int>()); // min(intent, selected ceiling)
+        Assert.Null(body["numCtx"]); // node default (270,000 pin) covers the intent -> preserved (key omitted)
         Assert.True((bool)body["loadAccepted"]!);
         Assert.True((bool)body["residencyConfirmed"]!);
         var candidates = body["candidates"]!.AsArray();
         Assert.False((bool)candidates.First(c => c!["target"]!.GetValue<string>() == "desktop")["eligible"]!);
 
-        // The load call hit ONLY the server daemon, with the exact payload, and the daemon's
-        // /api/ps now reflects the residency.
+        // The load call hit ONLY the server daemon, WITHOUT options.num_ctx (the daemon keeps
+        // its Modelfile default), and the daemon's /api/ps now reflects the residency.
         var payload = server.LastGeneratePayload("preload-big:latest");
         Assert.NotNull(payload);
         Assert.Equal(-1, payload!.Value.KeepAliveSeconds);
-        Assert.Equal(260_000, payload.Value.NumCtx);
+        Assert.Null(payload.Value.NumCtx); // node default preserved: no forced num_ctx
         Assert.Empty(desktop.GenerateHits());
         Assert.True(await MeshTestHelpers.WaitForLoadedAsync(router, "server", "preload-big:latest", TimeSpan.FromSeconds(5)),
             "the server daemon /api/ps must list the preloaded model");
@@ -134,6 +136,9 @@ public class MeshPreloadScenarios
             var payload = desktop.LastGeneratePayload("preload-busy:latest");
             Assert.NotNull(payload);
             Assert.Equal(900, payload!.Value.KeepAliveSeconds);
+            // Expansion guard (task #187): the desktop is UNPINNED (daemon default 4096 < the
+            // 8192 intent), so options.num_ctx = min(intent, ceiling) is still sent.
+            Assert.Equal(8192, payload.Value.NumCtx);
         }
         finally
         {

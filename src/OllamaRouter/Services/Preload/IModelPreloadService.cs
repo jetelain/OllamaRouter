@@ -25,9 +25,13 @@ public sealed record PreloadCandidateEvaluation(
 /// <summary>
 /// Full result of a model preload selection (and, for the POST path, execution): the resolved
 /// model name, the selected target (null when nothing qualified → 503 mapping), the effective
-/// keep-alive (seconds; -1 = indefinitely) and the exact <c>num_ctx</c> applied
-/// (<c>min(intent, selected ceiling)</c>), the active context intent (request value or the
-/// model's recommendedContextWindow soft fallback), the load acceptance / residency
+/// keep-alive (seconds; -1 = indefinitely) and the <c>num_ctx</c> outcome — null = the selected
+/// node's DEFAULT context is preserved (soft intent, or the node's effective default — Modelfile
+/// num_ctx ?? Ollama 4096 — already covers the explicit intent; the daemon keeps its Modelfile
+/// default and the field is omitted from the wire JSON), otherwise the explicit expansion
+/// override <c>min(intent, selected ceiling)</c> (an explicit intent above the node default),
+/// the active context intent (request value or the model's recommendedContextWindow soft
+/// fallback), the load acceptance / residency
 /// confirmation flags (null on the side-effect-free preview and on the 404/503 shapes), the
 /// load-call wall-clock, the full candidate evaluation (every effective target in declaration
 /// order with skip reasons), the human-readable selection reason, and the 404 error string

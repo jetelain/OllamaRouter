@@ -187,12 +187,13 @@ public class RouterModelPreloadTests
 
         // Source-generated camelCase shape, all documented fields present. The parameterless
         // request uses the recommended-window soft intent (128k fallback = both ceilings),
-        // which is above the large-intent bar -> the server-class node is preferred.
+        // which is above the large-intent bar -> the server-class node is preferred. A soft
+        // intent NEVER forces options.num_ctx (task #187): the node's default context is
+        // preserved, so the wire response OMITS the numCtx key (WhenWritingNull).
         Assert.Equal(Model, body["model"]!.GetValue<string>());
         Assert.Equal("Server", body["selectedTarget"]!.GetValue<string>());
         Assert.Equal(-1, body["keepAliveSeconds"]!.GetValue<int>()); // server class default (indefinite)
-        Assert.Equal(131_072, body["numCtx"]!.GetValue<int>()); // min(intent, selected ceiling)
-        Assert.NotNull(body["numCtx"]);
+        Assert.Null(body["numCtx"]); // soft intent: node default preserved (key omitted)
         Assert.NotNull(body["contextIntentTokens"]);
         Assert.True((bool)body["loadAccepted"]!);
         Assert.True((bool)body["residencyConfirmed"]!);
