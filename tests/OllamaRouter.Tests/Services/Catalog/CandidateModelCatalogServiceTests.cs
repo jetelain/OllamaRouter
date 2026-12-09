@@ -774,6 +774,91 @@ public sealed class CandidateModelCatalogServiceTests : IDisposable
         Assert.Contains("duplicate benchmark", error, StringComparison.OrdinalIgnoreCase);
     }
 
+    // ------------------------------------------------------------------
+    //  Task #182: mmapOffloadableWeightsMB catalog metadata validation
+    // ------------------------------------------------------------------
+
+    /// <summary>
+    /// Flint:q4-shaped entry with an explicit <c>estimatedWeightsMB: 35422</c> anchor; the
+    /// trailing <c>mmapOffloadableWeightsMB</c> line is injected raw (null = the key is
+    /// omitted entirely — the pre-#182 wire/file shape).
+    /// </summary>
+    private static string BuildMmapMetadataCatalogJson(string? mmapOffloadableLiteral)
+    {
+        var mmapLine = mmapOffloadableLiteral is null
+            ? string.Empty
+            : $",\n          \"mmapOffloadableWeightsMB\": {mmapOffloadableLiteral}";
+        return $$"""
+        {
+          "schemaVersion": 1,
+          "models": [
+            {
+              "name": "jetelain/Flint:q4",
+              "roles": ["AgenticChat"],
+              "architecture": "MoE",
+              "totalParams": 39800000000,
+              "activeParams": 2500000000,
+              "quantization": "UD-Q4_K_XL",
+              "bitsPerWeight": 4,
+              "layers": 49,
+              "kvHeads": 2,
+              "headDim": 128,
+              "nativeContext": 262144,
+              "defaultContext": 131072,
+              "modelClass": "MoE",
+              "allowCpuOffload": true,
+              "estimatedWeightsMB": 35422{{mmapLine}}
+            }
+          ]
+        }
+        """;
+    }
+
+    [Fact]
+    public void ParseAndValidate_ValidMmapOffloadableWeights_LoadsAndRoundTrips()
+    {
+        var json = BuildMmapMetadataCatalogJson("10987");
+        Assert.True(CandidateModelCatalogOptions.TryParseAndValidateDocument(json, out var catalog, out _, out var error));
+        Assert.Null(error);
+        var model = Assert.Single(catalog!.Models);
+        Assert.Equal(10_987.0, model.MmapOffloadableWeightsMB);
+
+        var roundTripped = JsonSerializer.Deserialize(
+            JsonSerializer.Serialize(model, OllamaRouterJsonSerializerContext.Default.CandidateModel),
+            OllamaRouterJsonSerializerContext.Default.CandidateModel);
+        Assert.NotNull(roundTripped);
+        // Field-wise pins (whole-record equality compares the two Roles list instances by
+        // reference — a pre-existing STJ/record-shape quirk, unrelated to #182).
+        Assert.Equal(model.Name, roundTripped!.Name);
+        Assert.Equal(10_987.0, roundTripped.MmapOffloadableWeightsMB);
+    }
+
+    [Theory]
+    [InlineData("0")]      // non-positive
+    [InlineData("-5")]     // negative
+    [InlineData("1e999")]  // STJ parses to +∞ (no throw) → the non-finite branch
+    [InlineData("35422")]  // EQUAL to estimatedWeightsMB → strictly-less bound rejects it
+    [InlineData("40000")]  // greater than the effective weights
+    public void ParseAndValidate_InvalidMmapOffloadableWeights_ReturnsFalse(string mmapLiteral)
+    {
+        var json = BuildMmapMetadataCatalogJson(mmapLiteral);
+        Assert.False(CandidateModelCatalogOptions.TryParseAndValidateDocument(json, out _, out _, out var error));
+        Assert.Contains("mmapOffloadableWeightsMB", error, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void ParseAndValidate_EntryWithoutMmapKey_Loads_WithNullMmapMetadata()
+    {
+        // Backward compatibility: pre-#182 persisted/remote catalog files omit the key and
+        // deserialize to null (not offloadable).
+        var json = BuildMmapMetadataCatalogJson(mmapOffloadableLiteral: null);
+        Assert.DoesNotContain("mmapOffloadableWeightsMB", json, StringComparison.Ordinal);
+        Assert.True(CandidateModelCatalogOptions.TryParseAndValidateDocument(json, out var catalog, out _, out var error));
+        Assert.Null(error);
+        var model = Assert.Single(catalog!.Models);
+        Assert.Null(model.MmapOffloadableWeightsMB);
+    }
+
     [Fact]
     public async Task StartAsync_CancelledStartupToken_DoesNotStopBackgroundRefreshLoop()
     {

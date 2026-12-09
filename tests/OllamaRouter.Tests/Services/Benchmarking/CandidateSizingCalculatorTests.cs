@@ -189,26 +189,26 @@ public class CandidateSizingCalculatorTests
 
     [Theory]
     [InlineData("jetelain/Flint:q4", "MoE", "UD-Q4_K_XL", 4, 39_800_000_000L, 2_500_000_000L, 49, 2, 128, 131_072,
-        CandidateModelClass.MoE, true, 23_859.0, 2_048.0, "Flint", 8)]
+        CandidateModelClass.MoE, true, 23_859.0, 2_048.0, "Flint", 8, null)]
     [InlineData("jetelain/Flint:q8", "MoE", "Q8_0", 8, 39_800_000_000L, 2_500_000_000L, 49, 2, 128, 131_072,
-        CandidateModelClass.MoE, true, 40_346.0, 2_048.0, "Flint", 7)]
+        CandidateModelClass.MoE, true, 40_346.0, 2_048.0, "Flint", 7, null)]
     [InlineData("jetelain/Qwen3.6-35B-A3B:q4", "MoE", "UD-Q4_K_XL", 4, 35_000_000_000L, 3_200_000_000L, 41, 2, 128, 65_536,
-        CandidateModelClass.MoE, true, 22_528.0, 22_528.0, "Qwen3.6-35B-A3B", 6)]
+        CandidateModelClass.MoE, true, 22_528.0, 22_528.0, "Qwen3.6-35B-A3B", 6, null)]
     [InlineData("jetelain/Qwen3.6-35B-A3B:code", "MoE", "UD-Q8_K_XL", 8, 35_000_000_000L, 3_200_000_000L, 41, 2, 128, 131_072,
-        CandidateModelClass.MoE, true, 40_960.0, 22_528.0, "Qwen3.6-35B-A3B", 5)]
+        CandidateModelClass.MoE, true, 40_960.0, 22_528.0, "Qwen3.6-35B-A3B", 5, null)]
     [InlineData("jetelain/Qwen3.8-27B:iq3", "Dense", "UD-IQ3_S", 3, 27_800_000_000L, null, 65, 4, 256, 49_152,
-        CandidateModelClass.Expert, false, 12_288.0, 65_536.0, "Qwen3.8-27B", 4)]
+        CandidateModelClass.Expert, false, 12_288.0, 65_536.0, "Qwen3.8-27B", 4, null)]
     [InlineData("jetelain/Qwen3.8-27B:latest", "Dense", "UD-Q4_K_XL", 4, 27_800_000_000L, null, 65, 4, 256, 131_072,
-        CandidateModelClass.Expert, false, 18_944.0, 65_536.0, "Qwen3.8-27B", 3)]
+        CandidateModelClass.Expert, false, 18_944.0, 65_536.0, "Qwen3.8-27B", 3, null)]
     [InlineData("jetelain/Qwen4-35B-A3B:q4", "MoE", "UD-Q4_K_XL", 4, 56_400_000_000L, 3_000_000_000L, 41, 2, 256, 131_072,
-        CandidateModelClass.MoE, true, 35_422.0, 12_288.0, "Qwen4-35B-A3B", 2)]
+        CandidateModelClass.MoE, true, 35_422.0, 12_288.0, "Qwen4-35B-A3B", 2, 10_987.0)]
     [InlineData("jetelain/Qwen4-35B-A3B:q8", "MoE", "UD-Q8_K_XL", 8, 56_400_000_000L, 3_000_000_000L, 41, 2, 256, 131_072,
-        CandidateModelClass.MoE, true, 60_266.0, 12_288.0, "Qwen4-35B-A3B", 1)]
+        CandidateModelClass.MoE, true, 60_266.0, 12_288.0, "Qwen4-35B-A3B", 1, 20_760.0)]
     public void DefaultModels_EntryValues_MatchTheCuratedSpec(
         string name, string architecture, string quantization, int bitsPerWeight, long totalParams,
         long? activeParams, int layers, int kvHeads, int headDim, int defaultContext,
         CandidateModelClass modelClass, bool allowCpuOffload, double estimatedWeightsMB,
-        double kvBytesPerToken, string family, int qualityRank)
+        double kvBytesPerToken, string family, int qualityRank, double? expectedMmapOffloadableWeightsMB)
     {
         var model = Default(name);
         Assert.Equal(architecture, model.Architecture);
@@ -226,6 +226,9 @@ public class CandidateSizingCalculatorTests
         Assert.Equal(kvBytesPerToken, model.KvBytesPerToken);
         Assert.Equal(family, model.Family);
         Assert.Equal(qualityRank, model.QualityRank);
+        // Task #182: exactly the two Qwen4 entries carry SSD-offloadable Engram weights;
+        // every other curated entry (and all synthetic models) stays null.
+        Assert.Equal(expectedMmapOffloadableWeightsMB, model.MmapOffloadableWeightsMB);
     }
 
     // ------------------------------------------------------------------
@@ -326,6 +329,20 @@ public class CandidateSizingCalculatorTests
     /// <summary>TTM88: 88 GB TTM VRAM pool (90 112 MiB) on a 96 GB server.</summary>
     private static NodeHardwareProfile Ttm88() => Profile(90_112, systemRamMB: 98_304);
 
+    // Task #182 AC profiles (NEW helpers — distinct from the U64/U96 matrix profiles):
+
+    /// <summary>Aiserver2: 60 416 MiB unified memory (the 64 GB-class AC node).</summary>
+    private static NodeHardwareProfile Aiserver2() => Profile(60_416, systemRamMB: 65_536, unified: true);
+
+    /// <summary>U96Ai: 93 184 MiB unified memory (the 96 GB-class AC node).</summary>
+    private static NodeHardwareProfile U96Ai() => Profile(93_184, systemRamMB: 98_304, unified: true);
+
+    /// <summary>U32: 32 768 MiB unified memory.</summary>
+    private static NodeHardwareProfile U32() => Profile(32_768, systemRamMB: 32_768, unified: true);
+
+    /// <summary>Laptop8x32: 8 GB discrete GPU + 32 GB RAM (non-unified laptop).</summary>
+    private static NodeHardwareProfile Laptop8x32() => Profile(8_192, systemRamMB: 32_768);
+
     private static NodeHardwareProfile ProfileById(string id) => id switch
     {
         "P8" => P8(),
@@ -341,98 +358,104 @@ public class CandidateSizingCalculatorTests
     // ------------------------------------------------------------------
     // Limits: P8 7 536.64 / P16 15 073.28 / U64 60 293.12 / U96 90 439.68 / TTM88 82 903.04 MiB.
     // Rungs: P8 @16k/131k/256k, P16 @32k/48k/128k(131 072), U64/U96/TTM88 @256k.
+    // Task #182: the trailing expectedRequiresMmap column is true ONLY on the two q8/U64
+    // rungs (32k + 256k) — standard residency 60 650 / 63 338 exceeds the 60 293.12 limit,
+    // the lazy-mmap fallback (41 938.0 / 44 626.0) rescues them. All 77 other rows keep
+    // their pre-#182 verdict (Flint/Qwen3.6 carry no mmap metadata; q4 standard-fits).
 
     [Theory]
-    [InlineData("jetelain/Flint:q4", "P8", 16_384, MemoryFitStatus.Fits)]
-    [InlineData("jetelain/Flint:q4", "P8", 131_072, MemoryFitStatus.Fits)]
-    [InlineData("jetelain/Flint:q4", "P8", 262_144, MemoryFitStatus.Fits)]
-    [InlineData("jetelain/Flint:q4", "P16", 32_768, MemoryFitStatus.Fits)]
-    [InlineData("jetelain/Flint:q4", "P16", 49_152, MemoryFitStatus.Fits)]
-    [InlineData("jetelain/Flint:q4", "P16", 131_072, MemoryFitStatus.Fits)]
-    [InlineData("jetelain/Flint:q4", "P16", 262_144, MemoryFitStatus.Fits)]
-    [InlineData("jetelain/Flint:q4", "U64", 262_144, MemoryFitStatus.Fits)]
-    [InlineData("jetelain/Flint:q4", "U96", 262_144, MemoryFitStatus.Fits)]
-    [InlineData("jetelain/Flint:q4", "TTM88", 262_144, MemoryFitStatus.Fits)]
-    [InlineData("jetelain/Flint:q8", "P8", 16_384, MemoryFitStatus.Fits)]
-    [InlineData("jetelain/Flint:q8", "P8", 131_072, MemoryFitStatus.Fits)]
-    [InlineData("jetelain/Flint:q8", "P8", 262_144, MemoryFitStatus.Fits)]
-    [InlineData("jetelain/Flint:q8", "P16", 32_768, MemoryFitStatus.Fits)]
-    [InlineData("jetelain/Flint:q8", "P16", 49_152, MemoryFitStatus.Fits)]
-    [InlineData("jetelain/Flint:q8", "P16", 131_072, MemoryFitStatus.Fits)]
-    [InlineData("jetelain/Flint:q8", "P16", 262_144, MemoryFitStatus.Fits)]
-    [InlineData("jetelain/Flint:q8", "U64", 262_144, MemoryFitStatus.Fits)]
-    [InlineData("jetelain/Flint:q8", "U96", 262_144, MemoryFitStatus.Fits)]
-    [InlineData("jetelain/Flint:q8", "TTM88", 262_144, MemoryFitStatus.Fits)]
-    [InlineData("jetelain/Qwen3.6-35B-A3B:q4", "P8", 16_384, MemoryFitStatus.Fits)]
-    [InlineData("jetelain/Qwen3.6-35B-A3B:q4", "P8", 131_072, MemoryFitStatus.Fits)]
-    [InlineData("jetelain/Qwen3.6-35B-A3B:q4", "P8", 262_144, MemoryFitStatus.Fits)]
-    [InlineData("jetelain/Qwen3.6-35B-A3B:q4", "P16", 32_768, MemoryFitStatus.Fits)]
-    [InlineData("jetelain/Qwen3.6-35B-A3B:q4", "P16", 49_152, MemoryFitStatus.Fits)]
-    [InlineData("jetelain/Qwen3.6-35B-A3B:q4", "P16", 131_072, MemoryFitStatus.Fits)]
-    [InlineData("jetelain/Qwen3.6-35B-A3B:q4", "P16", 262_144, MemoryFitStatus.Fits)]
-    [InlineData("jetelain/Qwen3.6-35B-A3B:q4", "U64", 262_144, MemoryFitStatus.Fits)]
-    [InlineData("jetelain/Qwen3.6-35B-A3B:q4", "U96", 262_144, MemoryFitStatus.Fits)]
-    [InlineData("jetelain/Qwen3.6-35B-A3B:q4", "TTM88", 262_144, MemoryFitStatus.Fits)]
-    [InlineData("jetelain/Qwen3.6-35B-A3B:code", "P8", 16_384, MemoryFitStatus.Fits)]
-    [InlineData("jetelain/Qwen3.6-35B-A3B:code", "P8", 131_072, MemoryFitStatus.Fits)]
-    [InlineData("jetelain/Qwen3.6-35B-A3B:code", "P8", 262_144, MemoryFitStatus.PrunedKvCache)]
-    [InlineData("jetelain/Qwen3.6-35B-A3B:code", "P16", 32_768, MemoryFitStatus.Fits)]
-    [InlineData("jetelain/Qwen3.6-35B-A3B:code", "P16", 49_152, MemoryFitStatus.Fits)]
-    [InlineData("jetelain/Qwen3.6-35B-A3B:code", "P16", 131_072, MemoryFitStatus.Fits)]
-    [InlineData("jetelain/Qwen3.6-35B-A3B:code", "P16", 262_144, MemoryFitStatus.Fits)]
-    [InlineData("jetelain/Qwen3.6-35B-A3B:code", "U64", 262_144, MemoryFitStatus.Fits)]
-    [InlineData("jetelain/Qwen3.6-35B-A3B:code", "U96", 262_144, MemoryFitStatus.Fits)]
-    [InlineData("jetelain/Qwen3.6-35B-A3B:code", "TTM88", 262_144, MemoryFitStatus.Fits)]
-    [InlineData("jetelain/Qwen3.8-27B:iq3", "P8", 16_384, MemoryFitStatus.PrunedWeights)]
-    [InlineData("jetelain/Qwen3.8-27B:iq3", "P8", 131_072, MemoryFitStatus.PrunedWeights)]
-    [InlineData("jetelain/Qwen3.8-27B:iq3", "P8", 262_144, MemoryFitStatus.PrunedWeights)]
-    [InlineData("jetelain/Qwen3.8-27B:iq3", "P16", 32_768, MemoryFitStatus.Fits)]
-    [InlineData("jetelain/Qwen3.8-27B:iq3", "P16", 49_152, MemoryFitStatus.PrunedKvCache)]
-    [InlineData("jetelain/Qwen3.8-27B:iq3", "P16", 131_072, MemoryFitStatus.PrunedKvCache)]
-    [InlineData("jetelain/Qwen3.8-27B:iq3", "U64", 262_144, MemoryFitStatus.Fits)]
-    [InlineData("jetelain/Qwen3.8-27B:iq3", "U96", 262_144, MemoryFitStatus.Fits)]
-    [InlineData("jetelain/Qwen3.8-27B:iq3", "TTM88", 262_144, MemoryFitStatus.Fits)]
-    [InlineData("jetelain/Qwen3.8-27B:latest", "P8", 16_384, MemoryFitStatus.PrunedWeights)]
-    [InlineData("jetelain/Qwen3.8-27B:latest", "P8", 131_072, MemoryFitStatus.PrunedWeights)]
-    [InlineData("jetelain/Qwen3.8-27B:latest", "P8", 262_144, MemoryFitStatus.PrunedWeights)]
-    [InlineData("jetelain/Qwen3.8-27B:latest", "P16", 32_768, MemoryFitStatus.PrunedWeights)]
-    [InlineData("jetelain/Qwen3.8-27B:latest", "P16", 49_152, MemoryFitStatus.PrunedWeights)]
-    [InlineData("jetelain/Qwen3.8-27B:latest", "P16", 131_072, MemoryFitStatus.PrunedWeights)]
-    [InlineData("jetelain/Qwen3.8-27B:latest", "U64", 262_144, MemoryFitStatus.Fits)]
-    [InlineData("jetelain/Qwen3.8-27B:latest", "U96", 262_144, MemoryFitStatus.Fits)]
-    [InlineData("jetelain/Qwen3.8-27B:latest", "TTM88", 262_144, MemoryFitStatus.Fits)]
-    [InlineData("jetelain/Qwen4-35B-A3B:q4", "P8", 16_384, MemoryFitStatus.Fits)]
-    [InlineData("jetelain/Qwen4-35B-A3B:q4", "P8", 131_072, MemoryFitStatus.Fits)]
-    [InlineData("jetelain/Qwen4-35B-A3B:q4", "P8", 262_144, MemoryFitStatus.Fits)]
-    [InlineData("jetelain/Qwen4-35B-A3B:q4", "P16", 32_768, MemoryFitStatus.Fits)]
-    [InlineData("jetelain/Qwen4-35B-A3B:q4", "P16", 49_152, MemoryFitStatus.Fits)]
-    [InlineData("jetelain/Qwen4-35B-A3B:q4", "P16", 131_072, MemoryFitStatus.Fits)]
-    [InlineData("jetelain/Qwen4-35B-A3B:q4", "P16", 262_144, MemoryFitStatus.Fits)]
-    [InlineData("jetelain/Qwen4-35B-A3B:q4", "U64", 262_144, MemoryFitStatus.Fits)]
-    [InlineData("jetelain/Qwen4-35B-A3B:q4", "U96", 262_144, MemoryFitStatus.Fits)]
-    [InlineData("jetelain/Qwen4-35B-A3B:q4", "TTM88", 262_144, MemoryFitStatus.Fits)]
-    [InlineData("jetelain/Qwen4-35B-A3B:q8", "P8", 16_384, MemoryFitStatus.Fits)]
-    [InlineData("jetelain/Qwen4-35B-A3B:q8", "P8", 131_072, MemoryFitStatus.Fits)]
-    [InlineData("jetelain/Qwen4-35B-A3B:q8", "P8", 262_144, MemoryFitStatus.Fits)]
-    [InlineData("jetelain/Qwen4-35B-A3B:q8", "P16", 32_768, MemoryFitStatus.Fits)]
-    [InlineData("jetelain/Qwen4-35B-A3B:q8", "P16", 49_152, MemoryFitStatus.Fits)]
-    [InlineData("jetelain/Qwen4-35B-A3B:q8", "P16", 131_072, MemoryFitStatus.Fits)]
-    [InlineData("jetelain/Qwen4-35B-A3B:q8", "P16", 262_144, MemoryFitStatus.Fits)]
-    [InlineData("jetelain/Qwen4-35B-A3B:q8", "U64", 32_768, MemoryFitStatus.PrunedWeights)]
-    [InlineData("jetelain/Qwen4-35B-A3B:q8", "U64", 262_144, MemoryFitStatus.PrunedWeights)]
-    [InlineData("jetelain/Qwen4-35B-A3B:q8", "U96", 262_144, MemoryFitStatus.Fits)]
-    [InlineData("jetelain/Qwen4-35B-A3B:q8", "TTM88", 262_144, MemoryFitStatus.Fits)]
+    [InlineData("jetelain/Flint:q4", "P8", 16_384, MemoryFitStatus.Fits, false)]
+    [InlineData("jetelain/Flint:q4", "P8", 131_072, MemoryFitStatus.Fits, false)]
+    [InlineData("jetelain/Flint:q4", "P8", 262_144, MemoryFitStatus.Fits, false)]
+    [InlineData("jetelain/Flint:q4", "P16", 32_768, MemoryFitStatus.Fits, false)]
+    [InlineData("jetelain/Flint:q4", "P16", 49_152, MemoryFitStatus.Fits, false)]
+    [InlineData("jetelain/Flint:q4", "P16", 131_072, MemoryFitStatus.Fits, false)]
+    [InlineData("jetelain/Flint:q4", "P16", 262_144, MemoryFitStatus.Fits, false)]
+    [InlineData("jetelain/Flint:q4", "U64", 262_144, MemoryFitStatus.Fits, false)]
+    [InlineData("jetelain/Flint:q4", "U96", 262_144, MemoryFitStatus.Fits, false)]
+    [InlineData("jetelain/Flint:q4", "TTM88", 262_144, MemoryFitStatus.Fits, false)]
+    [InlineData("jetelain/Flint:q8", "P8", 16_384, MemoryFitStatus.Fits, false)]
+    [InlineData("jetelain/Flint:q8", "P8", 131_072, MemoryFitStatus.Fits, false)]
+    [InlineData("jetelain/Flint:q8", "P8", 262_144, MemoryFitStatus.Fits, false)]
+    [InlineData("jetelain/Flint:q8", "P16", 32_768, MemoryFitStatus.Fits, false)]
+    [InlineData("jetelain/Flint:q8", "P16", 49_152, MemoryFitStatus.Fits, false)]
+    [InlineData("jetelain/Flint:q8", "P16", 131_072, MemoryFitStatus.Fits, false)]
+    [InlineData("jetelain/Flint:q8", "P16", 262_144, MemoryFitStatus.Fits, false)]
+    [InlineData("jetelain/Flint:q8", "U64", 262_144, MemoryFitStatus.Fits, false)]
+    [InlineData("jetelain/Flint:q8", "U96", 262_144, MemoryFitStatus.Fits, false)]
+    [InlineData("jetelain/Flint:q8", "TTM88", 262_144, MemoryFitStatus.Fits, false)]
+    [InlineData("jetelain/Qwen3.6-35B-A3B:q4", "P8", 16_384, MemoryFitStatus.Fits, false)]
+    [InlineData("jetelain/Qwen3.6-35B-A3B:q4", "P8", 131_072, MemoryFitStatus.Fits, false)]
+    [InlineData("jetelain/Qwen3.6-35B-A3B:q4", "P8", 262_144, MemoryFitStatus.Fits, false)]
+    [InlineData("jetelain/Qwen3.6-35B-A3B:q4", "P16", 32_768, MemoryFitStatus.Fits, false)]
+    [InlineData("jetelain/Qwen3.6-35B-A3B:q4", "P16", 49_152, MemoryFitStatus.Fits, false)]
+    [InlineData("jetelain/Qwen3.6-35B-A3B:q4", "P16", 131_072, MemoryFitStatus.Fits, false)]
+    [InlineData("jetelain/Qwen3.6-35B-A3B:q4", "P16", 262_144, MemoryFitStatus.Fits, false)]
+    [InlineData("jetelain/Qwen3.6-35B-A3B:q4", "U64", 262_144, MemoryFitStatus.Fits, false)]
+    [InlineData("jetelain/Qwen3.6-35B-A3B:q4", "U96", 262_144, MemoryFitStatus.Fits, false)]
+    [InlineData("jetelain/Qwen3.6-35B-A3B:q4", "TTM88", 262_144, MemoryFitStatus.Fits, false)]
+    [InlineData("jetelain/Qwen3.6-35B-A3B:code", "P8", 16_384, MemoryFitStatus.Fits, false)]
+    [InlineData("jetelain/Qwen3.6-35B-A3B:code", "P8", 131_072, MemoryFitStatus.Fits, false)]
+    [InlineData("jetelain/Qwen3.6-35B-A3B:code", "P8", 262_144, MemoryFitStatus.PrunedKvCache, false)]
+    [InlineData("jetelain/Qwen3.6-35B-A3B:code", "P16", 32_768, MemoryFitStatus.Fits, false)]
+    [InlineData("jetelain/Qwen3.6-35B-A3B:code", "P16", 49_152, MemoryFitStatus.Fits, false)]
+    [InlineData("jetelain/Qwen3.6-35B-A3B:code", "P16", 131_072, MemoryFitStatus.Fits, false)]
+    [InlineData("jetelain/Qwen3.6-35B-A3B:code", "P16", 262_144, MemoryFitStatus.Fits, false)]
+    [InlineData("jetelain/Qwen3.6-35B-A3B:code", "U64", 262_144, MemoryFitStatus.Fits, false)]
+    [InlineData("jetelain/Qwen3.6-35B-A3B:code", "U96", 262_144, MemoryFitStatus.Fits, false)]
+    [InlineData("jetelain/Qwen3.6-35B-A3B:code", "TTM88", 262_144, MemoryFitStatus.Fits, false)]
+    [InlineData("jetelain/Qwen3.8-27B:iq3", "P8", 16_384, MemoryFitStatus.PrunedWeights, false)]
+    [InlineData("jetelain/Qwen3.8-27B:iq3", "P8", 131_072, MemoryFitStatus.PrunedWeights, false)]
+    [InlineData("jetelain/Qwen3.8-27B:iq3", "P8", 262_144, MemoryFitStatus.PrunedWeights, false)]
+    [InlineData("jetelain/Qwen3.8-27B:iq3", "P16", 32_768, MemoryFitStatus.Fits, false)]
+    [InlineData("jetelain/Qwen3.8-27B:iq3", "P16", 49_152, MemoryFitStatus.PrunedKvCache, false)]
+    [InlineData("jetelain/Qwen3.8-27B:iq3", "P16", 131_072, MemoryFitStatus.PrunedKvCache, false)]
+    [InlineData("jetelain/Qwen3.8-27B:iq3", "U64", 262_144, MemoryFitStatus.Fits, false)]
+    [InlineData("jetelain/Qwen3.8-27B:iq3", "U96", 262_144, MemoryFitStatus.Fits, false)]
+    [InlineData("jetelain/Qwen3.8-27B:iq3", "TTM88", 262_144, MemoryFitStatus.Fits, false)]
+    [InlineData("jetelain/Qwen3.8-27B:latest", "P8", 16_384, MemoryFitStatus.PrunedWeights, false)]
+    [InlineData("jetelain/Qwen3.8-27B:latest", "P8", 131_072, MemoryFitStatus.PrunedWeights, false)]
+    [InlineData("jetelain/Qwen3.8-27B:latest", "P8", 262_144, MemoryFitStatus.PrunedWeights, false)]
+    [InlineData("jetelain/Qwen3.8-27B:latest", "P16", 32_768, MemoryFitStatus.PrunedWeights, false)]
+    [InlineData("jetelain/Qwen3.8-27B:latest", "P16", 49_152, MemoryFitStatus.PrunedWeights, false)]
+    [InlineData("jetelain/Qwen3.8-27B:latest", "P16", 131_072, MemoryFitStatus.PrunedWeights, false)]
+    [InlineData("jetelain/Qwen3.8-27B:latest", "U64", 262_144, MemoryFitStatus.Fits, false)]
+    [InlineData("jetelain/Qwen3.8-27B:latest", "U96", 262_144, MemoryFitStatus.Fits, false)]
+    [InlineData("jetelain/Qwen3.8-27B:latest", "TTM88", 262_144, MemoryFitStatus.Fits, false)]
+    [InlineData("jetelain/Qwen4-35B-A3B:q4", "P8", 16_384, MemoryFitStatus.Fits, false)]
+    [InlineData("jetelain/Qwen4-35B-A3B:q4", "P8", 131_072, MemoryFitStatus.Fits, false)]
+    [InlineData("jetelain/Qwen4-35B-A3B:q4", "P8", 262_144, MemoryFitStatus.Fits, false)]
+    [InlineData("jetelain/Qwen4-35B-A3B:q4", "P16", 32_768, MemoryFitStatus.Fits, false)]
+    [InlineData("jetelain/Qwen4-35B-A3B:q4", "P16", 49_152, MemoryFitStatus.Fits, false)]
+    [InlineData("jetelain/Qwen4-35B-A3B:q4", "P16", 131_072, MemoryFitStatus.Fits, false)]
+    [InlineData("jetelain/Qwen4-35B-A3B:q4", "P16", 262_144, MemoryFitStatus.Fits, false)]
+    [InlineData("jetelain/Qwen4-35B-A3B:q4", "U64", 262_144, MemoryFitStatus.Fits, false)]
+    [InlineData("jetelain/Qwen4-35B-A3B:q4", "U96", 262_144, MemoryFitStatus.Fits, false)]
+    [InlineData("jetelain/Qwen4-35B-A3B:q4", "TTM88", 262_144, MemoryFitStatus.Fits, false)]
+    [InlineData("jetelain/Qwen4-35B-A3B:q8", "P8", 16_384, MemoryFitStatus.Fits, false)]
+    [InlineData("jetelain/Qwen4-35B-A3B:q8", "P8", 131_072, MemoryFitStatus.Fits, false)]
+    [InlineData("jetelain/Qwen4-35B-A3B:q8", "P8", 262_144, MemoryFitStatus.Fits, false)]
+    [InlineData("jetelain/Qwen4-35B-A3B:q8", "P16", 32_768, MemoryFitStatus.Fits, false)]
+    [InlineData("jetelain/Qwen4-35B-A3B:q8", "P16", 49_152, MemoryFitStatus.Fits, false)]
+    [InlineData("jetelain/Qwen4-35B-A3B:q8", "P16", 131_072, MemoryFitStatus.Fits, false)]
+    [InlineData("jetelain/Qwen4-35B-A3B:q8", "P16", 262_144, MemoryFitStatus.Fits, false)]
+    [InlineData("jetelain/Qwen4-35B-A3B:q8", "U64", 32_768, MemoryFitStatus.Fits, true)]
+    [InlineData("jetelain/Qwen4-35B-A3B:q8", "U64", 262_144, MemoryFitStatus.Fits, true)]
+    [InlineData("jetelain/Qwen4-35B-A3B:q8", "U96", 262_144, MemoryFitStatus.Fits, false)]
+    [InlineData("jetelain/Qwen4-35B-A3B:q8", "TTM88", 262_144, MemoryFitStatus.Fits, false)]
     public void Evaluate_CuratedMatrix_MatchesTheVerifiedA7Verdicts(
-        string modelName, string profileId, int ctx, MemoryFitStatus expected)
+        string modelName, string profileId, int ctx, MemoryFitStatus expected, bool expectedRequiresMmap)
     {
         var estimate = CandidateSizingCalculator.Evaluate(Default(modelName), ctx, ProfileById(profileId));
         Assert.Equal(expected, estimate.Status);
-        if (expected is MemoryFitStatus.Fits)
+        Assert.Equal(expectedRequiresMmap, estimate.RequiresMmap);
+        if (expected is MemoryFitStatus.Fits && !expectedRequiresMmap)
         {
             Assert.Null(estimate.Reason);
         }
         else
         {
+            // Prunes AND Fits-with-mmap carry a non-null reason (the mmap verdict explanation).
             Assert.NotNull(estimate.Reason);
         }
     }
@@ -500,14 +523,20 @@ public class CandidateSizingCalculatorTests
     }
 
     [Fact]
-    public void Qwen4Q8_U64_256k_PrunedWeights_FullWeightsExceedUnifiedFastMemory()
+    public void Qwen4Q8_U64_256k_FitsWithMmap_ReserveClampedTo2048()
     {
-        // On 64 GB unified memory (limit 60 293.12 MiB), decode (2 861.02 + 3 072 = 5 933.02 MiB)
-        // fits, but full weights + KV (60 266 + 3 072 = 63 338 MiB) exceeds 60 293.12 MiB → PrunedWeights.
+        // Task #182: on 64 GB unified memory (limit 60 293.12 MiB), decode (2 861.02 + 3 072 =
+        // 5 933.02 MiB) fits, but standard residency (60 266 + 3 072 = 63 338 MiB) exceeds the
+        // limit → the lazy-mmap fallback rescues the rung: (60 266 − 20 760) + min(2 048,
+        // 20 760) + 3 072 = 44 626.0 ≤ 60 293.12 → Fits with use_mmap=true (the working-set
+        // reserve is clamped DOWN to the fixed 2 048 MiB; the 20 760 MiB Engram stays on SSD).
         var estimate = CandidateSizingCalculator.Evaluate(Default("jetelain/Qwen4-35B-A3B:q8"), 262_144, U64());
-        Assert.Equal(MemoryFitStatus.PrunedWeights, estimate.Status);
-        Assert.Contains("full MoE weights", estimate.Reason);
+        Assert.Equal(MemoryFitStatus.Fits, estimate.Status);
+        Assert.True(estimate.RequiresMmap);
+        Assert.Equal(44_626.0, estimate.MmapTotalRequiredMB!.Value, precision: 3);
         Assert.Equal(63_338.0, estimate.TotalRequiredMB, precision: 3);
+        Assert.NotNull(estimate.Reason);
+        Assert.Contains("use_mmap=true", estimate.Reason);
     }
 
     [Fact]
@@ -542,6 +571,176 @@ public class CandidateSizingCalculatorTests
         Assert.Contains("weights", estimate.Reason);
         Assert.Contains("alone exceed", estimate.Reason);
         Assert.DoesNotContain("full MoE weights", estimate.Reason);
+    }
+
+    // ------------------------------------------------------------------
+    //  Task #182: SSD Engram mmap two-pass residency (use_mmap fallback)
+    // ------------------------------------------------------------------
+    // AC profile limits: Aiserver2 55 582.72 / U96Ai 85 729.28 / U32 30 146.56 MiB;
+    // Laptop8x32 decode limit 7 536.64, residency 40 960 → limit 37 683.2 MiB. Curated mmap
+    // math (verified): q8@256k standard 63 338 / mmap 44 626.0; q4@256k standard 38 494 /
+    // mmap 29 555.0; active q8 2 861.023, q4 1 430.511; KV@256k 3 072 (12 288 B/tok).
+
+    [Fact]
+    public void Qwen4Q8_Aiserver2_256k_FitsWithMmap_44626()
+    {
+        // 60 416 MiB unified → limit 55 582.72 MiB. Decode (2 861.023 + 3 072 = 5 933.023)
+        // fits; standard residency 63 338 exceeds the limit; mmap: (60 266 − 20 760) + 2 048
+        // + 3 072 = 44 626.0 ≤ 55 582.72 → Fits with use_mmap=true.
+        var estimate = CandidateSizingCalculator.Evaluate(Default("jetelain/Qwen4-35B-A3B:q8"), 262_144, Aiserver2());
+        Assert.Equal(MemoryFitStatus.Fits, estimate.Status);
+        Assert.True(estimate.RequiresMmap);
+        Assert.Equal(44_626.0, estimate.MmapTotalRequiredMB!.Value, precision: 3);
+        Assert.Equal(63_338.0, estimate.TotalRequiredMB, precision: 3);
+        Assert.Contains("use_mmap=true", estimate.Reason);
+    }
+
+    [Fact]
+    public void Qwen4Q4_Aiserver2_256k_Fits_StandardResidency_NoMmap()
+    {
+        // Standard residency 35 422 + 3 072 = 38 494.0 ≤ 55 582.72 → plain Fits: use_mmap is
+        // NEVER selected when standard residency already fits (preserves --load-mode none/dio
+        // performance on well-provisioned nodes).
+        var estimate = CandidateSizingCalculator.Evaluate(Default("jetelain/Qwen4-35B-A3B:q4"), 262_144, Aiserver2());
+        Assert.Equal(MemoryFitStatus.Fits, estimate.Status);
+        Assert.False(estimate.RequiresMmap);
+        Assert.Null(estimate.MmapTotalRequiredMB);
+        Assert.Null(estimate.Reason);
+    }
+
+    [Fact]
+    public void Qwen4Q8_U96Ai_256k_Fits_StandardResidency_NoMmap()
+    {
+        // 93 184 MiB unified → limit 85 729.28 ≥ 63 338 → standard Fits, mmap NOT enabled
+        // even though the entry carries mmap metadata.
+        var estimate = CandidateSizingCalculator.Evaluate(Default("jetelain/Qwen4-35B-A3B:q8"), 262_144, U96Ai());
+        Assert.Equal(MemoryFitStatus.Fits, estimate.Status);
+        Assert.False(estimate.RequiresMmap);
+        Assert.Null(estimate.MmapTotalRequiredMB);
+        Assert.Null(estimate.Reason);
+    }
+
+    [Fact]
+    public void Qwen4Q4_U32_256k_FitsWithMmap_29555()
+    {
+        // 32 768 MiB unified → limit 30 146.56. Decode (1 430.511 + 3 072 = 4 502.511) fits;
+        // standard 38 494 > limit; mmap: (35 422 − 10 987) + 2 048 + 3 072 = 29 555.0 ≤
+        // 30 146.56 → Fits with use_mmap=true.
+        var estimate = CandidateSizingCalculator.Evaluate(Default("jetelain/Qwen4-35B-A3B:q4"), 262_144, U32());
+        Assert.Equal(MemoryFitStatus.Fits, estimate.Status);
+        Assert.True(estimate.RequiresMmap);
+        Assert.Equal(29_555.0, estimate.MmapTotalRequiredMB!.Value, precision: 3);
+        Assert.Contains("use_mmap=true", estimate.Reason);
+    }
+
+    [Fact]
+    public void Qwen4Q4_Laptop8x32_256k_FitsWithMmap_29555_NonUnifiedResidency()
+    {
+        // Decode limit 0.92 × 8 192 = 7 536.64 (4 502.511 fits); residency 8 192 + 32 768 =
+        // 40 960 → limit 37 683.2: standard 38 494 > limit; mmap 29 555.0 ≤ 37 683.2 → Fits.
+        var estimate = CandidateSizingCalculator.Evaluate(Default("jetelain/Qwen4-35B-A3B:q4"), 262_144, Laptop8x32());
+        Assert.Equal(MemoryFitStatus.Fits, estimate.Status);
+        Assert.True(estimate.RequiresMmap);
+        Assert.Equal(29_555.0, estimate.MmapTotalRequiredMB!.Value, precision: 3);
+        Assert.Contains("use_mmap=true", estimate.Reason);
+    }
+
+    [Fact]
+    public void Qwen4Q8_TinyUnifiedNodes_DecodeOverflow_PrunesBeforeAnyMmapConsideration()
+    {
+        // The active-decode fast-memory pass runs FIRST and mmap metadata can shrink neither
+        // the active weights nor the KV cache.
+
+        // 4 096 MiB unified → limit 3 768.32: decode 5 933.023 > limit, active alone
+        // 2 861.023 ≤ limit → PrunedKvCache, existing wording, NO mmap diagnostic.
+        var kvPruned = CandidateSizingCalculator.Evaluate(
+            Default("jetelain/Qwen4-35B-A3B:q8"), 262_144, Profile(4_096, unified: true));
+        Assert.Equal(MemoryFitStatus.PrunedKvCache, kvPruned.Status);
+        Assert.Contains("active MoE weights + KV cache", kvPruned.Reason);
+        Assert.False(kvPruned.RequiresMmap);
+        Assert.Null(kvPruned.MmapTotalRequiredMB);
+
+        // 2 048 MiB unified → limit 1 884.16: the active buffer ALONE exceeds it →
+        // PrunedWeights (weights attribution), still no mmap diagnostic.
+        var weightsPruned = CandidateSizingCalculator.Evaluate(
+            Default("jetelain/Qwen4-35B-A3B:q8"), 262_144, Profile(2_048, unified: true));
+        Assert.Equal(MemoryFitStatus.PrunedWeights, weightsPruned.Status);
+        Assert.Contains("active MoE weights + KV cache", weightsPruned.Reason);
+        Assert.False(weightsPruned.RequiresMmap);
+        Assert.Null(weightsPruned.MmapTotalRequiredMB);
+    }
+
+    [Fact]
+    public void Qwen4Q8_30720Unified_256k_MmapAlsoFails_PrunedWeights_WithMmapDiagnostic()
+    {
+        // 30 720 MiB unified → limit 28 262.4: decode 5 933.023 fits; standard 63 338 exceeds;
+        // mmap 44 626.0 ALSO exceeds → PrunedWeights with the BYTE-IDENTICAL base wording;
+        // the mmap total rides on the estimate as a diagnostic only (RequiresMmap stays false).
+        var estimate = CandidateSizingCalculator.Evaluate(
+            Default("jetelain/Qwen4-35B-A3B:q8"), 262_144, Profile(30_720, unified: true));
+        Assert.Equal(MemoryFitStatus.PrunedWeights, estimate.Status);
+        Assert.Contains("full MoE weights", estimate.Reason);
+        Assert.False(estimate.RequiresMmap);
+        Assert.Equal(44_626.0, estimate.MmapTotalRequiredMB!.Value, precision: 3);
+    }
+
+    [Fact]
+    public void MmapReserveClamp_OffloadableBelowReserve_MmapTotalEqualsTotalRequired_NeverRescues()
+    {
+        // Reserve-clamp identity (fixed formula): when offloadableMB ≤ 2 048 the reserve
+        // equals the offloadable size, so mmapTotal = (weights − offloadable) + offloadable
+        // + KV = totalRequired — the mmap pass can NEVER rescue a rung the standard pass
+        // failed (it fails exactly when standard fails).
+        var clamped = new CandidateModel(
+            "synthetic/mmap-clamp:q8", [UsageRole.AgenticChat], "MoE",
+            TotalParams: 40_000_000_000, ActiveParams: 4_000_000_000,
+            "q8", 8, Layers: 64, KvHeads: 8, HeadDim: 128,
+            NativeContext: 131_072, DefaultContext: 131_072,
+            ModelClass: CandidateModelClass.MoE,
+            AllowCpuOffload: true,
+            EstimatedWeightsMB: 38_147.0,
+            MmapOffloadableWeightsMB: 500.0);
+
+        // fast = 16 384 (0 system RAM): decode 3 814.7 + 4 096 = 7 910.7 ≤ 15 073.28 fits;
+        // standard 38 147 + 4 096 = 42 243 > 15 073.28; mmap total == 42 243.0 (identity)
+        // > limit → PrunedWeights WITH the diagnostic populated.
+        var estimate = CandidateSizingCalculator.Evaluate(clamped, 16_384, Profile(16_384, systemRamMB: 0));
+        Assert.Equal(MemoryFitStatus.PrunedWeights, estimate.Status);
+        Assert.Contains("full MoE weights", estimate.Reason);
+        Assert.False(estimate.RequiresMmap);
+        Assert.NotNull(estimate.MmapTotalRequiredMB);
+        Assert.Equal(estimate.TotalRequiredMB, estimate.MmapTotalRequiredMB.Value, precision: 6);
+    }
+
+    [Fact]
+    public void Qwen4Q8_UnknownProfile_Assumed_NewMmapFieldsDefault()
+    {
+        // Fail-open shape is unchanged: both new fields default on the Assumed path.
+        var estimate = CandidateSizingCalculator.Evaluate(Default("jetelain/Qwen4-35B-A3B:q8"), 262_144, profile: null);
+        Assert.Equal(MemoryFitStatus.Assumed, estimate.Status);
+        Assert.False(estimate.RequiresMmap);
+        Assert.Null(estimate.MmapTotalRequiredMB);
+    }
+
+    [Fact]
+    public void DenseWithMmapMetadata_StillStrictDensePath_NoMmapFallback()
+    {
+        // Dense-path invariant: the mmap fallback applies to the CPU-offload (MoE) path ONLY.
+        // A dense model carrying mmap metadata on a tight profile keeps the dense prune
+        // wording and never reports mmap fields. (No curated dense-engram model exists — a
+        // future dense-engram hybrid would apply the fallback against TotalFastMemoryMB only
+        // when the engram is CPU/SSD-resident; NOT implemented — see the type-level docs.)
+        var denseWithMmap = new CandidateModel(
+            "synthetic/dense-engram:q4", [UsageRole.SoftwareArchitect, UsageRole.SeniorDeveloper],
+            "Dense", 27_800_000_000L, null, "q4", 4, 65, 4, 256, 262_144, 131_072,
+            ModelClass: CandidateModelClass.Expert, AllowCpuOffload: false,
+            EstimatedWeightsMB: 35_422.0, MmapOffloadableWeightsMB: 10_987.0);
+        var estimate = CandidateSizingCalculator.Evaluate(denseWithMmap, 16_384, P8());
+        Assert.Equal(MemoryFitStatus.PrunedWeights, estimate.Status);
+        Assert.Contains("alone exceed", estimate.Reason);
+        Assert.DoesNotContain("full MoE weights", estimate.Reason);
+        Assert.False(estimate.RequiresMmap);
+        Assert.Null(estimate.MmapTotalRequiredMB);
     }
 
     // ------------------------------------------------------------------

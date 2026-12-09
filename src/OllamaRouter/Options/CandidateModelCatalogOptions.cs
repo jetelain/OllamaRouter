@@ -2,6 +2,7 @@ using System.Reflection;
 using System.Text.Json;
 using System.Text.Json.Serialization;
 using OllamaRouter.Serialization;
+using OllamaRouter.Services.Benchmarking;
 using OllamaRouter.Services.Recommendations;
 
 namespace OllamaRouter.Options;
@@ -30,6 +31,14 @@ public enum CandidateModelClass
 /// dense-strict (<see cref="CandidateModelClass.Expert"/>, no CPU offload) and fall back
 /// to the parametric sizing formulas (<see cref="EstimatedWeightsMB"/> /
 /// <see cref="KvBytesPerToken"/> null).
+/// <para>
+/// <see cref="MmapOffloadableWeightsMB"/> (task #182, SSD Engram offloading) declares the
+/// SSD-offloadable Engram weights (<c>per_layer_token_embd.weight</c> in Qwen4-series
+/// <c>qwen4exp</c> models) in MiB: <c>null</c> means the model has no offloadable Engram
+/// weights (all non-Qwen4 entries and synthetic models). When set it must be positive,
+/// finite and strictly smaller than the effective full-weights size, so the resident core
+/// weights always stay positive.
+/// </para>
 /// </summary>
 public sealed record CandidateModel(
     [property: JsonPropertyName("name")] string Name,
@@ -52,7 +61,10 @@ public sealed record CandidateModel(
     [property: JsonPropertyName("qualityRank")] int QualityRank = 0,
     [property: JsonPropertyName("benchmarks")]
     [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
-    IReadOnlyList<CandidateModelBenchmark>? Benchmarks = null);
+    IReadOnlyList<CandidateModelBenchmark>? Benchmarks = null,
+    [property: JsonPropertyName("mmapOffloadableWeightsMB")]
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    double? MmapOffloadableWeightsMB = null);
 
 /// <summary>
 /// Wire/file schema v1 for an externalized candidate model catalog (<c>models.json</c> hosted
@@ -81,6 +93,13 @@ public sealed class CandidateModelCatalogOptions
 
     /// <summary>Fast-memory occupancy ceiling: weights + KV must stay ≤ 92% of TotalFastMemoryMB.</summary>
     public const double FastMemoryOccupancyLimit = 0.92;
+
+    /// <summary>Fixed working-set reserve (MiB) for the lazy-mmap (<c>use_mmap: true</c>)
+    /// residency model (task #182; CR 2026-12-09 decision: no scaling fraction, no DeltaNet
+    /// headroom term). Applied as <c>min(reserve, MmapOffloadableWeightsMB)</c> — an entry
+    /// whose offloadable weights are smaller than the reserve only "saves" the difference,
+    /// never a negative amount.</summary>
+    public const double MmapWorkingSetReserveMB = 2048.0;
 
     /// <summary>Default KV-cache dtype assumption (Ollama default); bytes per KV element.</summary>
     public const int KvCacheBytesPerElement = 2; // f16
@@ -315,6 +334,14 @@ public sealed class CandidateModelCatalogOptions
             if (model.KvBytesPerToken is { } kv && (!double.IsFinite(kv) || kv <= 0))
             {
                 error = $"Catalog model '{model.Name}' has invalid kvBytesPerToken.";
+                return false;
+            }
+
+            if (model.MmapOffloadableWeightsMB is { } mmapWeightsMB &&
+                (!double.IsFinite(mmapWeightsMB) || mmapWeightsMB <= 0 ||
+                 mmapWeightsMB >= CandidateSizingCalculator.ComputeEffectiveWeightsMB(model)))
+            {
+                error = $"Catalog model '{model.Name}' has invalid mmapOffloadableWeightsMB.";
                 return false;
             }
 

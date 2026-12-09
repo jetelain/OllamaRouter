@@ -24,6 +24,10 @@ public enum MemoryFitStatus
 /// <summary>
 /// The full memory-residency estimate for one (candidate, context) pair. All sizes are in
 /// mebibytes (MiB, 2^20) — never 10^6 — so the math stays exact on powers of two.
+/// <see cref="RequiresMmap"/> / <see cref="MmapTotalRequiredMB"/> (task #182) carry the
+/// lazy-mmap (<c>use_mmap: true</c>) fallback verdict: <c>true</c> only on a Fits that
+/// standard residency could NOT reach; the mmap total is populated on every mmap-evaluated
+/// rung (including mmap-failed prunes, as a diagnostic) and omitted otherwise.
 /// </summary>
 public sealed record CandidateSizingEstimate(
     [property: JsonPropertyName("weightsMB")] double WeightsMB,
@@ -32,7 +36,13 @@ public sealed record CandidateSizingEstimate(
     [property: JsonPropertyName("totalRequiredMB")] double TotalRequiredMB,
     [property: JsonPropertyName("fastMemoryMB")] long? FastMemoryMB,
     [property: JsonPropertyName("status")] MemoryFitStatus Status,
-    [property: JsonPropertyName("reason")] string? Reason);
+    [property: JsonPropertyName("reason")] string? Reason,
+    [property: JsonPropertyName("requiresMmap")]
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)]
+    bool RequiresMmap = false,
+    [property: JsonPropertyName("mmapTotalRequiredMB")]
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    double? MmapTotalRequiredMB = null);
 
 /// <summary>
 /// Pure, static, no-I/O sizing calculator for benchmark candidates (task #28, reworked for
@@ -74,10 +84,22 @@ public sealed record CandidateSizingEstimate(
 /// fast-memory test is activeWeights + KV ≤ 0.92 × fast (pruned as
 /// <see cref="MemoryFitStatus.PrunedKvCache"/> unless the active buffer ALONE exceeds the
 /// limit → <see cref="MemoryFitStatus.PrunedWeights"/>). The full weights additionally must
-/// be resident in some tier: on non-unified nodes, weights + KV ≤ 0.92 × (fast +
-/// SystemRamMB), otherwise <see cref="MemoryFitStatus.PrunedWeights"/> ("full MoE weights
-/// do not fit in fast+system memory"); unified nodes apply the same 0.92 rule on fast for
-/// the full sum.
+/// be resident in some tier, evaluated as a TWO-PASS model (task #182): standard residency
+/// FIRST — on non-unified nodes, weights + KV ≤ 0.92 × (fast + SystemRamMB), on unified
+/// nodes the same 0.92 rule on fast for the full sum — and the lazy-mmap fallback
+/// (<c>use_mmap: true</c>, Engram weights SSD-resident) is applied ONLY when standard
+/// residency exceeds the limit AND the catalog entry declares
+/// <see cref="CandidateModel.MmapOffloadableWeightsMB"/>: (weights − offloadable) +
+/// min(<see cref="CandidateModelCatalogOptions.MmapWorkingSetReserveMB"/>, offloadable) + KV
+/// ≤ 0.92 × residency. <c>use_mmap</c> is NEVER selected when standard residency already
+/// fits (it would only cost mmap I/O on well-provisioned nodes); a failed mmap pass keeps
+/// the existing "full MoE weights do not fit in fast+system memory" prune wording and
+/// carries the mmap total on the estimate as a diagnostic only.
+/// </para>
+/// <para>
+/// Dense models (both prunes and Fits) never take the mmap fallback. A future dense-engram
+/// hybrid would apply the mmap fallback against TotalFastMemoryMB only when the engram is
+/// CPU/SSD-resident — NOT implemented (no curated dense-engram model exists).
 /// </para>
 /// <para>
 /// Unknown profile (null or TotalFastMemoryMB ≤ 0): <see cref="MemoryFitStatus.Assumed"/>
@@ -209,26 +231,64 @@ public static class CandidateSizingCalculator
                 $"fast-memory limit {FormatMB(limitMB)} MB (92% of {profile.TotalFastMemoryMB} MB)");
         }
 
-        // Full MoE weights must still be resident in SOME tier:
+        // Full MoE weights must still be resident in SOME tier — TWO-PASS model (task #182):
         // unified → the fast tier is the only tier (same 0.92 rule on fast for the full sum);
-        // non-unified → fast + system RAM together.
+        // non-unified → fast + system RAM together. Pass B: standard residency first; only
+        // when it exceeds the limit AND the catalog declares offloadable Engram weights does
+        // Pass C evaluate the lazy-mmap (use_mmap=true) fallback.
         var residencyMB = profile.IsUnifiedMemory
             ? profile.TotalFastMemoryMB
             : profile.TotalFastMemoryMB + profile.SystemRamMB;
-        if (totalRequiredMB > CandidateModelCatalogOptions.FastMemoryOccupancyLimit * residencyMB)
+        var residencyLimitMB = CandidateModelCatalogOptions.FastMemoryOccupancyLimit * residencyMB;
+        if (totalRequiredMB <= residencyLimitMB)
         {
+            // Standard residency fits — use_mmap is NEVER selected on this path.
+            return new CandidateSizingEstimate(
+                weightsMB, activeWeightsMB, kvCacheMB, totalRequiredMB,
+                profile.TotalFastMemoryMB, MemoryFitStatus.Fits, null);
+        }
+
+        // Pass C — lazy-mmap fallback: the Engram weights stay SSD-resident and are paged in
+        // lazily; resident core weights + a fixed working-set reserve (clamped to the
+        // offloadable size) + the KV cache must fit the SAME residency limit.
+        if (model.MmapOffloadableWeightsMB is { } offloadableMB && offloadableMB > 0)
+        {
+            var reserveMB = Math.Min(CandidateModelCatalogOptions.MmapWorkingSetReserveMB, offloadableMB);
+            var residentMB = weightsMB - offloadableMB;
+            var mmapTotalRequiredMB = residentMB + reserveMB + kvCacheMB;
+            if (mmapTotalRequiredMB <= residencyLimitMB)
+            {
+                return new CandidateSizingEstimate(
+                    weightsMB, activeWeightsMB, kvCacheMB, totalRequiredMB,
+                    profile.TotalFastMemoryMB,
+                    MemoryFitStatus.Fits,
+                    $"standard weights + KV cache {FormatMB(totalRequiredMB)} MB exceed the residency limit " +
+                    $"{FormatMB(residencyLimitMB)} MB (92% of {residencyMB} MB); fits with use_mmap=true " +
+                    $"(resident {FormatMB(residentMB)} MB + reserve {FormatMB(reserveMB)} MB + KV {FormatMB(kvCacheMB)} MB " +
+                    $"= {FormatMB(mmapTotalRequiredMB)} MB)",
+                    RequiresMmap: true,
+                    MmapTotalRequiredMB: mmapTotalRequiredMB);
+            }
+
+            // The mmap pass cannot rescue this rung either: prune with the EXISTING wording;
+            // the mmap total rides on the estimate as a diagnostic only.
             return new CandidateSizingEstimate(
                 weightsMB, activeWeightsMB, kvCacheMB, totalRequiredMB,
                 profile.TotalFastMemoryMB,
                 MemoryFitStatus.PrunedWeights,
                 $"full MoE weights do not fit in fast+system memory: {FormatMB(totalRequiredMB)} MB " +
-                $"exceed the limit {FormatMB(CandidateModelCatalogOptions.FastMemoryOccupancyLimit * residencyMB)} MB " +
-                $"(92% of {residencyMB} MB)");
+                $"exceed the limit {FormatMB(residencyLimitMB)} MB " +
+                $"(92% of {residencyMB} MB)",
+                MmapTotalRequiredMB: mmapTotalRequiredMB);
         }
 
         return new CandidateSizingEstimate(
             weightsMB, activeWeightsMB, kvCacheMB, totalRequiredMB,
-            profile.TotalFastMemoryMB, MemoryFitStatus.Fits, null);
+            profile.TotalFastMemoryMB,
+            MemoryFitStatus.PrunedWeights,
+            $"full MoE weights do not fit in fast+system memory: {FormatMB(totalRequiredMB)} MB " +
+            $"exceed the limit {FormatMB(residencyLimitMB)} MB " +
+            $"(92% of {residencyMB} MB)");
     }
 
     /// <summary>

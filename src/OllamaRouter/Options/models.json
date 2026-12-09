@@ -281,6 +281,7 @@
       "kvBytesPerToken": 12288,
       "family": "Qwen4-35B-A3B",
       "qualityRank": 2,
+      "mmapOffloadableWeightsMB": 10987,
       "benchmarks": [
         {
           "name": "NightCodeForge-v1-full",
@@ -319,6 +320,7 @@
       "kvBytesPerToken": 12288,
       "family": "Qwen4-35B-A3B",
       "qualityRank": 1,
+      "mmapOffloadableWeightsMB": 20760,
       "benchmarks": [
         {
           "name": "NightCodeForge-v1-full",

@@ -497,6 +497,27 @@ public sealed class MicroBenchmarkRunnerTests : IDisposable
         }
     }
 
+    // The runner writes its persistence artifacts (benchmarks.json / targets-speed.json)
+    // AFTER the terminal target state becomes visible (SetTargetState → PersistStateSafe →
+    // SeedSpeedSnapshot), so post-run file assertions must wait for the artifacts to land —
+    // the same bounded-poll idiom as the cancellation test's persisted-state loop.
+    private static async Task<bool> WaitForFileContentAsync(
+        string path, string requiredFragment, int timeoutMs = 8_000)
+    {
+        var stopwatch = Stopwatch.StartNew();
+        while (stopwatch.ElapsedMilliseconds <= timeoutMs)
+        {
+            if (File.Exists(path) && File.ReadAllText(path).Contains(requiredFragment))
+            {
+                return true;
+            }
+
+            await Task.Delay(10);
+        }
+
+        return false;
+    }
+
     // ------------------------------------------------------------------
     //  Pre-flight sizing gates the pull
     // ------------------------------------------------------------------
@@ -536,7 +557,7 @@ public sealed class MicroBenchmarkRunnerTests : IDisposable
 
         // The persisted state records the assumed sizing source (fail-open decision #4).
         var statePath = Path.Combine(_stateDirectory, "benchmarks.json");
-        Assert.True(File.Exists(statePath));
+        Assert.True(await WaitForFileContentAsync(statePath, "\"assumed\""));
         Assert.Contains("\"assumed\"", File.ReadAllText(statePath));
     }
 
@@ -874,7 +895,7 @@ public sealed class MicroBenchmarkRunnerTests : IDisposable
         await WaitUntilRunCompleteAsync(runner);
 
         var statePath = Path.Combine(_stateDirectory, "benchmarks.json");
-        Assert.True(File.Exists(statePath));
+        Assert.True(await WaitForFileContentAsync(statePath, "\"Succeeded\""));
 
         // A fresh runner instance reloads the persisted state.
         var reloaded = CreateRunner(Profile(32_768), modelPresent: true);
@@ -907,7 +928,11 @@ public sealed class MicroBenchmarkRunnerTests : IDisposable
         Assert.True(runner.TryStartRun(target: null, roles: null, model: null));
         await WaitUntilRunCompleteAsync(runner);
 
-        Assert.True(File.Exists(speedPath));
+        // The terminal target state becomes visible (SetTargetState) BEFORE the runner's
+        // post-terminal persist + speed-snapshot seed (PersistStateSafe / SeedSpeedSnapshot)
+        // — polling clients observe the same ordering. Wait (bounded) for the seeded entry
+        // to land instead of racing the runner thread's tail for it.
+        Assert.True(await WaitForFileContentAsync(speedPath, "\"benchmark\""));
         var snapshot = JsonSerializer.Deserialize(
             File.ReadAllText(speedPath),
             OllamaRouterJsonSerializerContext.Default.DictionaryStringDictionaryStringSpeedSnapshotEntry)!;
@@ -924,6 +949,7 @@ public sealed class MicroBenchmarkRunnerTests : IDisposable
         File.WriteAllText(speedPath, JsonSerializer.Serialize(
             snapshot,
             OllamaRouterJsonSerializerContext.Default.DictionaryStringDictionaryStringSpeedSnapshotEntry));
+        var learnedWrittenAt = File.GetLastWriteTimeUtc(speedPath);
 
         var runner2 = CreateRunner(Profile(32_768), modelPresent: true);
         _handler.EnqueueGenerateResponse(GenerateJson(64, 2_000_000_000)); // 16k
@@ -931,6 +957,27 @@ public sealed class MicroBenchmarkRunnerTests : IDisposable
 
         Assert.True(runner2.TryStartRun(target: null, roles: null, model: null));
         await WaitUntilRunCompleteAsync(runner2);
+
+        // runner2's seed rewrites targets-speed.json AFTER the terminal state becomes
+        // visible — wait for THAT rewrite (mtime strictly newer than the learned-entry
+        // write above) so the assertions below observe the post-seed file: without the
+        // wait the read could race the rewrite (torn/empty file) or observe the pre-run
+        // file vacuously (the seeded content is byte-identical — learned entries are
+        // skipped — so a content-based wait cannot detect the rewrite).
+        var rewriteLanded = false;
+        var rewriteWait = Stopwatch.StartNew();
+        while (rewriteWait.ElapsedMilliseconds <= 8_000)
+        {
+            if (File.GetLastWriteTimeUtc(speedPath) > learnedWrittenAt)
+            {
+                rewriteLanded = true;
+                break;
+            }
+
+            await Task.Delay(10);
+        }
+
+        Assert.True(rewriteLanded, "targets-speed.json was not rewritten by the second run's seed.");
 
         var reloaded = JsonSerializer.Deserialize(
             File.ReadAllText(speedPath),
@@ -2002,5 +2049,120 @@ public sealed class MicroBenchmarkRunnerTests : IDisposable
 
         var roundTripped = JsonSerializer.Deserialize(json, OllamaRouter.Client.OllamaRouterClientJsonContext.Default.RouterBenchmarkCandidatesResponse);
         Assert.Equal(benchmark, Assert.Single(roundTripped!.Targets[0].Candidates[0].Benchmarks!));
+    }
+
+    // ------------------------------------------------------------------
+    //  Task #182 wire facts: mmap fields omitted at defaults (byte-stable
+    //  candidate-plan JSON in PR 1), present with exact names when set.
+    // ------------------------------------------------------------------
+
+    [Fact]
+    public void CandidateModel_MmapOffloadableWeightsMB_OmittedWhenNull_PresentWhenSet_ServerJsonContext()
+    {
+        // The server context is WriteIndented — assert via JsonNode (format-agnostic).
+        var withMmap = TestModel with { MmapOffloadableWeightsMB = 10_987.0 };
+        var json = JsonSerializer.Serialize(withMmap, OllamaRouterJsonSerializerContext.Default.CandidateModel);
+        Assert.Equal(10_987.0, JsonNode.Parse(json)!.AsObject()["mmapOffloadableWeightsMB"]!.GetValue<double>());
+
+        // Default → the key is absent (old persisted/remote shapes stay untouched).
+        var defaultJson = JsonSerializer.Serialize(TestModel, OllamaRouterJsonSerializerContext.Default.CandidateModel);
+        Assert.False(JsonNode.Parse(defaultJson)!.AsObject().ContainsKey("mmapOffloadableWeightsMB"));
+
+        var roundTripped = JsonSerializer.Deserialize(json, OllamaRouterJsonSerializerContext.Default.CandidateModel);
+        Assert.NotNull(roundTripped);
+        Assert.Equal(withMmap.Name, roundTripped!.Name);
+        Assert.Equal(10_987.0, roundTripped.MmapOffloadableWeightsMB);
+    }
+
+    [Fact]
+    public void CandidateSizingEstimate_MmapFields_OmittedWhenDefault_PresentWhenSet_ServerJsonContext()
+    {
+        // Shape pin: CandidateSizingEstimate is registered on the server serializer context
+        // (defensively — it is not on any wire response today).
+        var plain = new CandidateSizingEstimate(1.0, 2.0, 3.0, 4.0, 8_192, MemoryFitStatus.Fits, null);
+        var plainDoc = JsonNode.Parse(
+            JsonSerializer.Serialize(plain, OllamaRouterJsonSerializerContext.Default.CandidateSizingEstimate))!.AsObject();
+        Assert.False(plainDoc.ContainsKey("requiresMmap"));
+        Assert.False(plainDoc.ContainsKey("mmapTotalRequiredMB"));
+
+        var mmap = plain with { RequiresMmap = true, MmapTotalRequiredMB = 44_626.0 };
+        var mmapJson = JsonSerializer.Serialize(mmap, OllamaRouterJsonSerializerContext.Default.CandidateSizingEstimate);
+        var mmapDoc = JsonNode.Parse(mmapJson)!.AsObject();
+        Assert.True(mmapDoc["requiresMmap"]!.GetValue<bool>());
+        Assert.Equal(44_626.0, mmapDoc["mmapTotalRequiredMB"]!.GetValue<double>());
+
+        // No list members → structural record equality is safe here.
+        var roundTripped = JsonSerializer.Deserialize(mmapJson, OllamaRouterJsonSerializerContext.Default.CandidateSizingEstimate);
+        Assert.Equal(mmap, roundTripped);
+    }
+
+    [Fact]
+    public void RouterBenchmarkCandidateModel_MmapWireFields_OmittedWhenDefault_PresentWhenSet_ClientJsonContext()
+    {
+        var withMmap = new RouterBenchmarkCandidateModel(
+            "jetelain/Qwen4-35B-A3B:q8", [UsageRole.BasicModel], "UD-Q8_K_XL", "MoE",
+            56_400_000_000, 3_000_000_000, 262_144, BenchmarkCandidateFit.Fits, 262_144,
+            "MoE", true, 60_266.0, null,
+            RequiresMmap: true, MmapOffloadableWeightsMB: 20_760.0);
+
+        var json = JsonSerializer.Serialize(
+            withMmap, OllamaRouter.Client.OllamaRouterClientJsonContext.Default.RouterBenchmarkCandidateModel);
+        var doc = Assert.IsType<JsonObject>(JsonNode.Parse(json));
+        Assert.True(doc["requiresMmap"]!.GetValue<bool>());
+        Assert.Equal(20_760.0, doc["mmapOffloadableWeightsMB"]!.GetValue<double>());
+
+        // Field-wise round-trip pins (whole-record equality would compare the constructed
+        // collection expression against the deserialized List<T> by reference).
+        var roundTripped = JsonSerializer.Deserialize(
+            json, OllamaRouter.Client.OllamaRouterClientJsonContext.Default.RouterBenchmarkCandidateModel);
+        Assert.NotNull(roundTripped);
+        Assert.Equal(withMmap.Model, roundTripped!.Model);
+        Assert.Equal(withMmap.RequiresMmap, roundTripped.RequiresMmap);
+        Assert.Equal(withMmap.MmapOffloadableWeightsMB, roundTripped.MmapOffloadableWeightsMB);
+
+        // Defaults → both keys absent (the byte-identical pre-#182 row shape).
+        var defaults = new RouterBenchmarkCandidateModel(
+            "m", [UsageRole.BasicModel], "q4", "MoE", 1, 1, 4_096, BenchmarkCandidateFit.Fits, 4_096);
+        var defaultsJson = JsonSerializer.Serialize(
+            defaults, OllamaRouter.Client.OllamaRouterClientJsonContext.Default.RouterBenchmarkCandidateModel);
+        var defaultsDoc = Assert.IsType<JsonObject>(JsonNode.Parse(defaultsJson));
+        Assert.False(defaultsDoc.ContainsKey("requiresMmap"));
+        Assert.False(defaultsDoc.ContainsKey("mmapOffloadableWeightsMB"));
+    }
+
+    [Fact]
+    public void GetBenchmarkCandidates_CuratedCatalogWithMmapMetadata_EmitsNoNewWireKeys_InClientJsonContext()
+    {
+        // PR 1 byte-stable wire guarantee: on a profile where the curated q8 entry actually
+        // flips to Fits-via-mmap INTERNALLY (60 416 MiB unified: standard 63 338 > limit
+        // 55 582.72, mmap 44 626.0 ≤ limit), the candidate-plan JSON still contains NO new
+        // keys — both fields ride at defaults; population lands in PR 2.
+        var runner = CreateRunner(
+            Profile(60_416, systemRamMB: 65_536, unified: true),
+            new CandidateModelCatalogOptions
+            {
+                Models = CandidateModelCatalogOptions.DefaultModels,
+                BenchmarkContextLadder = CandidateModelCatalogOptions.DefaultBenchmarkContextLadder
+            });
+
+        var response = runner.GetBenchmarkCandidates();
+        var localTarget = Assert.Single(response.Targets);
+        var q8 = Assert.Single(localTarget.Candidates, c => c.Model == "jetelain/Qwen4-35B-A3B:q8");
+        // EvaluateCandidateFit already counts Fits-with-mmap rungs as surviving →
+        // MaxFitsContext flips automatically with ZERO runner changes.
+        Assert.Equal(BenchmarkCandidateFit.Fits, q8.Fit);
+        Assert.Equal(262_144, q8.MaxFitsContext);
+        Assert.False(q8.RequiresMmap);
+        Assert.Null(q8.MmapOffloadableWeightsMB);
+
+        var json = JsonSerializer.Serialize(
+            response, OllamaRouter.Client.OllamaRouterClientJsonContext.Default.RouterBenchmarkCandidatesResponse);
+        var doc = JsonNode.Parse(json)!;
+        foreach (var candidateNode in doc["targets"]![0]!["candidates"]!.AsArray())
+        {
+            var candidate = candidateNode!.AsObject();
+            Assert.False(candidate.ContainsKey("requiresMmap"));
+            Assert.False(candidate.ContainsKey("mmapOffloadableWeightsMB"));
+        }
     }
 }

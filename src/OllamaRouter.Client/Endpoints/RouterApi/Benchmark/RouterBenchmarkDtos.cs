@@ -85,6 +85,14 @@ public enum BenchmarkCandidateFit
 /// fallbacks (unknown/synthetic = dense-strict): an OLD daemon that omits them deserializes
 /// to <c>"Expert"</c>/<c>false</c>/<c>null</c> (a cosmetic "Expert · VRAM only" degradation on
 /// a mixed-version fleet only), and a NEW daemon's extra fields are ignored by an OLD app.
+/// <para>
+/// <see cref="RequiresMmap"/> / <see cref="MmapOffloadableWeightsMB"/> (task #182, SSD Engram
+/// offloading) land the wire SHAPE only in PR 1: both fields ride at their defaults (omitted
+/// from the JSON → byte-identical candidate-plan output), while the daemon still sizes
+/// Fits-with-mmap rungs through <c>CandidateSizingCalculator.Evaluate</c> internally.
+/// Population of <c>mmapOffloadableWeightsMB</c> and the <c>MaxSurvivingRequiresMmap</c>
+/// derivation land in PR 2.
+/// </para>
 /// </summary>
 public sealed record RouterBenchmarkCandidateModel(
     [property: JsonPropertyName("model")] string Model,
@@ -101,7 +109,13 @@ public sealed record RouterBenchmarkCandidateModel(
     [property: JsonPropertyName("estimatedWeightsMB")] double? EstimatedWeightsMB = null,
     [property: JsonPropertyName("benchmarks")]
     [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
-    IReadOnlyList<CandidateModelBenchmark>? Benchmarks = null);
+    IReadOnlyList<CandidateModelBenchmark>? Benchmarks = null,
+    [property: JsonPropertyName("requiresMmap")]
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)]
+    bool RequiresMmap = false,
+    [property: JsonPropertyName("mmapOffloadableWeightsMB")]
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    double? MmapOffloadableWeightsMB = null);
 
 /// <summary>
 /// One target group of <c>GET /api/router/benchmark/candidates</c> (task #152): the target
