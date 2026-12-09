@@ -5,12 +5,13 @@ namespace OllamaRouter.Endpoints.RouterApi.Models;
 /// <summary>
 /// Per-model capability summary of <c>GET /api/router/models</c>: the discovered
 /// architecture wire name ("Dense"/"Moe"/"Unknown"), the parameter count (null when unknown),
-/// the native Modelfile num_ctx (Ollama default when the Modelfile omits it), the
-/// router-calculated context recommendation and the cloud overflow hint.
-/// <see cref="RecommendedContextWindow"/> is the node's pre-configured capacity (the optimal
-/// bucket) for DENSE models — dense contexts are never expanded (clamp-only pass-through);
-/// for MOE models it is the max extensible capacity min(native ?? 128k, MaxContextTokens ?? ∞)
-/// (the single extensible bucket of the two-bucket ladder).
+/// <see cref="NativeContextWindow"/> is the model's GGUF native context length (Ollama 4096
+/// default when undiscoverable, 0 for cloud-only models), <see cref="RecommendedContextWindow"/>
+/// is the maximum pre-configured context ceiling (<c>CMax</c>, capped downward by
+/// <c>Models:{model}:MaxContextTokens</c> when configured) across hardware-capable fleet
+/// targets (for both dense and MoE models, so an alias's configured Modelfile <c>num_ctx</c>
+/// is never inflated past its pin), and <see cref="CloudOverflowAvailable"/> is the cloud
+/// overflow hint.
 /// </summary>
 public sealed record RouterModelSummary(
     [property: JsonPropertyName("name")] string Name,

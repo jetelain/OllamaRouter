@@ -380,15 +380,17 @@ public sealed class ModelPreloadService : IModelPreloadService
             }
         }
 
-        // ---- 4. Pass B: capability derivation + hardware gate + the effective ceiling
-        // (MoE extensible capacity / dense CMax — the exact BuildModelSummaryAsync rule), then
-        // recommendedContextWindow (max ceiling over the hardware-capable hosters; the Ollama
-        // default sentinel when none) and the active intent (explicit request value or the
-        // recommended-window soft fallback).
+        // ---- 4. Pass B: capability derivation + hardware gate + per-target qualification ceiling
+        // (MoE extensible capacity / dense CMax for explicit intent gating) + fleet
+        // recommendedContextWindow (max of min(CMax, MaxContextTokens ?? ∞) over hardware-capable
+        // hosters, matching ComputeModelSummaryAsync so parameterless preloads on a pinned MoE
+        // alias use the alias's num_ctx instead of raw GGUF native length; Ollama default sentinel
+        // when none) and the active intent (explicit request value or the recommended-window soft
+        // fallback).
         var normalizedName = RoutingDecisionService.NormalizeModelName(resolved);
         var pinnedArchitecture = _options.CurrentValue.Models.TryGetValue(normalizedName, out var thresholds) ? thresholds.Architecture : null;
 
-        var recommended = ModelCapabilityEngine.OllamaDefaultContext;
+        int? recommended = null;
         foreach (var entry in evaluated)
         {
             if (entry.Metadata is not { } meta)
@@ -417,10 +419,11 @@ public sealed class ModelPreloadService : IModelPreloadService
                 ? ModelCapabilityEngine.GetMoeExtensibleCapacity(capability, thresholds?.MaxContextTokens)
                 : capability.CMax;
             entry.NodeModelfileNumCtx = merged.ModelfileNumCtx;
-            recommended = Math.Max(recommended, entry.ContextCeiling);
+            var summaryCapacity = ModelCapabilityEngine.GetRecommendedContextCapacity(capability, thresholds?.MaxContextTokens);
+            recommended = recommended is { } current ? Math.Max(current, summaryCapacity) : summaryCapacity;
         }
 
-        var intent = contextIntentTokens ?? recommended;
+        var intent = contextIntentTokens ?? (recommended ?? ModelCapabilityEngine.OllamaDefaultContext);
         // Explicit request intents are gated WITH the reasoning-fit margin (intent + margin ≤
         // ceiling, via EvaluateClientContext with no client upper bound). The recommended-
         // window SOFT fallback (zero-parameter requests) is the fleet's own best ceiling by

@@ -1117,4 +1117,184 @@ public class RouterModelApiEndpointsTests
         Assert.Equal(namespacedModel, detailRoot!["name"]!.ToString());
         Assert.Equal("32768", detailRoot["recommendedContextWindow"]!.ToString());
     }
+
+    private static JsonObject Qwen4MoeShow(int? numCtx, long nativeContextLength = 1_048_576L)
+    {
+        var obj = new JsonObject
+        {
+            ["model_info"] = new JsonObject
+            {
+                ["general.parameter_count"] = (JsonNode)35_000_000_000L,
+                ["qwen4moe.expert_count"] = (JsonNode)256L,
+                ["qwen4moe.context_length"] = (JsonNode)nativeContextLength
+            },
+            ["details"] = new JsonObject
+            {
+                ["family"] = "qwen4moe",
+                ["parameter_size"] = "35B"
+            }
+        };
+
+        if (numCtx is { } value)
+        {
+            obj["modelfile"] = $"# Modelfile\nPARAMETER num_ctx {value}\n";
+        }
+
+        return obj;
+    }
+
+    [Fact]
+    public async Task ModelsListAndDetail_MoeAliasWithModelfileNumCtxBelow1MNative_ReportsNumCtxAsRecommendedAndCeiling()
+    {
+        const string modelName = "Qwen4-35B-A3B:latest";
+        var show = Qwen4MoeShow(numCtx: 262_144, nativeContextLength: 1_048_576L);
+        var tags = (modelName, 20L * 1024 * 1024 * 1024);
+
+        var catalog = CreateCatalogClientMock(
+            (LocalUrl, [tags], new Dictionary<string, JsonObject> { [modelName] = show }),
+            (ServerUrl, [tags], new Dictionary<string, JsonObject> { [modelName] = show }),
+            (LaptopUrl, [tags], new Dictionary<string, JsonObject> { [modelName] = show }));
+
+        await using var harness = await CreateTestAppAsync(ThreeTargetOptions(cloudEnabled: false), catalog);
+
+        // 1. GET /api/router/models
+        using var listResponse = await harness.Client.GetAsync("/api/router/models");
+        Assert.Equal(HttpStatusCode.OK, listResponse.StatusCode);
+        var listRoot = (JsonObject?)JsonNode.Parse(await listResponse.Content.ReadAsStringAsync());
+        var summary = ModelNode(listRoot, modelName);
+        Assert.NotNull(summary);
+        Assert.Equal("Moe", summary!["architecture"]!.ToString());
+        Assert.Equal("1048576", summary["nativeContextWindow"]!.ToString());
+        Assert.Equal("262144", summary["recommendedContextWindow"]!.ToString());
+
+        // 2. GET /api/router/models/{modelName}
+        using var detailResponse = await harness.Client.GetAsync("/api/router/models/" + Uri.EscapeDataString(modelName));
+        Assert.Equal(HttpStatusCode.OK, detailResponse.StatusCode);
+        var detailRoot = (JsonObject?)JsonNode.Parse(await detailResponse.Content.ReadAsStringAsync());
+        Assert.NotNull(detailRoot);
+        Assert.Equal("Moe", detailRoot!["architecture"]!.ToString());
+        Assert.Equal("1048576", detailRoot["nativeContextWindow"]!.ToString());
+        Assert.Equal("262144", detailRoot["recommendedContextWindow"]!.ToString());
+
+        foreach (var targetName in new[] { "Local", "Server", "Laptop" })
+        {
+            var target = TargetNode(detailRoot, targetName)!;
+            Assert.Equal("true", target["capable"]!.ToString());
+            Assert.Equal("262144", target["contextCeiling"]!.ToString());
+        }
+    }
+
+    [Theory]
+    [InlineData(200_000, "200000")]
+    [InlineData(500_000, "262144")]
+    public async Task ModelsListAndDetail_MoeAliasWithMaxContextTokensOverride_CapsRecommendedOnlyWhenLower(
+        int maxContextTokens,
+        string expectedRecommended)
+    {
+        const string modelName = "Qwen4-35B-A3B:latest";
+        var show = Qwen4MoeShow(numCtx: 262_144, nativeContextLength: 1_048_576L);
+        var tags = (modelName, 20L * 1024 * 1024 * 1024);
+
+        var catalog = CreateCatalogClientMock(
+            (ServerUrl, [tags], new Dictionary<string, JsonObject> { [modelName] = show }));
+
+        var options = ThreeTargetOptions(
+            cloudEnabled: false,
+            models: new Dictionary<string, ModelThresholds>
+            {
+                ["Qwen4-35B-A3B"] = new() { MaxContextTokens = maxContextTokens }
+            });
+
+        await using var harness = await CreateTestAppAsync(options, catalog);
+
+        using var listResponse = await harness.Client.GetAsync("/api/router/models");
+        Assert.Equal(HttpStatusCode.OK, listResponse.StatusCode);
+        var listRoot = (JsonObject?)JsonNode.Parse(await listResponse.Content.ReadAsStringAsync());
+        var summary = ModelNode(listRoot, modelName)!;
+        Assert.Equal("1048576", summary["nativeContextWindow"]!.ToString());
+        Assert.Equal(expectedRecommended, summary["recommendedContextWindow"]!.ToString());
+
+        using var detailResponse = await harness.Client.GetAsync("/api/router/models/" + Uri.EscapeDataString(modelName));
+        Assert.Equal(HttpStatusCode.OK, detailResponse.StatusCode);
+        var detailRoot = (JsonObject?)JsonNode.Parse(await detailResponse.Content.ReadAsStringAsync());
+        Assert.Equal(expectedRecommended, detailRoot!["recommendedContextWindow"]!.ToString());
+    }
+
+    [Fact]
+    public async Task ModelsListAndDetail_MoeWithoutModelfileNumCtx_FallsBackToNativeContextLength()
+    {
+        const string modelName = "Qwen4-35B-A3B:latest";
+        var show = Qwen4MoeShow(numCtx: null, nativeContextLength: 1_048_576L);
+        var tags = (modelName, 20L * 1024 * 1024 * 1024);
+
+        var catalog = CreateCatalogClientMock(
+            (ServerUrl, [tags], new Dictionary<string, JsonObject> { [modelName] = show }));
+
+        await using var harness = await CreateTestAppAsync(ThreeTargetOptions(cloudEnabled: false), catalog);
+
+        using var listResponse = await harness.Client.GetAsync("/api/router/models");
+        Assert.Equal(HttpStatusCode.OK, listResponse.StatusCode);
+        var listRoot = (JsonObject?)JsonNode.Parse(await listResponse.Content.ReadAsStringAsync());
+        var summary = ModelNode(listRoot, modelName)!;
+        Assert.Equal("1048576", summary["nativeContextWindow"]!.ToString());
+        Assert.Equal("1048576", summary["recommendedContextWindow"]!.ToString());
+    }
+
+    [Fact]
+    public async Task ModelsListAndDetail_Sub4096ModelfileNumCtx_Reports2048WithoutFlooringTo4096()
+    {
+        const string modelName = "small-ctx:latest";
+        var show = Qwen4MoeShow(numCtx: 2_048, nativeContextLength: 1_048_576L);
+        var tags = (modelName, 20L * 1024 * 1024 * 1024);
+
+        var catalog = CreateCatalogClientMock(
+            (ServerUrl, [tags], new Dictionary<string, JsonObject> { [modelName] = show }));
+
+        await using var harness = await CreateTestAppAsync(ThreeTargetOptions(cloudEnabled: false), catalog);
+
+        using var listResponse = await harness.Client.GetAsync("/api/router/models");
+        Assert.Equal(HttpStatusCode.OK, listResponse.StatusCode);
+        var listRoot = (JsonObject?)JsonNode.Parse(await listResponse.Content.ReadAsStringAsync());
+        var summary = ModelNode(listRoot, modelName)!;
+        Assert.Equal("1048576", summary["nativeContextWindow"]!.ToString());
+        Assert.Equal("2048", summary["recommendedContextWindow"]!.ToString());
+
+        using var detailResponse = await harness.Client.GetAsync("/api/router/models/" + Uri.EscapeDataString(modelName));
+        Assert.Equal(HttpStatusCode.OK, detailResponse.StatusCode);
+        var detailRoot = (JsonObject?)JsonNode.Parse(await detailResponse.Content.ReadAsStringAsync());
+        Assert.Equal("1048576", detailRoot!["nativeContextWindow"]!.ToString());
+        Assert.Equal("2048", detailRoot["recommendedContextWindow"]!.ToString());
+        var serverTarget = TargetNode(detailRoot, "Server")!;
+        Assert.Equal("2048", serverTarget["contextCeiling"]!.ToString());
+    }
+
+    [Fact]
+    public async Task ModelsListAndDetail_HeterogeneousMoeModelfilePins_ReportsMaxPinAndPerTargetCeilings()
+    {
+        const string modelName = "Qwen4-35B-A3B:latest";
+        var localShow = Qwen4MoeShow(numCtx: 131_072, nativeContextLength: 1_048_576L);
+        var serverShow = Qwen4MoeShow(numCtx: 262_144, nativeContextLength: 1_048_576L);
+        var tags = (modelName, 20L * 1024 * 1024 * 1024);
+
+        var catalog = CreateCatalogClientMock(
+            (LocalUrl, [tags], new Dictionary<string, JsonObject> { [modelName] = localShow }),
+            (ServerUrl, [tags], new Dictionary<string, JsonObject> { [modelName] = serverShow }));
+
+        await using var harness = await CreateTestAppAsync(ThreeTargetOptions(cloudEnabled: false), catalog);
+
+        using var listResponse = await harness.Client.GetAsync("/api/router/models");
+        Assert.Equal(HttpStatusCode.OK, listResponse.StatusCode);
+        var listRoot = (JsonObject?)JsonNode.Parse(await listResponse.Content.ReadAsStringAsync());
+        var summary = ModelNode(listRoot, modelName)!;
+        Assert.Equal("1048576", summary["nativeContextWindow"]!.ToString());
+        Assert.Equal("262144", summary["recommendedContextWindow"]!.ToString());
+
+        using var detailResponse = await harness.Client.GetAsync("/api/router/models/" + Uri.EscapeDataString(modelName));
+        Assert.Equal(HttpStatusCode.OK, detailResponse.StatusCode);
+        var detailRoot = (JsonObject?)JsonNode.Parse(await detailResponse.Content.ReadAsStringAsync());
+        Assert.Equal("1048576", detailRoot!["nativeContextWindow"]!.ToString());
+        Assert.Equal("262144", detailRoot["recommendedContextWindow"]!.ToString());
+        Assert.Equal("131072", TargetNode(detailRoot, "Local")!["contextCeiling"]!.ToString());
+        Assert.Equal("262144", TargetNode(detailRoot, "Server")!["contextCeiling"]!.ToString());
+    }
 }

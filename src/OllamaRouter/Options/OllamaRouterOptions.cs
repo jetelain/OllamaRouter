@@ -1121,9 +1121,13 @@ public sealed class ModelThresholds
     /// Optional operator cap (in tokens) on this model's effective capacity / MoE extensible
     /// limit across ALL nodes (e.g. a VRAM-tuned or Q8-lossless ceiling): the sizing engine
     /// and the Stage-1 MoE qualification use <c>min(native context ?? 128k, MaxContextTokens
-    /// ?? ∞)</c>. Null (default) means "no cap". Non-positive values are ignored. This cap
-    /// does NOT modify the per-target <c>TargetModelCapability.CMax</c> record — the
-    /// MoE-vs-dense split lives in the sizing/qualification comparison, not in the capability.
+    /// ?? ∞)</c>, and it also caps catalog/cartography <c>recommendedContextWindow</c> and
+    /// parameterless preload soft intent downward (<c>min(CMax, MaxContextTokens ?? ∞)</c>)
+    /// for both dense and MoE models via
+    /// <see cref="Services.Catalog.ModelCapabilityEngine.GetRecommendedContextCapacity"/>.
+    /// Null (default) means "no cap". Non-positive values are ignored. This cap does NOT
+    /// modify the per-target <c>TargetModelCapability.CMax</c> record — the MoE-vs-dense split
+    /// lives in the sizing/qualification comparison, not in the capability.
     /// </summary>
     public int? MaxContextTokens { get; set; }
 }

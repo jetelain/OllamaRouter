@@ -348,11 +348,11 @@ public class ModelPreloadServiceTests
     }
 
     [Fact]
-    public async Task SoftIntent_NeverForcesNumCtx_WhenRecommendedExceedsNodeDefault()
+    public async Task SoftIntent_UsesAliasNumCtxInsteadOf1MNative_AndPreservesNodeDefault()
     {
-        // Soft intent (parameterless preload): the recommended window is the fleet's extensible
-        // ceiling (1,048,576) — forcing THAT as options.num_ctx would evict the node's resident
-        // 262,144-default runner. The warm-up must never force a context size.
+        // Parameterless preload (soft intent): recommendedContextWindow uses the alias's
+        // configured Modelfile num_ctx (262,144), NOT the raw 1M GGUF native context length,
+        // and never forces options.num_ctx.
         const string MoeModel = "qwen4:35b-a3b";
         var fleet = MoeFleet(262_144, 1_048_576, MoeModel);
         var capture = ScriptPreloadLoad(fleet, ServerUrl, MoeModel);
@@ -362,9 +362,102 @@ public class ModelPreloadServiceTests
         Assert.Equal("Server", result!.SelectedTarget);
         Assert.True(result.LoadAccepted);
         Assert.Null(result.AppliedNumCtx); // soft intent: never force
-        Assert.Equal(1_048_576, result.ContextIntentTokens); // soft fallback still reported
+        Assert.Equal(262_144, result.ContextIntentTokens); // matches recommendedContextWindow (alias num_ctx)
         Assert.True(capture.Called);
         Assert.Null(capture.NumCtx);
+    }
+
+    [Fact]
+    public async Task SoftIntent_NeverForcesNumCtx_WhenFleetRecommendedExceedsSelectedNodeDefault()
+    {
+        // Task #187 invariant: even when the fleet's recommendedContextWindow (262,144 from the
+        // busy Server) exceeds the selected idle Desktop node's Modelfile default (131,072), a
+        // parameterless soft intent must NOT force options.num_ctx (node default preserved).
+        const string MoeModel = "qwen4:35b-a3b";
+        var fleet = CreateFleet(
+            [Target("Desktop", DesktopUrl, 16_384), Target("Server", ServerUrl, 98_304)],
+            new Dictionary<string, (JsonArray, IReadOnlyDictionary<string, JsonObject>)>
+            {
+                [DesktopUrl] = (TagsBody((MoeModel, 20_000_000_000L)),
+                    new Dictionary<string, JsonObject> { [MoeModel] = MoeShow(35_000_000_000L, 131_072, 1_048_576) }),
+                [ServerUrl] = (TagsBody((MoeModel, 20_000_000_000L)),
+                    new Dictionary<string, JsonObject> { [MoeModel] = MoeShow(35_000_000_000L, 262_144, 1_048_576) })
+            },
+            executionStates: new Dictionary<RoutingTarget, TargetExecutionState>
+            {
+                [(RoutingTarget)"Server"] = State((RoutingTarget)"Server", inFlight: 1),
+                [(RoutingTarget)"Desktop"] = State((RoutingTarget)"Desktop", inFlight: 0)
+            });
+        var capture = ScriptPreloadLoad(fleet, DesktopUrl, MoeModel);
+
+        var result = await fleet.Sut.PreloadAsync(MoeModel, null, null, null);
+
+        Assert.Equal("Desktop", result!.SelectedTarget);
+        Assert.True(result.LoadAccepted);
+        Assert.Null(result.AppliedNumCtx); // soft intent: never force
+        Assert.Equal(262_144, result.ContextIntentTokens); // fleet recommended (Server 262k) > Desktop default (131k)
+        Assert.True(capture.Called);
+        Assert.Null(capture.NumCtx);
+    }
+
+    [Fact]
+    public async Task SoftIntent_MoeWithModelfilePin4096AboveSmallerNative_SucceedsAndPreservesNodeDefault()
+    {
+        const string MoeModel = "tiny-moe:latest";
+        var fleet = MoeFleet(modelfileNumCtx: 4_096, nativeContextLength: 2_048, model: MoeModel);
+        var capture = ScriptPreloadLoad(fleet, ServerUrl, MoeModel);
+
+        var result = await fleet.Sut.PreloadAsync(MoeModel, null, null, null);
+
+        Assert.Equal("Server", result!.SelectedTarget);
+        Assert.True(result.LoadAccepted);
+        Assert.Equal(4_096, result.ContextIntentTokens);
+        Assert.Null(result.AppliedNumCtx);
+        Assert.True(capture.Called);
+        Assert.Null(capture.NumCtx);
+    }
+
+    [Fact]
+    public async Task SoftIntent_DenseWithSub4096ModelfileNumCtx_Uses2048IntentAndSucceeds()
+    {
+        var fleet = DesktopThenServer(desktopNumCtx: 2_048, serverNumCtx: 2_048);
+        var capture = ScriptPreloadLoad(fleet, DesktopUrl, Model);
+
+        var result = await fleet.Sut.PreloadAsync(Model, null, null, null);
+
+        Assert.Equal("Desktop", result!.SelectedTarget);
+        Assert.True(result.LoadAccepted);
+        Assert.Equal(2_048, result.ContextIntentTokens);
+        Assert.Null(result.AppliedNumCtx);
+        Assert.True(capture.Called);
+        Assert.Null(capture.NumCtx);
+    }
+
+    [Fact]
+    public async Task SoftIntent_MoeWithMaxContextTokensOverride_CapsBelowPinAndNeverInflatesAbovePin()
+    {
+        const string MoeModel = "qwen4:35b-a3b";
+
+        // Case 1: MaxContextTokens (200k) < Modelfile pin (262k) → soft intent capped to 200k
+        var cappedFleet = MoeFleet(262_144, 1_048_576, MoeModel);
+        cappedFleet.Options.Models["qwen4"] = new() { MaxContextTokens = 200_000 };
+        var cappedResult = await cappedFleet.Sut.PreviewAsync(MoeModel, null, null, null);
+        Assert.Equal("Server", cappedResult!.SelectedTarget);
+        Assert.Equal(200_000, cappedResult.ContextIntentTokens);
+        Assert.Null(cappedResult.AppliedNumCtx);
+
+        // Case 2: MaxContextTokens (500k) > Modelfile pin (262k) → soft intent stays at 262k,
+        // while explicit request intent (400k) can still expand up to MaxContextTokens (500k).
+        var raisedFleet = MoeFleet(262_144, 1_048_576, MoeModel);
+        raisedFleet.Options.Models["qwen4"] = new() { MaxContextTokens = 500_000 };
+        var softResult = await raisedFleet.Sut.PreviewAsync(MoeModel, null, null, null);
+        Assert.Equal("Server", softResult!.SelectedTarget);
+        Assert.Equal(262_144, softResult.ContextIntentTokens);
+        Assert.Null(softResult.AppliedNumCtx);
+
+        var explicitResult = await raisedFleet.Sut.PreviewAsync(MoeModel, null, 400_000, null);
+        Assert.Equal("Server", explicitResult!.SelectedTarget);
+        Assert.Equal(400_000, explicitResult.AppliedNumCtx);
     }
 
     [Fact]

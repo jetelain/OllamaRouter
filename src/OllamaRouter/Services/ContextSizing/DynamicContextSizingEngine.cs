@@ -65,7 +65,10 @@ public sealed record ContextSizingDecision(
 /// capped by <c>Models:{model}:MaxContextTokens</c>) — while dense requests get clamp-only
 /// pass-through (a dense KV refill costs 300 s+, so dense payloads are never expanded or
 /// bucketed; an oversized static client <c>num_ctx</c> is merely clamped down to the
-/// pre-configured value). Sizing is a pure function of (options, capability, request facts) -
+/// pre-configured value). MoE elastic expansion (<see cref="ModelCapabilityEngine.GetMoeExtensibleCapacity"/>)
+/// is strictly request-time only and does not alter the catalog/cartography
+/// <c>recommendedContextWindow</c> (which reports the alias's pre-configured <c>CMax</c>).
+/// Sizing is a pure function of (options, capability, request facts) -
 /// lease/cooldown hysteresis state is maintained by the Auto-Shrink Manager
 /// (<c>IContextAutoShrinkManager</c>, Phase 3 item 2, MoE only), which consumes this
 /// engine's decision per request.

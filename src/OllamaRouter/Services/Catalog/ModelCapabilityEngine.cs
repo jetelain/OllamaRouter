@@ -402,31 +402,55 @@ public sealed class ModelCapabilityEngine(
         return (qualified, injected);
     }
 
-        /// <summary>
-        /// Pure MoE extensible-capacity helper (task #26, Option A): the capacity a MoE target
-        /// QUALIFIES at in Stage 1 and the sizing engine's single extensible (max) bucket:
-        /// <c>min(max(baseline, native GGUF context limit ?? 128k assumed fallback),
-        /// MaxContextTokens ?? ∞)</c>, where the baseline is the node's pre-configured context
-        /// (Modelfile num_ctx ?? native ?? 128k, see
-        /// <see cref="DynamicContextSizingEngine.BaselineBucket"/>). The baseline floor keeps a
-        /// Modelfile-pinned node from being capped below its own pre-configured pin when the
-        /// GGUF native length is undiscoverable. A null or non-positive
-        /// <paramref name="maxContextTokensOverride"/> means "no operator cap". This does NOT
-        /// modify the capability record's <see cref="TargetModelCapability.CMax"/> (which stays
-        /// the pre-configured hierarchy value); the MoE-vs-dense split lives in the
-        /// qualification/sizing comparison, not in the capability.
-        /// </summary>
-        public static int GetMoeExtensibleCapacity(TargetModelCapability capability, int? maxContextTokensOverride)
+    /// <summary>
+    /// Computes the recommended catalog/cartography context window for one hardware-capable
+    /// target: the pre-configured context ceiling (<see cref="TargetModelCapability.CMax"/>,
+    /// i.e., Modelfile <c>num_ctx</c> ?? native GGUF context length ?? 128k fallback),
+    /// capped downward by <paramref name="maxContextTokensOverride"/> when positive and lower.
+    /// Applies uniformly to dense and MoE models so an alias's configured <c>num_ctx</c>
+    /// is never inflated to raw GGUF native length.
+    /// </summary>
+    public static int GetRecommendedContextCapacity(TargetModelCapability capability, int? maxContextTokensOverride)
+    {
+        var capacity = capability.CMax;
+        if (maxContextTokensOverride is { } cap and > 0 && cap < capacity)
         {
-            var capacity = Math.Max(DynamicContextSizingEngine.BaselineBucket(capability),
-                capability.NativeContextLimit ?? FallbackContextWindow);
-            if (maxContextTokensOverride is { } cap and > 0 && cap < capacity)
-            {
-                capacity = cap;
-            }
-
-            return capacity;
+            capacity = cap;
         }
+
+        return capacity;
+    }
+
+    /// <summary>
+    /// Pure MoE extensible-capacity helper (task #26, Option A): the request-time capacity a
+    /// MoE target QUALIFIES at in Stage 1 and the sizing engine's single extensible (max)
+    /// bucket:
+    /// <c>min(max(CMax, baseline, native GGUF context limit ?? 128k assumed fallback),
+    /// MaxContextTokens ?? ∞)</c>, where the baseline is the node's pre-configured context
+    /// (Modelfile num_ctx ?? native ?? 128k, see
+    /// <see cref="DynamicContextSizingEngine.BaselineBucket"/>). Including
+    /// <see cref="TargetModelCapability.CMax"/> alongside the baseline floor keeps any
+    /// Modelfile-pinned node (including pins &lt;= 4096 above a smaller GGUF native length)
+    /// from being capped below its own <c>CMax</c> / <see cref="GetRecommendedContextCapacity"/>.
+    /// A null or non-positive <paramref name="maxContextTokensOverride"/> means "no operator
+    /// cap". This is strictly a request-time elastic expansion ceiling (Stage-1 routing
+    /// qualification, two-bucket dynamic sizing, and explicit-intent preload qualification);
+    /// catalog/cartography <c>recommendedContextWindow</c> and parameterless preload soft
+    /// intents use <see cref="GetRecommendedContextCapacity"/> instead, and this does NOT
+    /// modify the capability record's <see cref="TargetModelCapability.CMax"/>.
+    /// </summary>
+    public static int GetMoeExtensibleCapacity(TargetModelCapability capability, int? maxContextTokensOverride)
+    {
+        var capacity = Math.Max(
+            Math.Max(capability.CMax, DynamicContextSizingEngine.BaselineBucket(capability)),
+            capability.NativeContextLimit ?? FallbackContextWindow);
+        if (maxContextTokensOverride is { } cap and > 0 && cap < capacity)
+        {
+            capacity = cap;
+        }
+
+        return capacity;
+    }
 
     private (ModelArchitectureKind, ArchitectureDetectionSource) DenseByParamCount(ModelMetadata metadata)
     {

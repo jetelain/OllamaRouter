@@ -403,14 +403,15 @@ internal static class RouterApiSharedHelpers
     }
 
     /// <summary>
-    /// Shared model-summary computation: discovers the metadata on the FIRST effective target
-    /// (declaration order) that hosts the model — one /api/show + one /api/tags per model —
-    /// reuses that single metadata for every target's pure VRAM-math ceiling derivation, and
-    /// computes recommendedContextWindow as the max CMax over the HARDWARE-CAPABLE fleet
-    /// targets (cloud overflow is never a ceiling contributor; it is surfaced only via
-    /// CloudOverflowAvailable). Returns the public summary plus the raw per-target metadata
-    /// (only when the model is present on the fleet) so the cartography endpoint can build
-    /// its deployment rows without re-discovering anything.
+    /// Shared model-summary computation: discovers per-target metadata across all effective
+    /// targets that host the model (falling back to primary metadata for intrinsic properties
+    /// when a target daemon omits them), derives each target's capability using its own
+    /// Modelfile/GGUF metadata, and computes <c>recommendedContextWindow</c> as the maximum
+    /// pre-configured context ceiling (<c>min(CMax, MaxContextTokens ?? ∞)</c>) across
+    /// HARDWARE-CAPABLE fleet targets (cloud overflow is never a ceiling contributor; it is
+    /// surfaced only via <c>CloudOverflowAvailable</c>). Returns the public summary plus the
+    /// raw per-target metadata (only when the model is present on the fleet) so the
+    /// cartography endpoint can build its deployment rows without re-discovering anything.
     /// </summary>
     internal static async Task<ModelSummaryData> ComputeModelSummaryAsync(
         string name,
@@ -462,11 +463,11 @@ internal static class RouterApiSharedHelpers
 
         var (architecture, _) = capabilityEngine.ClassifyArchitecture(primaryMetadata, pinnedArchitecture);
 
-        // recommendedContextWindow (task #26): dense models report the max pre-configured CMax
-        // across hardware-capable targets (each target evaluated with its own Modelfile/GGUF metadata);
-        // MoE models report the max of the MoE-aware extensible capacity min(native ?? 128k, MaxContextTokens ?? ∞),
-        // which is the extensible ceiling beyond the node's pre-configured context.
-        var recommended = ModelCapabilityEngine.OllamaDefaultContext;
+        // recommendedContextWindow: max pre-configured ceiling (min(CMax, MaxContextTokens ?? ∞))
+        // across hardware-capable fleet targets (each target evaluated with its own Modelfile/GGUF
+        // metadata). Applies uniformly to dense and MoE models so an alias's Modelfile num_ctx
+        // is never inflated to raw GGUF native context length.
+        int? recommended = null;
         long? maxNativeLength = null;
 
         foreach (var (target, rawMeta) in rawTargetMetadata)
@@ -480,10 +481,8 @@ internal static class RouterApiSharedHelpers
             var capability = capabilityEngine.DeriveCapability(effectiveMeta, target.Name!, target, pinnedArchitecture);
             if (capability.HardwareCapable)
             {
-                var capacity = capability.IsCpuOffloadCapable
-                    ? ModelCapabilityEngine.GetMoeExtensibleCapacity(capability, thresholds?.MaxContextTokens)
-                    : capability.CMax;
-                recommended = Math.Max(recommended, capacity);
+                var capacity = ModelCapabilityEngine.GetRecommendedContextCapacity(capability, thresholds?.MaxContextTokens);
+                recommended = recommended is { } current ? Math.Max(current, capacity) : capacity;
             }
         }
 
@@ -497,7 +496,7 @@ internal static class RouterApiSharedHelpers
                 Architecture: ModelCapabilityEngine.ArchitectureWireName(architecture),
                 ParameterCount: primaryMetadata.ParameterCount,
                 NativeContextWindow: nativeContext,
-                RecommendedContextWindow: recommended,
+                RecommendedContextWindow: recommended ?? ModelCapabilityEngine.OllamaDefaultContext,
                 CloudOverflowAvailable: cloudOverflowAvailable),
             primaryMetadata,
             rawTargetMetadata,

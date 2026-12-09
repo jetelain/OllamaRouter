@@ -19,8 +19,8 @@ namespace OllamaRouter.Endpoints.RouterApi.Models;
 /// <list type="bullet">
 /// <item><c>GET /api/router/models</c> and <c>GET /api/router/models/{modelName}</c> — the
 /// zero-config model capability catalog: per-model architecture classification (Dense/Moe),
-/// parameter count, native Modelfile num_ctx and the router-calculated hardware-safe context
-/// ceiling (recommendedContextWindow = max CMax over the hardware-capable fleet targets;
+/// parameter count, GGUF native context length and the router-calculated hardware-safe context
+/// ceiling (recommendedContextWindow = max min(CMax, MaxContextTokens ?? ∞) over the hardware-capable fleet targets;
 /// cloud overflow is never a ceiling contributor, only the cloudOverflowAvailable hint).</item>
 /// </list>
 /// </summary>
@@ -68,8 +68,8 @@ public static class RouterModelsEndpoints
         .WithName("GetRouterModels")
         .WithTags("Model Catalog & Cartography")
         .WithSummary("Zero-config model capability catalog of the merged fleet.")
-        .WithDescription("Per-model architecture classification (Dense/Moe/Unknown), parameter count, native Modelfile num_ctx and "
-            + "the router-calculated hardware-safe context ceiling (recommendedContextWindow = max CMax over the hardware-capable "
+        .WithDescription("Per-model architecture classification (Dense/Moe/Unknown), parameter count, GGUF native context length and "
+            + "the router-calculated hardware-safe context ceiling (recommendedContextWindow = max min(CMax, MaxContextTokens ?? ∞) over the hardware-capable "
             + "fleet targets; cloud overflow is never a ceiling contributor, only the cloudOverflowAvailable hint). The merged "
             + "fleet model names (first-seen order) plus cloud synthesis names when Cloud overflow is available. "
             + "Read-only — no key required in default mode.");

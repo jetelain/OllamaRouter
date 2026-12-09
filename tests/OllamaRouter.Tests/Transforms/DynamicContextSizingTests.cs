@@ -685,6 +685,51 @@ public class DynamicContextSizingTests
         Assert.Equal(expected, ModelCapabilityEngine.GetMoeExtensibleCapacity(cap2, cap));
     }
 
+    [Theory]
+    [InlineData(262_144, 1_048_576, null, 262_144)]    // pinned num_ctx < native → alias num_ctx wins
+    [InlineData(262_144, 1_048_576, 200_000, 200_000)] // MaxContextTokens below CMax → capped
+    [InlineData(262_144, 1_048_576, 500_000, 262_144)] // MaxContextTokens above CMax → CMax wins
+    [InlineData(262_144, 1_048_576, 0, 262_144)]       // cap <= 0 ignored
+    [InlineData(262_144, 1_048_576, -1, 262_144)]      // cap <= 0 ignored
+    [InlineData(null, 1_048_576, null, 1_048_576)]     // unpinned → native context wins
+    [InlineData(null, null, null, 131_072)]            // unpinned, no native → 128k fallback
+    [InlineData(null, null, 65_536, 65_536)]           // unpinned, no native, cap < fallback → cap wins
+    public void GetRecommendedContextCapacity_Cases(int? modelfileNumCtx, int? native, int? cap, int expected)
+    {
+        var capability = MoeCap(modelfileNumCtx, native);
+        Assert.Equal(expected, ModelCapabilityEngine.GetRecommendedContextCapacity(capability, cap));
+    }
+
+    [Theory]
+    [InlineData(4_096, 2_048, null, 4_096)]
+    [InlineData(3_072, 2_048, null, 3_072)]
+    [InlineData(4_096, 2_048, 3_000, 3_000)]
+    [InlineData(2_048, 1_024, null, 2_048)]
+    public void GetMoeExtensibleCapacity_NeverBelowRecommendedCapacity_WhenModelfilePinIsAtOrBelow4096(
+        int modelfileNumCtx,
+        int native,
+        int? cap,
+        int expected)
+    {
+        var capability = MoeCap(modelfileNumCtx, native);
+        var extensible = ModelCapabilityEngine.GetMoeExtensibleCapacity(capability, cap);
+        var recommended = ModelCapabilityEngine.GetRecommendedContextCapacity(capability, cap);
+        Assert.Equal(expected, extensible);
+        Assert.True(extensible >= recommended);
+    }
+
+    [Theory]
+    [InlineData(49_152, 262_144, null, 49_152)]
+    [InlineData(49_152, 262_144, 32_768, 32_768)]
+    [InlineData(49_152, 262_144, 100_000, 49_152)]
+    [InlineData(2_048, 262_144, null, 2_048)]
+    [InlineData(null, 262_144, null, 262_144)]
+    public void GetRecommendedContextCapacity_DenseCases(int? modelfileNumCtx, int? native, int? cap, int expected)
+    {
+        var capability = DenseCap(modelfileNumCtx, native);
+        Assert.Equal(expected, ModelCapabilityEngine.GetRecommendedContextCapacity(capability, cap));
+    }
+
     [Fact]
     public void Decide_NonOffloadableMoe_UsesStrictClampInsteadOfTwoBucketExpansion()
     {

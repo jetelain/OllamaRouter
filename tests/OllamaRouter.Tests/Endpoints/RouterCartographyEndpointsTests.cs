@@ -1060,4 +1060,95 @@ public class RouterCartographyEndpointsTests
         // cooldownRemainingSeconds is present ONLY while in "Cooldown".
         Assert.Null(serverNode["cooldownRemainingSeconds"]);
     }
+
+    [Fact]
+    public async Task Cartography_MoeAliasWithModelfileNumCtxBelow1MNative_ReportsNumCtxAsRecommendedAndCeiling()
+    {
+        const string modelName = "Qwen4-35B-A3B:latest";
+        var show = new JsonObject
+        {
+            ["model_info"] = new JsonObject
+            {
+                ["general.parameter_count"] = (JsonNode)35_000_000_000L,
+                ["qwen4moe.expert_count"] = (JsonNode)256L,
+                ["qwen4moe.context_length"] = (JsonNode)1_048_576L
+            },
+            ["details"] = new JsonObject
+            {
+                ["family"] = "qwen4moe",
+                ["parameter_size"] = "35B",
+                ["quantization_level"] = "Q4_K_M"
+            },
+            ["modelfile"] = "# Modelfile\nPARAMETER num_ctx 262144\n"
+        };
+
+        var catalog = CreateCatalogClientMock(
+            (LocalUrl, [(modelName, 20L * 1024 * 1024 * 1024, "Q4_K_M")], new Dictionary<string, JsonObject> { [modelName] = show }),
+            (ServerUrl, [(modelName, 20L * 1024 * 1024 * 1024, "Q4_K_M")], new Dictionary<string, JsonObject> { [modelName] = show }),
+            (LaptopUrl, [(modelName, 20L * 1024 * 1024 * 1024, "Q4_K_M")], new Dictionary<string, JsonObject> { [modelName] = show }));
+
+        await using var harness = await CreateTestAppAsync(ThreeTargetOptions(cloudEnabled: false), catalog);
+
+        using var response = await harness.Client.GetAsync("/api/router/cartography");
+        Assert.Equal(HttpStatusCode.OK, response.StatusCode);
+        var root = (JsonObject)JsonNode.Parse(await response.Content.ReadAsStringAsync())!;
+
+        var model = ModelNode(root, modelName)!;
+        Assert.Equal("Moe", model["architecture"]!.ToString());
+        Assert.Equal("1048576", model["nativeContextWindow"]!.ToString());
+        Assert.Equal("262144", model["recommendedContextWindow"]!.ToString());
+
+        foreach (var target in new[] { "Local", "Server", "Laptop" })
+        {
+            var dep = DeploymentNode(model, target)!;
+            Assert.Equal("true", dep["capable"]!.ToString());
+            Assert.Equal("262144", dep["contextCeiling"]!.ToString());
+        }
+    }
+
+    [Fact]
+    public async Task Cartography_MoeAliasWithMaxContextTokensBelowModelfileNumCtx_CapsRecommendedOnly()
+    {
+        const string modelName = "Qwen4-35B-A3B:latest";
+        var show = new JsonObject
+        {
+            ["model_info"] = new JsonObject
+            {
+                ["general.parameter_count"] = (JsonNode)35_000_000_000L,
+                ["qwen4moe.expert_count"] = (JsonNode)256L,
+                ["qwen4moe.context_length"] = (JsonNode)1_048_576L
+            },
+            ["details"] = new JsonObject
+            {
+                ["family"] = "qwen4moe",
+                ["parameter_size"] = "35B",
+                ["quantization_level"] = "Q4_K_M"
+            },
+            ["modelfile"] = "# Modelfile\nPARAMETER num_ctx 262144\n"
+        };
+
+        var catalog = CreateCatalogClientMock(
+            (ServerUrl, [(modelName, 20L * 1024 * 1024 * 1024, "Q4_K_M")], new Dictionary<string, JsonObject> { [modelName] = show }));
+
+        var options = ThreeTargetOptions(
+            cloudEnabled: false,
+            models: new Dictionary<string, ModelThresholds>
+            {
+                ["Qwen4-35B-A3B"] = new() { MaxContextTokens = 200_000 }
+            });
+
+        await using var harness = await CreateTestAppAsync(options, catalog);
+
+        using var response = await harness.Client.GetAsync("/api/router/cartography");
+        Assert.Equal(HttpStatusCode.OK, response.StatusCode);
+        var root = (JsonObject)JsonNode.Parse(await response.Content.ReadAsStringAsync())!;
+
+        var model = ModelNode(root, modelName)!;
+        Assert.Equal("1048576", model["nativeContextWindow"]!.ToString());
+        Assert.Equal("200000", model["recommendedContextWindow"]!.ToString());
+
+        var serverDep = DeploymentNode(model, "Server")!;
+        Assert.Equal("true", serverDep["capable"]!.ToString());
+        Assert.Equal("262144", serverDep["contextCeiling"]!.ToString());
+    }
 }
