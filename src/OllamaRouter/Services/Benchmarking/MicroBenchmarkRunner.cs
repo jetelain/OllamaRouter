@@ -755,11 +755,18 @@ public sealed class MicroBenchmarkRunner : IMicroBenchmarkRunner
                 UpdatedAt: finishedAt));
         }
 
+        // The speed snapshot is seeded BEFORE the terminal state is published: observers
+        // that react to the status flip (the status pollers and the SpeedSnapshot tests)
+        // may read targets-speed.json the instant they see a terminal status, which must
+        // never precede the snapshot write (pre-existing race: the write used to run
+        // AFTER SetTargetState/PersistStateSafe, making "Succeeded" observable while the
+        // snapshot file was still missing).
+        SeedSpeedSnapshot(name, allResults);
+
         SetTargetState(name, new BenchmarkTargetState(
             name, status, startedAt, finishedAt, finishedAt, sizingSource, allResults));
 
         PersistStateSafe();
-        SeedSpeedSnapshot(name, allResults);
     }
 
     // ------------------------------------------------------------------

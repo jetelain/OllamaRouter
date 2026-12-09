@@ -26,6 +26,9 @@ internal static class LinuxHardwareProbeScript
     /// <summary>Raw <c>dmidecode -t memory</c> section (RAM type + channel banks).</summary>
     public const string SectionDmidecodeMemory = "---DMIDECODE_MEMORY---";
 
+    /// <summary>Raw EDAC <c>dimm_mem_type</c> sysfs section (task #186: world-readable RAM-type fallback).</summary>
+    public const string SectionEdacMemory = "---EDAC_MEMORY---";
+
     /// <summary>Raw <c>nvidia-smi --query-gpu=name,memory.total --format=csv,noheader,nounits</c> section.</summary>
     public const string SectionNvidiaGpus = "---NVIDIA_GPUS---";
 
@@ -38,6 +41,7 @@ internal static class LinuxHardwareProbeScript
     private static readonly string[] SectionMarkers =
     [
         SectionDmidecodeMemory,
+        SectionEdacMemory,
         SectionNvidiaGpus,
         SectionRocmGpus,
         SectionLspciGpus
@@ -175,18 +179,26 @@ internal static class LinuxHardwareDigest
         var architecture = NormalizeArchitecture(arch);
 
         // RAM type + channels: the EXISTING dmidecode parser (the same one the pre-task local
-        // C# path used — this is what keeps local and remote probes byte-compatible).
+        // C# path used — this is what keeps local and remote probes byte-compatible). dmidecode
+        // stays AUTHORITATIVE; the EDAC sysfs fallback (task #186) fires ONLY when dmidecode
+        // yielded Unknown (e.g. probed without passwordless sudo). Channels are NEVER sourced
+        // from EDAC (dmidecode remains the only channel source).
         var (ramType, channels) = LocalHardwareProfileProvider.ParseDmidecodeMemory(
             ExtractSection(frame, LinuxHardwareProbeScript.SectionDmidecodeMemory));
+        if (ramType == SystemRamType.Unknown)
+        {
+            ramType = ParseEdacMemType(ExtractSection(frame, LinuxHardwareProbeScript.SectionEdacMemory));
+        }
 
         // GPU chain, first non-empty section WINS (same order as the pre-task local probe +
         // the lspci fallback of the retired PowerShell digest, now in C#).
         var gpus = ParseGpuSections(frame);
 
         // Derivation: the EXACT same three HardwareMetrics calls the local provider makes, so
-        // identical hardware yields identical values.
+        // identical hardware yields identical values (ramMB is threaded into the unified-memory
+        // detection for the task #186 capacity-corroboration branches).
         const string os = "linux";
-        var isUnified = HardwareMetrics.DetectUnifiedMemory(os, architecture, cpu, ramType, gpus);
+        var isUnified = HardwareMetrics.DetectUnifiedMemory(os, architecture, cpu, ramType, gpus, ramMB);
         var totalFastMemoryMB = HardwareMetrics.ComputeTotalFastMemoryMB(isUnified, ramMB, gpus);
         var bandwidth = HardwareMetrics.ComputeEffectiveBandwidthGBs(isUnified, ramType, cpu, channels, gpus);
 
@@ -216,6 +228,50 @@ internal static class LinuxHardwareDigest
             "aarch64" or "arm64" => "arm64",
             _ => arch
         };
+    }
+
+    /// <summary>
+    /// Maps the raw EDAC <c>dimm_mem_type</c> section (task #186) to the RAM tier: the first
+    /// non-ignorable line wins (all DIMMs of a node share one memory technology). The
+    /// <c>Low-Power-*</c> / <c>LPDDR5*</c> shapes are checked BEFORE the shared dmidecode
+    /// mapper (which would say plain Ddr5 for them); <c>"(null)"</c> (what kernels before the
+    /// 2026-12-04 upstream patch print for LPDDR5), <c>"Unknown"</c> and <c>"Other"</c> are
+    /// skipped; anything else reuses <see cref="LocalHardwareProfileProvider.ParseDmidecodeType"/>
+    /// (<c>"Unbuffered-DDR5"</c>/<c>"Registered-DDR5"</c> → Ddr5). Nothing is fabricated:
+    /// unmappable or absent input → <see cref="SystemRamType.Unknown"/>.
+    /// </summary>
+    internal static SystemRamType ParseEdacMemType(string section)
+    {
+        foreach (var rawLine in section.Split('\n'))
+        {
+            var value = rawLine.Trim();
+            if (value.Length == 0)
+            {
+                continue;
+            }
+
+            if (string.Equals(value, "(null)", StringComparison.Ordinal) ||
+                string.Equals(value, "Unknown", StringComparison.OrdinalIgnoreCase) ||
+                string.Equals(value, "Other", StringComparison.OrdinalIgnoreCase))
+            {
+                continue;
+            }
+
+            if (value.Contains("Low-Power", StringComparison.OrdinalIgnoreCase) ||
+                value.Contains("LPDDR5", StringComparison.OrdinalIgnoreCase))
+            {
+                // Must precede ParseDmidecodeType (which maps any "…DDR5…" to Ddr5).
+                return SystemRamType.LpDdr5X;
+            }
+
+            var mapped = LocalHardwareProfileProvider.ParseDmidecodeType(value);
+            if (mapped != SystemRamType.Unknown)
+            {
+                return mapped;
+            }
+        }
+
+        return SystemRamType.Unknown;
     }
 
     /// <summary>

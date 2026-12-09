@@ -18,7 +18,9 @@ public class LinuxHardwareDigestTests
 
     /// <summary>
     /// Builds a probe frame in the exact wire format of
-    /// <c>Services/Hardware/linux-hardware-probe.sh</c> (defaults: empty RAW sections).
+    /// <c>Services/Hardware/linux-hardware-probe.sh</c> (defaults: empty RAW sections). The
+    /// optional <paramref name="edac"/> section (task #186) is emitted right after the
+    /// dmidecode block, mirroring the script's emission order.
     /// </summary>
     private static string BuildFrame(
         string hostname = "probe-node",
@@ -28,7 +30,8 @@ public class LinuxHardwareDigestTests
         string dmidecode = "",
         string nvidia = "",
         string rocm = "",
-        string lspci = "")
+        string lspci = "",
+        string edac = "")
     {
         return $"===BEGIN_HW===\n" +
                $"HOSTNAME={hostname}\n" +
@@ -37,6 +40,8 @@ public class LinuxHardwareDigestTests
                $"RAM_MB={ramMB?.ToString() ?? ""}\n" +
                $"---DMIDECODE_MEMORY---\n{dmidecode}" +
                (dmidecode.Length > 0 && !dmidecode.EndsWith('\n') ? "\n" : "") +
+               $"---EDAC_MEMORY---\n{edac}" +
+               (edac.Length > 0 && !edac.EndsWith('\n') ? "\n" : "") +
                $"---NVIDIA_GPUS---\n{nvidia}" +
                (nvidia.Length > 0 && !nvidia.EndsWith('\n') ? "\n" : "") +
                $"---ROCM_GPUS---\n{rocm}" +
@@ -435,6 +440,204 @@ public class LinuxHardwareDigestTests
         Assert.Equal(SystemRamType.LpDdr5X, profile.SystemRamType);
         Assert.Equal(98304, profile.TotalFastMemoryMB); // unified → system RAM
         Assert.Equal(341.2, profile.EffectiveBandwidthGBs, precision: 1); // LPDDR5X 4-channel default
+    }
+
+    // ------------------------------------------------------------------
+    //  EDAC memory-type fallback + APU hardening (task #186)
+    // ------------------------------------------------------------------
+
+    /// <summary>NEW-schema rocm dump: a 32 GB UMA pool ("VRAM Total Memory (B)" = 32768 MB).</summary>
+    private const string RocmNewSchema32GbPool =
+        "{\"card0\": {\"VRAM Total Memory (B)\": \"34359738368\"}}\n";
+
+    /// <summary>NEW-schema rocm dump: an MI300X-class 192 GB HBM accelerator.</summary>
+    private const string RocmNewSchemaMI300X =
+        "{\"card0\": {\"VRAM Total Memory (B)\": \"206158430208\"}}\n";
+
+    /// <summary>NEW-schema rocm dump: a 24 GB discrete card total.</summary>
+    private const string RocmNewSchema24GbCard =
+        "{\"card0\": {\"VRAM Total Memory (B)\": \"25769803776\"}}\n";
+
+    /// <summary>LEGACY-schema rocm dump: a 32 GB pool total (KB).</summary>
+    private const string RocmLegacy32GbPool =
+        "{\n    \"card0\": { \"vram_total\": 33554432 }\n}\n";
+
+    private const string LspciMI300X =
+        "c1:00.0 VGA compatible controller: Advanced Micro Devices, Inc. [AMD/ATI] " +
+        "Instinct MI300X OAM (rev 01)\n";
+
+    private const string LspciRX7900XTX =
+        "01:00.0 3D controller: Advanced Micro Devices, Inc. [AMD/ATI] Navi 31 [Radeon RX 7900 XTX]\n";
+
+    [Fact]
+    public void TryBuildProfile_EdacLowPowerDdr5_NoDmidecode_ApuUnified_RamDerived()
+    {
+        // Task #186: dmidecode unavailable (no passwordless sudo) but the EDAC sysfs
+        // fallback reports Low-Power-DDR5 → LpDdr5X; the aiserver frame stays unified
+        // with fast = system RAM (no double-counting) and the LPDDR5X bandwidth table.
+        var profile = LinuxHardwareDigest.TryBuildProfile(BuildFrame(
+            hostname: "aiserver",
+            cpu: "AMD Ryzen AI Max+ 395",
+            ramMB: 93379,
+            rocm: RocmNewSchemaStrixHalo,
+            lspci: LspciStrixHalo,
+            edac: "Low-Power-DDR5-RAM\n"));
+
+        Assert.NotNull(profile);
+        Assert.Equal(SystemRamType.LpDdr5X, profile.SystemRamType);
+        Assert.True(profile.IsUnifiedMemory);
+        Assert.Equal(93379, profile.TotalFastMemoryMB);
+        Assert.Equal(341.2, profile.EffectiveBandwidthGBs, precision: 1);
+    }
+
+    [Fact]
+    public void TryBuildProfile_EdacNullType_RamTypeStaysUnknown_StillUnifiedViaUnknownRamBranch()
+    {
+        // Kernels before the 2026-12-04 upstream patch print "(null)" for LPDDR5: the
+        // ramType stays Unknown, yet the AMD + known-RAM + no-disqualifier branch keeps
+        // the frame unified — the 512 MB carveout no longer collapses fast memory.
+        var profile = LinuxHardwareDigest.TryBuildProfile(BuildFrame(
+            hostname: "aiserver",
+            cpu: "AMD Ryzen AI Max+ 395",
+            ramMB: 93379,
+            rocm: RocmNewSchemaStrixHalo,
+            lspci: LspciStrixHalo,
+            edac: "(null)\n"));
+
+        Assert.NotNull(profile);
+        Assert.Equal(SystemRamType.Unknown, profile.SystemRamType);
+        Assert.True(profile.IsUnifiedMemory);
+        Assert.Equal(93379, profile.TotalFastMemoryMB);
+        Assert.Equal(0, profile.EffectiveBandwidthGBs, precision: 1); // unknown tier → 0
+    }
+
+    [Fact]
+    public void TryBuildProfile_EdacUnbufferedDdr5_NoDmidecode_MapsToDdr5_NotUnified()
+    {
+        // "Unbuffered-DDR5" reuses the shared dmidecode mapper (Ddr5, never LpDdr5X) and
+        // Ddr5 does not trigger the unknown-ramType branch → non-unified.
+        var profile = LinuxHardwareDigest.TryBuildProfile(BuildFrame(
+            cpu: "AMD Ryzen 9 7950X",
+            ramMB: 65536,
+            edac: "Unbuffered-DDR5\n"));
+
+        Assert.NotNull(profile);
+        Assert.Equal(SystemRamType.Ddr5, profile.SystemRamType);
+        Assert.False(profile.IsUnifiedMemory);
+        Assert.Equal(65536, profile.TotalFastMemoryMB);
+    }
+
+    [Fact]
+    public void TryBuildProfile_DmidecodeKnownType_IsNeverOverriddenByEdac()
+    {
+        // dmidecode stays AUTHORITATIVE: its DDR5 wins over a contradicting EDAC value.
+        var profile = LinuxHardwareDigest.TryBuildProfile(BuildFrame(
+            cpu: "AMD Ryzen 9 7950X",
+            ramMB: 65536,
+            dmidecode: DmidecodeDdr5TwoChannel,
+            edac: "Low-Power-DDR5-RAM\n"));
+
+        Assert.NotNull(profile);
+        Assert.Equal(SystemRamType.Ddr5, profile.SystemRamType);
+        Assert.False(profile.IsUnifiedMemory);
+    }
+
+    [Theory]
+    [InlineData("Low-Power-DDR5-RAM", SystemRamType.LpDdr5X)]
+    [InlineData("LPDDR5", SystemRamType.LpDdr5X)]
+    [InlineData("low-power-ddr5-ram", SystemRamType.LpDdr5X)] // case-insensitive
+    [InlineData("Unbuffered-DDR5", SystemRamType.Ddr5)]
+    [InlineData("Registered-DDR5", SystemRamType.Ddr5)]
+    [InlineData("DDR4", SystemRamType.Ddr4)]
+    [InlineData("(null)", SystemRamType.Unknown)] // pre-2026-12-04 kernel shape
+    [InlineData("Unknown", SystemRamType.Unknown)]
+    [InlineData("Other", SystemRamType.Unknown)]
+    [InlineData("", SystemRamType.Unknown)] // absent section
+    [InlineData("(null)\nLow-Power-DDR5-RAM\n", SystemRamType.LpDdr5X)] // first ignorable line skipped
+    [InlineData("Unbuffered-DDR5\nUnbuffered-DDR5\n", SystemRamType.Ddr5)] // all DIMMs share one technology
+    public void ParseEdacMemType_MapsValues_WithoutFabricating(string section, SystemRamType expected)
+    {
+        Assert.Equal(expected, LinuxHardwareDigest.ParseEdacMemType(section));
+    }
+
+    [Fact]
+    public void TryBuildProfile_StrixHaloLargeUmaPool_IntegratedName_LpDdr5X_Unified()
+    {
+        // Strix Halo with a 32 GB UMA pool on a 64 GB node: the integrated lspci name
+        // keeps the node unified under LPDDR5X (fast = system RAM, no double-counting).
+        var profile = LinuxHardwareDigest.TryBuildProfile(BuildFrame(
+            cpu: "AMD Ryzen AI Max+ 395",
+            ramMB: 65536,
+            dmidecode: DmidecodeLpDdr5Single,
+            rocm: RocmNewSchema32GbPool,
+            lspci: LspciStrixHalo));
+
+        Assert.NotNull(profile);
+        var gpu = Assert.Single(profile.Gpus);
+        Assert.Equal(StrixHaloExpectedModel, gpu.ModelName);
+        Assert.Equal(32768, gpu.VramMB); // 34359738368 B / 1048576
+        Assert.True(profile.IsUnifiedMemory);
+        Assert.Equal(65536, profile.TotalFastMemoryMB);
+    }
+
+    [Fact]
+    public void TryBuildProfile_StrixHaloGenericRocmName_CapacityCorroborated_Unified()
+    {
+        // Generic rocm name (legacy schema, no lspci) + a 32 GB pool on a 64 GB node +
+        // no dmidecode: the unknown-ramType branch with no disqualifier keeps it unified.
+        var profile = LinuxHardwareDigest.TryBuildProfile(BuildFrame(
+            cpu: "AMD Ryzen AI Max+ 395",
+            ramMB: 65536,
+            rocm: RocmLegacy32GbPool,
+            edac: "(null)\n"));
+
+        Assert.NotNull(profile);
+        var gpu = Assert.Single(profile.Gpus);
+        Assert.Equal("AMD GPU (rocm-smi)", gpu.ModelName);
+        Assert.Equal(32768, gpu.VramMB); // 33554432 kB / 1024
+        Assert.Equal(SystemRamType.Unknown, profile.SystemRamType);
+        Assert.True(profile.IsUnifiedMemory);
+        Assert.Equal(65536, profile.TotalFastMemoryMB);
+    }
+
+    [Fact]
+    public void TryBuildProfile_NamedDiscreteCard_BeatsCapacityRatio_NotUnified()
+    {
+        // The discrete marker wins over the capacity corroboration even at a ≥ 50% ratio:
+        // a NAMED RX card (24 GB on 32 GB RAM = 49152 ≥ 32768) on LPDDR5X stays discrete.
+        var profile = LinuxHardwareDigest.TryBuildProfile(BuildFrame(
+            cpu: "AMD Ryzen 9 7950X",
+            ramMB: 32768,
+            dmidecode: DmidecodeLpDdr5Single,
+            rocm: RocmNewSchema24GbCard,
+            lspci: LspciRX7900XTX));
+
+        Assert.NotNull(profile);
+        var gpu = Assert.Single(profile.Gpus);
+        Assert.Equal("Navi 31 [Radeon RX 7900 XTX]", gpu.ModelName);
+        Assert.Equal(24576, gpu.VramMB);
+        Assert.False(profile.IsUnifiedMemory);
+        Assert.Equal(24576, profile.TotalFastMemoryMB); // discrete → VRAM sum
+    }
+
+    [Fact]
+    public void TryBuildProfile_MI300X_DatacenterFrame_NotUnified_FastIsHbmSum()
+    {
+        // Datacenter gate: the HBM3 tier (shared classifier) blocks both corroboration
+        // branches — an MI300X 192 GB on a 256 GB-RAM EPYC stays discrete.
+        var profile = LinuxHardwareDigest.TryBuildProfile(BuildFrame(
+            cpu: "AMD EPYC 9654 96-Core Processor",
+            ramMB: 262144,
+            rocm: RocmNewSchemaMI300X,
+            lspci: LspciMI300X));
+
+        Assert.NotNull(profile);
+        var gpu = Assert.Single(profile.Gpus);
+        Assert.Contains("MI300X", gpu.ModelName, StringComparison.Ordinal);
+        Assert.Equal(196608, gpu.VramMB); // 206158430208 B / 1048576
+        Assert.Equal("HBM3", gpu.VramType); // the shared classifier's MI300 tier
+        Assert.False(profile.IsUnifiedMemory);
+        Assert.Equal(196608, profile.TotalFastMemoryMB);
     }
 
     // ------------------------------------------------------------------

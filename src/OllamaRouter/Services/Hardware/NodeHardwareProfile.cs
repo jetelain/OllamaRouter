@@ -8,23 +8,142 @@ namespace OllamaRouter.Services.Hardware;
 public static class HardwareMetrics
 {
     /// <summary>
-    /// Unified-memory detection: an Apple Silicon SoC (Apple in the SoC/CPU brand string
-    /// on arm64) is always unified; an AMD APU with LPDDR5X system RAM and no discrete
-    /// GPU (Strix Halo / Point class) is treated as unified. Anything else → false.
+    /// Unified-memory detection (task #186 hardened). An Apple Silicon SoC (Apple in the
+    /// SoC/CPU brand string on arm64) is always unified. Beyond that the hardening path is
+    /// AMD-only: an AMD APU node (Strix Halo / Point class) with LPDDR5X system RAM is
+    /// unified unless a genuinely DISCRETE GPU disqualifies it — an AMD GPU reporting
+    /// &gt; 2048 MB VRAM does NOT disqualify when it is an integrated-GPU name or a
+    /// UMA/GTT pool corroborated by system-RAM capacity (Strix Halo BIOS UMA carveouts and
+    /// rocm GTT totals routinely exceed 2 GB on unified nodes). An AMD node with UNKNOWN
+    /// ramType (dmidecode probed without passwordless sudo degrades it) and known RAM
+    /// capacity is unified too when no GPU disqualifies — otherwise the carveout-sized VRAM
+    /// sum would collapse the fast-memory total to a few hundred MB. Nvidia GPUs always
+    /// disqualify. <paramref name="systemRamMB"/> defaults to 0, which keeps the capacity
+    /// corroboration inert (fail-closed) for legacy 5-argument callers. Classification
+    /// only — no numbers are fabricated here.
     /// </summary>
-    public static bool DetectUnifiedMemory(string os, string architecture, string cpuBrand, SystemRamType ramType, IReadOnlyList<GpuDeviceProfile> gpus)
+    public static bool DetectUnifiedMemory(
+        string os,
+        string architecture,
+        string cpuBrand,
+        SystemRamType ramType,
+        IReadOnlyList<GpuDeviceProfile> gpus,
+        long systemRamMB = 0)
     {
+        // (1) Apple Silicon gate — unchanged.
         if (string.Equals(os, "macos", StringComparison.OrdinalIgnoreCase) &&
             cpuBrand.Contains("Apple", StringComparison.OrdinalIgnoreCase))
         {
             return true;
         }
 
-        if (ramType == SystemRamType.LpDdr5X && cpuBrand.Contains("AMD", StringComparison.OrdinalIgnoreCase))
+        // (2) The AMD hardening path: any other brand stays non-unified (unchanged).
+        if (!cpuBrand.Contains("AMD", StringComparison.OrdinalIgnoreCase))
         {
-            // Discrete GPUs have substantial dedicated VRAM (> 2048 MB) and are not APU integrated graphics.
-            var hasDiscreteGpu = gpus is not null && gpus.Any(g => g.VramMB > 2048 || g.Vendor.Equals("Nvidia", StringComparison.OrdinalIgnoreCase));
-            return !hasDiscreteGpu;
+            return false;
+        }
+
+        var devices = gpus ?? Array.Empty<GpuDeviceProfile>();
+
+        // (3) Nvidia GPUs always disqualify (unchanged semantics, now guarding every branch).
+        if (devices.Any(g => g.Vendor.Equals("Nvidia", StringComparison.OrdinalIgnoreCase)))
+        {
+            return false;
+        }
+
+        // (4) An AMD GPU with > 2048 MB VRAM disqualifies the node UNLESS it is an APU
+        // integrated GPU or a unified-memory-sized pool (approved composite rule).
+        var hasDisqualifier = devices.Any(g =>
+            g.Vendor.Equals("AMD", StringComparison.OrdinalIgnoreCase) &&
+            g.VramMB > 2048 &&
+            !IsAmdIntegratedOrUnifiedSized(g, systemRamMB));
+
+        // (5) Branch A — the EXISTING LPDDR5X APU rule, with the hardened disqualifier test.
+        if (ramType == SystemRamType.LpDdr5X)
+        {
+            return !hasDisqualifier;
+        }
+
+        // (6) Branch B — ramType-Unknown APU corroboration: AMD brand + known RAM capacity
+        // + no disqualifying GPU. dmidecode without passwordless sudo degrades ramType to
+        // Unknown on real APUs (aiserver class); without this branch their carveout-sized
+        // VRAM sum would collapse the fast-memory total.
+        if (ramType == SystemRamType.Unknown && systemRamMB > 0 && !hasDisqualifier)
+        {
+            return true;
+        }
+
+        // (7) Branch C — capacity-decisive corroboration for any OTHER ramType: an AMD GPU
+        // reporting ≥ 50% of system RAM that is not a datacenter accelerator is a UMA/GTT
+        // pool of the system memory (a NAMED card is never capacity-corroborated — a
+        // discrete-marker name wins even at a ≥ 50% ratio).
+        if (systemRamMB > 0 && devices.Any(g =>
+                g.Vendor.Equals("AMD", StringComparison.OrdinalIgnoreCase) &&
+                (long)g.VramMB * 2 >= systemRamMB &&
+                !IsAmdDatacenterAccelerator(g)))
+        {
+            return true;
+        }
+
+        return false;
+    }
+
+    /// <summary>
+    /// The approved composite "not a discrete card" test for ONE AMD GPU (task #186):
+    /// a datacenter accelerator is never integrated; an integrated-looking APU name wins
+    /// unless a discrete marker appears; the capacity corroboration (UMA pool ≥ 50% of
+    /// system RAM) applies ONLY to the generic <c>AMD GPU (rocm-smi)</c> name — a NAMED
+    /// card is never capacity-corroborated (RX-marker naming beats the ratio).
+    /// </summary>
+    private static bool IsAmdIntegratedOrUnifiedSized(GpuDeviceProfile gpu, long systemRamMB)
+    {
+        if (IsAmdDatacenterAccelerator(gpu))
+        {
+            return false;
+        }
+
+        if (LooksIntegratedAmdGpuName(gpu.ModelName))
+        {
+            return true;
+        }
+
+        return string.Equals(gpu.ModelName, "AMD GPU (rocm-smi)", StringComparison.OrdinalIgnoreCase) &&
+               systemRamMB > 0 &&
+               (long)gpu.VramMB * 2 >= systemRamMB;
+    }
+
+    /// <summary>
+    /// Datacenter accelerators are never treated as integrated/unified-sized (the MI300A
+    /// edge is documented residual behavior; the HBM tier check is the primary gate, the
+    /// name checks are belt-and-braces).
+    /// </summary>
+    private static bool IsAmdDatacenterAccelerator(GpuDeviceProfile gpu) =>
+        gpu.VramType.StartsWith("HBM", StringComparison.OrdinalIgnoreCase) ||
+        gpu.ModelName.Contains("MI3", StringComparison.OrdinalIgnoreCase) ||
+        gpu.ModelName.Contains("Instinct", StringComparison.OrdinalIgnoreCase);
+
+    /// <summary>
+    /// Integrated-APU GPU naming: known APU iGPU patterns (Strix Halo / Radeon Graphics /
+    /// the 8x0S-7x0M-6x0M codenames / Vega iGPUs) with discrete markers ("RX ", "Instinct",
+    /// "PRO ") winning over the patterns — e.g. "Radeon RX Vega 64" is a discrete card.
+    /// </summary>
+    private static bool LooksIntegratedAmdGpuName(string modelName)
+    {
+        foreach (var marker in new[] { "RX ", "Instinct", "PRO " })
+        {
+            if (modelName.Contains(marker, StringComparison.OrdinalIgnoreCase))
+            {
+                return false;
+            }
+        }
+
+        foreach (var pattern in new[] { "Radeon Graphics", "Strix", "Halo", "890M", "880M",
+                                         "860M", "8060S", "8050S", "8040S", "780M", "680M", "Vega" })
+        {
+            if (modelName.Contains(pattern, StringComparison.OrdinalIgnoreCase))
+            {
+                return true;
+            }
         }
 
         return false;

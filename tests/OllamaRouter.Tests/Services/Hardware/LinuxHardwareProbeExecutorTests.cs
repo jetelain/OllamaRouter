@@ -48,6 +48,7 @@ public class LinuxHardwareProbeExecutorTests
         Assert.Contains(LinuxHardwareProbeScript.BeginMarker, script, StringComparison.Ordinal);
         Assert.Contains(LinuxHardwareProbeScript.EndMarker, script, StringComparison.Ordinal);
         Assert.Contains(LinuxHardwareProbeScript.SectionDmidecodeMemory, script, StringComparison.Ordinal);
+        Assert.Contains(LinuxHardwareProbeScript.SectionEdacMemory, script, StringComparison.Ordinal);
         Assert.Contains(LinuxHardwareProbeScript.SectionNvidiaGpus, script, StringComparison.Ordinal);
         Assert.Contains(LinuxHardwareProbeScript.SectionRocmGpus, script, StringComparison.Ordinal);
         Assert.Contains(LinuxHardwareProbeScript.SectionLspciGpus, script, StringComparison.Ordinal);
@@ -58,6 +59,13 @@ public class LinuxHardwareProbeExecutorTests
         Assert.Contains("nvidia-smi --query-gpu=name,memory.total --format=csv,noheader,nounits", script, StringComparison.Ordinal);
         Assert.Contains("rocm-smi --showmeminfo vram --json", script, StringComparison.Ordinal);
         Assert.Contains("lspci | grep -iE 'vga|3d|display'", script, StringComparison.Ordinal);
+
+        // Task #186: the EDAC sysfs fallback (additive, raw-values-only, no sudo).
+        Assert.Contains("/sys/devices/system/edac", script, StringComparison.Ordinal);
+        Assert.Contains("dimm_mem_type", script, StringComparison.Ordinal);
+        // "sudo -n" appears exactly twice (the header dependency note + the single
+        // dmidecode invocation): the EDAC block adds no privileged call.
+        Assert.Equal(2, script.Split("sudo -n").Length - 1);
     }
 
     [Theory]
@@ -136,6 +144,40 @@ public class LinuxHardwareProbeExecutorTests
             "Strix Halo [Radeon Graphics / Radeon 8050S Graphics / Radeon 8060S Graphics]",
             gpu.ModelName);
         Assert.Equal(512, gpu.VramMB);
+    }
+
+    [Fact]
+    public async Task ProbeLocalAsync_EdacFrame_DigestsTheLowPowerDdr5RamType()
+    {
+        // Task #186 end-to-end: a frame carrying the EDAC section (dmidecode empty) digests
+        // to LpDdr5X through ProbeLocalAsync — the remote ssh path shares the digest.
+        const string edacFrame =
+            "===BEGIN_HW===\n" +
+            "HOSTNAME=aiserver\n" +
+            "ARCH=x86_64\n" +
+            "CPU=AMD Ryzen AI Max+ 395\n" +
+            "RAM_MB=93379\n" +
+            "---DMIDECODE_MEMORY---\n" +
+            "---EDAC_MEMORY---\n" +
+            "Low-Power-DDR5-RAM\n" +
+            "---NVIDIA_GPUS---\n" +
+            "---ROCM_GPUS---\n" +
+            "{\"card0\": {\"VRAM Total Memory (B)\": \"536870912\", \"VRAM Total Used Memory (B)\": \"165527552\"}}\n" +
+            "---LSPCI_GPUS---\n" +
+            "03:00.0 VGA compatible controller: Advanced Micro Devices, Inc. [AMD/ATI] Strix Halo [Radeon Graphics / Radeon 8050S Graphics / Radeon 8060S Graphics] (rev c5)\n" +
+            "===END_HW===\n";
+
+        var runner = new FakeProcessRunner().Succeeds("bash", string.Empty, edacFrame);
+        var executor = CreateExecutor(runner);
+
+        var result = await executor.ProbeLocalAsync();
+
+        Assert.NotNull(result.Profile);
+        Assert.Null(result.Error);
+        Assert.Equal(SystemRamType.LpDdr5X, result.Profile!.SystemRamType);
+        Assert.True(result.Profile.IsUnifiedMemory);
+        Assert.Equal(93379, result.Profile.TotalFastMemoryMB);
+        Assert.Equal(341.2, result.Profile.EffectiveBandwidthGBs, precision: 1);
     }
 
     [Fact]

@@ -16,10 +16,12 @@
 # metric derivation happen in the C# digest (LinuxHardwareDigest.TryBuildProfile).
 # This file must not contain that logic.
 #
-# Dependencies: bash + coreutils (grep/sed/awk/head) only. The probe tools
+# Dependencies: bash + coreutils (cat/grep/sed/awk/head) only. The probe tools
 # (dmidecode, nvidia-smi, rocm-smi, lspci) are OPTIONAL -- a missing tool
 # simply leaves its RAW section empty. Works unprivileged: sudo is attempted
 # NON-INTERACTIVELY (`sudo -n`) for dmidecode first, then the bare command.
+# The RAM type additionally falls back to the world-readable EDAC sysfs
+# memory-type files (no privileges needed) when the DMI dump is unavailable.
 # ============================================================================
 
 # --- basics (hostname / architecture / CPU brand / total RAM) ---------------
@@ -46,6 +48,20 @@ if [ -z "$dmidecode_output" ]; then
     dmidecode_output="$(dmidecode -t memory 2>/dev/null)"
 fi
 
+# --- EDAC memory type (always-readable sysfs fallback for the DMI RAM type) ---
+# dmidecode needs root; /sys/devices/system/edac/mc/mc*/dimm*/dimm_mem_type is
+# world-readable whenever an EDAC driver is loaded. RAW VALUES ONLY -- the C#
+# digest owns every mapping (e.g. "Low-Power-DDR5-RAM", "(null)").
+edac_output=""
+for edac_file in /sys/devices/system/edac/mc/mc*/dimm*/dimm_mem_type; do
+    if [ -r "$edac_file" ]; then
+        edac_value="$(cat "$edac_file" 2>/dev/null)"
+        if [ -n "$edac_value" ]; then
+            edac_output="${edac_output}${edac_value}"$'\n'
+        fi
+    fi
+done
+
 # --- GPU RAW sections (the C# digest takes the first non-empty one) ----------
 nvidia_output=""
 if command -v nvidia-smi >/dev/null 2>&1; then
@@ -70,6 +86,8 @@ printf 'CPU=%s\n' "$cpu_value"
 printf 'RAM_MB=%s\n' "$ram_mb"
 printf -- '---DMIDECODE_MEMORY---\n'
 printf '%s\n' "$dmidecode_output"
+printf -- '---EDAC_MEMORY---\n'
+printf '%s\n' "$edac_output"
 printf -- '---NVIDIA_GPUS---\n'
 printf '%s\n' "$nvidia_output"
 printf -- '---ROCM_GPUS---\n'

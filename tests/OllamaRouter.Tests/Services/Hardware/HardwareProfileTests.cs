@@ -191,6 +191,190 @@ public class HardwareProfileTests
         Assert.Equal(341.2, bandwidth, precision: 1);
     }
 
+    // ------------------------------------------------------------------
+    //  HardwareMetrics.DetectUnifiedMemory: task #186 APU hardening rules
+    // ------------------------------------------------------------------
+
+    [Fact]
+    public void StrixHalo_LargeCarveout_IntegratedApuName_IsStillUnified()
+    {
+        // Strix Halo with a 4 GB BIOS UMA carveout: the integrated lspci/rocm name keeps
+        // the node unified even though the "VRAM" exceeds the 2048 MB legacy threshold.
+        var gpus = new[]
+        {
+            new GpuDeviceProfile("AMD", "Strix Halo [Radeon Graphics / Radeon 8060S Graphics]", 4096, "Unknown", 0, 0)
+        };
+
+        var isUnified = HardwareMetrics.DetectUnifiedMemory(
+            "linux", "x64", "AMD Ryzen AI Max+ 395", SystemRamType.LpDdr5X, gpus, 65536);
+        Assert.True(isUnified);
+    }
+
+    [Fact]
+    public void StrixHalo_GenericRocmName_CapacityCorroborated_IsUnified()
+    {
+        // Generic rocm name + a 32 GB UMA pool on a 64 GB node (= 50% of system RAM):
+        // capacity corroboration keeps the node unified under LPDDR5X.
+        var gpus = new[]
+        {
+            new GpuDeviceProfile("AMD", "AMD GPU (rocm-smi)", 32768, "Unknown", 0, 0)
+        };
+
+        var isUnified = HardwareMetrics.DetectUnifiedMemory(
+            "linux", "x64", "AMD Ryzen AI Max+ 395", SystemRamType.LpDdr5X, gpus, 65536);
+        Assert.True(isUnified);
+    }
+
+    [Fact]
+    public void StrixHalo_GenericRocmName_CapacityNotDecisive_StillDisqualified()
+    {
+        // Boundary: the generic name only escapes disqualification when the capacity is
+        // decisive — a 4 GB pool on a 64 GB node (8192 < 65536) stays a disqualifier.
+        var gpus = new[]
+        {
+            new GpuDeviceProfile("AMD", "AMD GPU (rocm-smi)", 4096, "Unknown", 0, 0)
+        };
+
+        var isUnified = HardwareMetrics.DetectUnifiedMemory(
+            "linux", "x64", "AMD Ryzen AI Max+ 395", SystemRamType.LpDdr5X, gpus, 65536);
+        Assert.False(isUnified);
+    }
+
+    [Fact]
+    public void GenericRocmName_ExactlyHalfOfSystemRam_BoundaryIsUnified()
+    {
+        // The >= boundary: 16384 MB * 2 == 32768 MB system RAM is capacity-decisive.
+        var gpus = new[]
+        {
+            new GpuDeviceProfile("AMD", "AMD GPU (rocm-smi)", 16384, "Unknown", 0, 0)
+        };
+
+        var isUnified = HardwareMetrics.DetectUnifiedMemory(
+            "linux", "x64", "AMD Ryzen AI Max+ 395", SystemRamType.Unknown, gpus, 32768);
+        Assert.True(isUnified);
+    }
+
+    [Fact]
+    public void NamedAmdCard_CapacityRatioDoesNotBeatDiscreteMarker_NotUnified()
+    {
+        // A NAMED card is never capacity-corroborated: the RX marker wins over the
+        // 49152 >= 32768 ratio under LPDDR5X.
+        var gpus = new[]
+        {
+            new GpuDeviceProfile("AMD", "Radeon RX 7900 XTX", 24576, "GDDR6", 384, 960)
+        };
+
+        var isUnified = HardwareMetrics.DetectUnifiedMemory(
+            "linux", "x64", "AMD Ryzen 9 7950X", SystemRamType.LpDdr5X, gpus, 32768);
+        Assert.False(isUnified);
+    }
+
+    [Fact]
+    public void NamedAmdCard_UnderUnknownRamType_DiscreteMarkerNotUnified()
+    {
+        // Truth-table row: RX 7900 XTX 24 GB on 64 GB RAM with Unknown ramType — the
+        // discrete marker blocks Branch B (49152 < 65536 also blocks Branch C).
+        var gpus = new[]
+        {
+            new GpuDeviceProfile("AMD", "Radeon RX 7900 XTX", 24576, "GDDR6", 384, 960)
+        };
+
+        var isUnified = HardwareMetrics.DetectUnifiedMemory(
+            "linux", "x64", "AMD Ryzen 9 7950X", SystemRamType.Unknown, gpus, 65536);
+        Assert.False(isUnified);
+    }
+
+    [Fact]
+    public void DocumentedResidual_GenericRocmNameLargeCard_ClassifiesUnified()
+    {
+        // APPROVED residual (task #186): a 24 GB discrete card carrying the GENERIC rocm
+        // name (legacy schema, no lspci cross-reference) on a 32 GB-RAM AMD node has its
+        // capacity corroborated → unified. Accepted: the inverse error (missed APU)
+        // collapses fast memory to the carveout.
+        var gpus = new[]
+        {
+            new GpuDeviceProfile("AMD", "AMD GPU (rocm-smi)", 24576, "GDDR6", 384, 960)
+        };
+
+        var isUnified = HardwareMetrics.DetectUnifiedMemory(
+            "linux", "x64", "AMD Ryzen 9 7950X", SystemRamType.Unknown, gpus, 32768);
+        Assert.True(isUnified);
+    }
+
+    [Fact]
+    public void AmdUnknownRamType_NoGpu_KnownRam_IsUnified()
+    {
+        // Approved side effect: a GPU-less AMD desktop probed without sudo dmidecode gets
+        // IsUnifiedMemory == true (every numeric output is identical — only the label differs).
+        var isUnified = HardwareMetrics.DetectUnifiedMemory(
+            "linux", "x64", "AMD Ryzen 5 7600X", SystemRamType.Unknown, Array.Empty<GpuDeviceProfile>(), 65536);
+        Assert.True(isUnified);
+    }
+
+    [Fact]
+    public void AiserverWithoutSudo_CarveoutGpu_KnownRam_FastMemoryIsSystemRam()
+    {
+        // The severity amplifier fix: aiserver probed without sudo (ramType Unknown) + the
+        // real 512 MB carveout — Branch B keeps the node unified so fast memory stays
+        // 93379 MB instead of collapsing to the 512 MB VRAM sum.
+        var gpus = new[]
+        {
+            new GpuDeviceProfile("AMD", "AMD GPU (rocm-smi)", 512, "Unknown", 0, 0)
+        };
+
+        var isUnified = HardwareMetrics.DetectUnifiedMemory(
+            "linux", "x64", "AMD Ryzen AI Max+ 395", SystemRamType.Unknown, gpus, 93379);
+        var totalFast = HardwareMetrics.ComputeTotalFastMemoryMB(isUnified, 93379, gpus);
+
+        Assert.True(isUnified);
+        Assert.Equal(93379, totalFast);
+    }
+
+    [Fact]
+    public void AmdUnknownRamType_NvidiaGpu_StillDisqualifies()
+    {
+        // Branch B guard: an Nvidia GPU always forces non-unified, even with Unknown ramType.
+        var gpus = new[]
+        {
+            new GpuDeviceProfile("Nvidia", "GeForce RTX 4080", 8192, "GDDR6X", 384, 936)
+        };
+
+        var isUnified = HardwareMetrics.DetectUnifiedMemory(
+            "linux", "x64", "AMD Ryzen 9 7950X", SystemRamType.Unknown, gpus, 32768);
+        Assert.False(isUnified);
+    }
+
+    [Fact]
+    public void MI300X_DatacenterAccelerator_OnLargeRamNode_NotUnified()
+    {
+        // Datacenter gate: the HBM3 tier blocks BOTH Branch B (disqualifier) and Branch C
+        // (capacity corroboration) — MI300X 192 GB on a 256 GB-RAM EPYC stays discrete.
+        var gpus = new[]
+        {
+            new GpuDeviceProfile("AMD", "Instinct MI300X", 196608, "HBM3", 0, 0)
+        };
+
+        var isUnified = HardwareMetrics.DetectUnifiedMemory(
+            "linux", "x64", "AMD EPYC 9654", SystemRamType.Unknown, gpus, 262144);
+        Assert.False(isUnified);
+    }
+
+    [Fact]
+    public void DetectUnifiedMemory_LegacyFiveArgCall_KeepsFailClosedBehavior()
+    {
+        // systemRamMB defaults to 0: the capacity corroboration stays inert for every
+        // existing 5-argument call site (Branch B and C both require systemRamMB > 0).
+        var gpus = new[]
+        {
+            new GpuDeviceProfile("AMD", "AMD GPU (rocm-smi)", 32768, "Unknown", 0, 0)
+        };
+
+        Assert.False(HardwareMetrics.DetectUnifiedMemory(
+            "linux", "x64", "AMD Ryzen AI Max+ 395", SystemRamType.Unknown, gpus));
+        Assert.False(HardwareMetrics.DetectUnifiedMemory(
+            "linux", "x64", "AMD Ryzen AI Max+ 395", SystemRamType.LpDdr5X, gpus));
+    }
+
     [Fact]
     public void UnknownHardware_NeverProducesFabricatedBandwidth()
     {

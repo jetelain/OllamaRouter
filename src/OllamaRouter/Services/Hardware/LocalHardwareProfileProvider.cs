@@ -158,7 +158,7 @@ public sealed class LocalHardwareProfileProvider : IHardwareProfileProvider
         IReadOnlyList<GpuDeviceProfile> gpus,
         string nodeName)
     {
-        var isUnified = HardwareMetrics.DetectUnifiedMemory(os, architecture, cpuBrand, ramType, gpus);
+        var isUnified = HardwareMetrics.DetectUnifiedMemory(os, architecture, cpuBrand, ramType, gpus, systemRamMB);
         var totalFastMemoryMB = HardwareMetrics.ComputeTotalFastMemoryMB(isUnified, systemRamMB, gpus);
         var bandwidth = HardwareMetrics.ComputeEffectiveBandwidthGBs(isUnified, ramType, cpuBrand, channels, gpus);
 
