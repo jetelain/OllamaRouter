@@ -156,6 +156,14 @@ public sealed partial class InstallTargetRowVm : ObservableObject
     [ObservableProperty]
     private bool _useMmap;
 
+    /// <summary>Task #209: the parent-driven "SSD mmap" checkbox ENABLED state (the row
+    /// cannot see the step-level <c>CreateAlias</c> switch under compiled bindings — the
+    /// <see cref="AliasHint"/> parent-push pattern). Pushed by
+    /// <c>RefreshAliasHints()</c> on every step-entry teardown and alias-switch change;
+    /// the default true matches the <c>CreateAlias = true</c> default.</summary>
+    [ObservableProperty]
+    private bool _useMmapEnabled = true;
+
     /// <summary>Whether the row's context parses to >= 1 (the per-row gate while the alias is
     /// ON).</summary>
     public bool HasValidContext => int.TryParse(Context, out var value) && value >= 1;
@@ -302,12 +310,15 @@ public sealed partial class InstallTargetsStepViewModel : ObservableObject, IWiz
     [ObservableProperty]
     private bool _isFetching;
 
-    /// <summary>The Next gate: >= 1 selected pullable target AND — while the alias is ON —
-    /// every selected row has a valid quant/tag, a valid context and a computable alias.
+    /// <summary>The Next gate: >= 1 selected pullable target AND a valid quant/tag on EVERY
+    /// selected pullable row (an invalid tag reaches the server and 400s in BOTH alias
+    /// states — task #209) AND — while the alias is ON — a valid context and a computable
+    /// alias on every selected row.
     /// </summary>
     public bool IsValid =>
         Rows.Count > 0
         && Rows.Any(r => r.Pullable && r.Selected)
+        && Rows.Where(r => r.Pullable && r.Selected).All(r => r.HasValidModelRef)
         && (!CreateAlias || SelectedRowsComplete());
 
     /// <summary>The human hint of a blocked Next (shown by the window).</summary>
@@ -316,7 +327,7 @@ public sealed partial class InstallTargetsStepViewModel : ObservableObject, IWiz
             ? "No fleet targets to install on."
             : !Rows.Any(r => r.Pullable && r.Selected)
                 ? "Select at least one Ollama target."
-                : CreateAlias && Rows.Any(r => r.Pullable && r.Selected && !r.HasValidModelRef)
+                : Rows.Any(r => r.Pullable && r.Selected && !r.HasValidModelRef)
                     ? "Enter a valid quant/tag (e.g. q4_K_M) for every selected target."
                     : CreateAlias && Rows.Any(r => r.Pullable && r.Selected && !r.HasValidContext)
                         ? "Enter a context (tokens) of at least 1 for every selected target."
@@ -527,30 +538,44 @@ public sealed partial class InstallTargetsStepViewModel : ObservableObject, IWiz
                 return;
             }
 
-            UnsubscribeRows();
-            Rows.Clear();
-            foreach (var row in rows)
+            // Task #209: the collection mutations + the auto-probe seeding are UI-affine
+            // (ObservableCollection / row property writes) and this continuation runs on a
+            // pool thread after ConfigureAwait(false) — marshal them to the UI thread. The
+            // generation RE-CHECK runs INSIDE the marshaled action: a newer step entry can
+            // start during the dispatch hop (queued applies run FIFO on the UI thread, so a
+            // superseded apply observes the mismatch and is dropped — latest-wins holds).
+            await AppUiThread.RunOnUiAsync(() =>
             {
-                Rows.Add(row);
-            }
-
-            SubscribeRows();
-
-            // Task #144 auto-probe pass — AFTER the latest-wins check above, so a
-            // superseded entry never reaches it. One fire-and-forget daemon-side probe per
-            // eligible row (at most one per step entry per row — NO retry storm). The probe
-            // is server-bounded at ~30 s and must never block this entry's completion
-            // (IsFetching settles with the probes still in flight).
-            foreach (var row in Rows)
-            {
-                if (row.ShowReprobe && !row.ProbingHardware)
+                if (generation != Volatile.Read(ref _fetchGeneration))
                 {
-                    var originalText = row.HardwareText;
-                    row.HardwareText = ProbingHardwareText;
-                    row.ProbingHardware = true;
-                    _ = ProbeRowAsync(row, generation, originalText);
+                    return;
                 }
-            }
+
+                UnsubscribeRows();
+                Rows.Clear();
+                foreach (var row in rows)
+                {
+                    Rows.Add(row);
+                }
+
+                SubscribeRows();
+
+                // Task #144 auto-probe pass — AFTER the latest-wins check above, so a
+                // superseded entry never reaches it. One fire-and-forget daemon-side probe per
+                // eligible row (at most one per step entry per row — NO retry storm). The probe
+                // is server-bounded at ~30 s and must never block this entry's completion
+                // (IsFetching settles with the probes still in flight).
+                foreach (var row in Rows)
+                {
+                    if (row.ShowReprobe && !row.ProbingHardware)
+                    {
+                        var originalText = row.HardwareText;
+                        row.HardwareText = ProbingHardwareText;
+                        row.ProbingHardware = true;
+                        _ = ProbeRowAsync(row, generation, originalText);
+                    }
+                }
+            });
         }
         catch (OllamaRouterApiException ex)
         {
@@ -744,29 +769,10 @@ public sealed partial class InstallTargetsStepViewModel : ObservableObject, IWiz
     }
 
     /// <summary>
-    /// Marshals <paramref name="action"/> to the UI thread (inline when there is no Avalonia
-    /// application — the tests — or the caller is already on the UI thread). Used ONLY by
-    /// the probe-completion path: probes settle ~30 s later on a thread-pool thread and
-    /// must not rely on the fetch path's no-dispatch convention.
+    /// Marshals <paramref name="action"/> to the UI thread — delegates to the shared
+    /// <see cref="AppUiThread.RunOnUiAsync"/> (task #209 promoted the private copy).
     /// </summary>
-    private static async Task RunOnUiAsync(Action action)
-    {
-        try
-        {
-            if (Avalonia.Application.Current is null || Avalonia.Threading.Dispatcher.UIThread.CheckAccess())
-            {
-                action();
-            }
-            else
-            {
-                await Avalonia.Threading.Dispatcher.UIThread.InvokeAsync(action);
-            }
-        }
-        catch
-        {
-            action();
-        }
-    }
+    private static Task RunOnUiAsync(Action action) => AppUiThread.RunOnUiAsync(action);
 
     partial void OnCreateAliasChanged(bool value)
     {
@@ -775,15 +781,18 @@ public sealed partial class InstallTargetsStepViewModel : ObservableObject, IWiz
     }
 
     /// <summary>
-    /// (Re-)sets every row's parent-driven alias hint from the current alias switch state:
-    /// the row's own <see cref="InstallTargetRowVm.ComputedAlias"/> while the alias is ON,
-    /// null otherwise.
+    /// (Re-)sets every row's parent-driven alias hint AND "SSD mmap" enabled state from the
+    /// current alias switch state: the row's own <see cref="InstallTargetRowVm.ComputedAlias"/>
+    /// while the alias is ON (hint null otherwise), and <see cref="InstallTargetRowVm.UseMmapEnabled"/>
+    /// = <see cref="CreateAlias"/> (task #209 — the checkbox is meaningless while the alias is
+    /// OFF because BuildPlan only forwards the flag with a non-null context).
     /// </summary>
     private void RefreshAliasHints()
     {
         foreach (var row in Rows)
         {
             row.AliasHint = CreateAlias ? row.ComputedAlias : null;
+            row.UseMmapEnabled = CreateAlias;
         }
     }
 

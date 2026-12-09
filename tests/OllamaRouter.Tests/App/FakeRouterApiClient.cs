@@ -165,6 +165,12 @@ internal sealed class FakeRouterApiClient : IOllamaRouterApiClient, IDisposable
     /// (task #174 — the 409 conflict scripting; cleared after the first throw).</summary>
     public Exception? StartBenchmarkException { get; set; }
 
+    /// <summary>FIFO queue of exceptions THROWN at the top of <c>GetBenchmarkResultsAsync</c>
+    /// (task #209 — the post-install benchmark phase's transient-poll scripting: enqueue one
+    /// <see cref="System.Net.Http.HttpRequestException"/>, then the queue serves the next
+    /// response and the loop retries on the following tick).</summary>
+    public Queue<Exception> BenchmarkResultsExceptions { get; } = [];
+
     /// <summary>The <c>GET /api/router/benchmark/candidates</c> response (task #152 — the
     /// Step-4 candidate plan; empty by default, scriptable per test).</summary>
     public RouterBenchmarkCandidatesResponse CandidatesResponse { get; set; } = new([]);
@@ -886,6 +892,11 @@ internal sealed class FakeRouterApiClient : IOllamaRouterApiClient, IDisposable
     public async Task<RouterBenchmarkResultsResponse> GetBenchmarkResultsAsync(CancellationToken ct = default)
     {
         Log(nameof(GetBenchmarkResultsAsync));
+        if (BenchmarkResultsExceptions.Count > 0)
+        {
+            throw BenchmarkResultsExceptions.Dequeue();
+        }
+
         var block = BenchmarkResultsBlock;
         if (block is not null)
         {

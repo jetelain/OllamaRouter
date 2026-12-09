@@ -1,5 +1,7 @@
 using System.Collections.ObjectModel;
+using System.IO;
 using System.Net;
+using System.Net.Sockets;
 using CommunityToolkit.Mvvm.ComponentModel;
 using CommunityToolkit.Mvvm.Input;
 using OllamaRouter.App.ViewModels.Wizard;
@@ -49,7 +51,7 @@ public sealed partial class InstallRunRowVm : ObservableObject
         Present = present;
         Liveness = liveness;
         UseMmap = useMmap;
-        Summary = BuildSummary(model, alias, context, present, liveness);
+        Summary = BuildSummary(model, alias, context, present, liveness, useMmap);
     }
 
     public string Target { get; }
@@ -91,6 +93,15 @@ public sealed partial class InstallRunRowVm : ObservableObject
     private string? _error;
 
     public bool ProgressIndeterminate => ProgressValue < 0;
+
+    /// <summary>Task #209 — the main progress bar's visibility gate: only ACTIVE rows show it
+    /// (Pending/Failed/Cancelled rows sit at <c>ProgressValue = -1</c> → <c>IsIndeterminate</c>
+    /// → they would animate forever without the gate; Running/Present/Succeeded keep the
+    /// live/full bar).</summary>
+    public bool ShowInstallProgress =>
+        Status is InstallRunStatus.Running or InstallRunStatus.Present or InstallRunStatus.Succeeded;
+
+    partial void OnStatusChanged(InstallRunStatus value) => OnPropertyChanged(nameof(ShowInstallProgress));
 
     partial void OnProgressValueChanged(double value) => OnPropertyChanged(nameof(ProgressIndeterminate));
 
@@ -150,7 +161,11 @@ public sealed partial class InstallRunRowVm : ObservableObject
         if (alias is not null)
         {
             Alias = alias;
-            Summary = BuildSummary(Model, alias, Context, Present, Liveness);
+            Summary = BuildSummary(Model, alias, Context, Present, Liveness, UseMmap);
+            // Task #209: the review row renders Summary — without these notifications the
+            // refreshed alias + summary never reach the bound UI after the alias stage.
+            OnPropertyChanged(nameof(Alias));
+            OnPropertyChanged(nameof(Summary));
         }
 
         Status = InstallRunStatus.Succeeded;
@@ -212,7 +227,8 @@ public sealed partial class InstallRunRowVm : ObservableObject
         }
     }
 
-    private static string BuildSummary(string model, string? alias, int? context, bool present, string liveness)
+    private static string BuildSummary(
+        string model, string? alias, int? context, bool present, string liveness, bool useMmap)
     {
         var parts = new List<string> { model };
         if (alias is not null)
@@ -223,6 +239,13 @@ public sealed partial class InstallRunRowVm : ObservableObject
         if (context is { } ctx)
         {
             parts.Add($"ctx {ctx}");
+        }
+
+        // Task #209: the mmap marker rides the summary right after the ctx part (the row
+        // pulled with use_mmap pinned — visible on the review row).
+        if (useMmap)
+        {
+            parts.Add("[SSD mmap]");
         }
 
         parts.Add(liveness);
@@ -324,99 +347,114 @@ public sealed partial class InstallReviewStepViewModel : ObservableObject, IWiza
         var succeeded = 0;
         var failed = 0;
         var cancelled = false;
+        string? benchmarkSuffix = null;
 
-        foreach (var row in Rows)
-        {
-            // Cancellation between targets: the current target never started → Cancelled.
-            if (cts.Token.IsCancellationRequested)
-            {
-                row.SetCancelled();
-                cancelled = true;
-                continue;
-            }
-
-            row.SetRunning();
-
-            // Progress<T> posts to the capturing (UI) synchronization context; in headless
-            // unit tests there is no sync context and the handler runs inline.
-            IProgress<OllamaRouterModelPullProgress>? progress = new Progress<OllamaRouterModelPullProgress>(
-                item => row.ApplyProgress(item));
-
-            try
-            {
-                // ConfigureAwait(true) (default): the post-await continuations run back on
-                // the UI synchronization context (no-op in headless tests).
-                // Task #185: the mmap flag rides ONLY a non-null context (defensive
-                // double gate — BuildPlan already implies context ⇒ flag).
-                var result = await client.PullModelAsync(
-                    row.Model, row.Target, row.Context, progress, cts.Token,
-                    useMmap: row.UseMmap && row.Context is not null ? true : null);
-                if (result.Succeeded)
-                {
-                    row.SetSucceeded(result.Alias);
-                    succeeded++;
-                }
-                else
-                {
-                    row.SetFailed(result.Error ?? "pull failed");
-                    failed++;
-                }
-            }
-            catch (OperationCanceledException)
-            {
-                row.SetCancelled();
-                cancelled = true;
-            }
-            catch (OllamaRouterApiException ex)
-            {
-                row.SetFailed($"Router error {(int)ex.Status}: {ex.Error ?? "(no error body)"}");
-                failed++;
-            }
-            catch (Exception ex)
-            {
-                row.SetFailed(ex.Message);
-                failed++;
-            }
-        }
-
-        // Safety sweep: any row that never started after a cancellation is Cancelled too.
-        if (cancelled)
+        try
         {
             foreach (var row in Rows)
             {
-                if (row.Status == InstallRunStatus.Pending)
+                // Cancellation between targets: the current target never started → Cancelled.
+                if (cts.Token.IsCancellationRequested)
                 {
                     row.SetCancelled();
+                    cancelled = true;
+                    continue;
+                }
+
+                row.SetRunning();
+
+                // Progress<T> posts to the capturing (UI) synchronization context; in headless
+                // unit tests there is no sync context and the handler runs inline.
+                IProgress<OllamaRouterModelPullProgress>? progress = new Progress<OllamaRouterModelPullProgress>(
+                    item => row.ApplyProgress(item));
+
+                try
+                {
+                    // ConfigureAwait(true) (default): the post-await continuations run back on
+                    // the UI synchronization context (no-op in headless tests).
+                    // Task #185: the mmap flag rides ONLY a non-null context (defensive
+                    // double gate — BuildPlan already implies context ⇒ flag).
+                    var result = await client.PullModelAsync(
+                        row.Model, row.Target, row.Context, progress, cts.Token,
+                        useMmap: row.UseMmap && row.Context is not null ? true : null);
+                    if (result.Succeeded)
+                    {
+                        row.SetSucceeded(result.Alias);
+                        succeeded++;
+                    }
+                    else
+                    {
+                        row.SetFailed(result.Error ?? "pull failed");
+                        failed++;
+                    }
+                }
+                catch (OperationCanceledException)
+                {
+                    row.SetCancelled();
+                    cancelled = true;
+                }
+                catch (OllamaRouterApiException ex)
+                {
+                    row.SetFailed($"Router error {(int)ex.Status}: {ex.Error ?? "(no error body)"}");
+                    failed++;
+                }
+                catch (Exception ex)
+                {
+                    row.SetFailed(ex.Message);
+                    failed++;
+                }
+            }
+
+            // Safety sweep: any row that never started after a cancellation is Cancelled too.
+            if (cancelled)
+            {
+                foreach (var row in Rows)
+                {
+                    if (row.Status == InstallRunStatus.Pending)
+                    {
+                        row.SetCancelled();
+                    }
+                }
+            }
+
+            // Task #174 — opt-in post-install micro-benchmark: AFTER the sequential install loop,
+            // BEFORE RunCompleted. IsRunning stays true throughout the phase (the window/nav gate
+            // and CancelInstallCommand keep working — _runCts.Cancel() aborts the phase too).
+            var succeededRows = Rows.Where(r => r.Status == InstallRunStatus.Succeeded).ToList();
+            if (RunBenchmarkAfterInstall && !cts.Token.IsCancellationRequested && succeededRows.Count > 0)
+            {
+                var benchmarkCancelled = await RunPostInstallBenchmarksAsync(client, succeededRows, cts.Token).ConfigureAwait(false);
+                if (benchmarkCancelled)
+                {
+                    benchmarkSuffix = " · benchmark cancelled";
                 }
             }
         }
-
-        // Task #174 — opt-in post-install micro-benchmark: AFTER the sequential install loop,
-        // BEFORE RunCompleted. IsRunning stays true throughout the phase (the window/nav gate
-        // and CancelInstallCommand keep working — _runCts.Cancel() aborts the phase too).
-        string? benchmarkSuffix = null;
-        var succeededRows = Rows.Where(r => r.Status == InstallRunStatus.Succeeded).ToList();
-        if (RunBenchmarkAfterInstall && !cts.Token.IsCancellationRequested && succeededRows.Count > 0)
+        finally
         {
-            var benchmarkCancelled = await RunPostInstallBenchmarksAsync(client, succeededRows, cts.Token).ConfigureAwait(false);
-            if (benchmarkCancelled)
+            // Task #209: the WHOLE teardown is ONE UI-thread transaction — the continuation
+            // below may run on a pool thread after the benchmark phase's ConfigureAwait(false),
+            // and NotifyCanExecuteChanged raised there throws inside Avalonia's button handler.
+            // The try/finally also guarantees the run-gate restoration even if an unexpected
+            // exception escapes a phase (the phases themselves catch the transport family).
+            var resultText = (cancelled
+                ? "Cancelled"
+                : failed == 0
+                    ? "Succeeded"
+                    : succeeded > 0
+                        ? "Partial"
+                        : "Failed") + (benchmarkSuffix ?? string.Empty);
+            AppUiThread.InvokeOrPost(() =>
             {
-                benchmarkSuffix = " · benchmark cancelled";
-            }
+                IsRunning = false;
+                RunCompleted = true;
+                _runCts?.Dispose();
+                _runCts = null;
+                RunResultText = resultText;
+                InstallCommand.NotifyCanExecuteChanged();
+                CancelInstallCommand.NotifyCanExecuteChanged();
+            });
         }
-
-        IsRunning = false;
-        RunCompleted = true;
-        _runCts = null;
-        RunResultText = (cancelled
-            ? "Cancelled"
-            : failed == 0
-                ? "Succeeded"
-                : succeeded > 0
-                    ? "Partial"
-                    : "Failed") + (benchmarkSuffix ?? string.Empty);
-        InstallCommand.NotifyCanExecuteChanged();
-        CancelInstallCommand.NotifyCanExecuteChanged();
     }
 
     /// <summary>
@@ -474,6 +512,13 @@ public sealed partial class InstallReviewStepViewModel : ObservableObject, IWiza
                     // observational; it never fails the wizard).
                     return false;
                 }
+                catch (Exception ex) when (ex is HttpRequestException or SocketException or IOException)
+                {
+                    // Task #209: a TRANSPORT failure (the router is unreachable — the HTTP
+                    // client never produced a router response): skip the phase cleanly, same
+                    // as the generic router-error branch above.
+                    return false;
+                }
 
                 // Poll until this row's target result is terminal.
                 while (true)
@@ -493,11 +538,20 @@ public sealed partial class InstallReviewStepViewModel : ObservableObject, IWiza
                         // never fails over a poll blip).
                         results = null;
                     }
+                    catch (Exception ex) when (ex is HttpRequestException or SocketException or IOException)
+                    {
+                        // Task #209: a transport blip is transient too — the next tick retries.
+                        results = null;
+                    }
 
                     var target = results?.Targets
                         .FirstOrDefault(t => string.Equals(t.Target, row.Target, StringComparison.OrdinalIgnoreCase));
 
-                    if (target is null || target.Status == BenchmarkRunStatus.Running)
+                    // Task #209: NotStarted (the enum default 0) is NON-terminal — a
+                    // contract-skewed / never-started target must not terminate the loop with
+                    // a bogus summary (bounded by the Cancel-install / window-close
+                    // cancellation).
+                    if (target is null || target.Status is BenchmarkRunStatus.Running or BenchmarkRunStatus.NotStarted)
                     {
                         if (target is not null && target.Progress is not null)
                         {
@@ -519,7 +573,7 @@ public sealed partial class InstallReviewStepViewModel : ObservableObject, IWiza
                     {
                         row.BenchmarkNote = null;
                         row.BenchmarkProgressValue = -1;
-                        row.BenchmarkSummaryText = BuildBenchmarkSummary(target);
+                        row.BenchmarkSummaryText = BuildBenchmarkSummary(target, row.Model);
                     });
                     break;
                 }
@@ -554,11 +608,15 @@ public sealed partial class InstallReviewStepViewModel : ObservableObject, IWiza
     /// Task #174 — the terminal benchmark summary of one row's target: any viable measured
     /// row ⇒ "max viable ctx {n} @ {tps:0.0} t/s" (the LARGEST viable context); measured rows
     /// but none viable ⇒ "no viable context"; no measured rows at all ⇒ "benchmark
-    /// {status}" (e.g. a failed / cancelled run).
+    /// {status}" (e.g. a failed / cancelled run). Task #209: the target's <c>Results</c> may
+    /// carry OTHER models' rows too (the server merges scoped runs into the target's existing
+    /// results) — only the row's OWN model rows are considered (case-insensitive).
     /// </summary>
-    private static string BuildBenchmarkSummary(BenchmarkTargetResult target)
+    private static string BuildBenchmarkSummary(BenchmarkTargetResult target, string model)
     {
-        var measured = target.Results;
+        var measured = target.Results
+            .Where(r => string.Equals(r.Model, model, StringComparison.OrdinalIgnoreCase))
+            .ToList();
         var viable = measured.Where(r => r.Viable && r.Reason is null).ToList();
         if (viable.Count > 0)
         {
@@ -597,12 +655,27 @@ public sealed partial class InstallReviewStepViewModel : ObservableObject, IWiza
         return Task.CompletedTask;
     }
 
+    /// <summary>Task #209: every IsRunning transition re-gates BOTH run commands — the
+    /// Avalonia buttons re-query <c>CanExecute</c> on the raised event (marshaled: the
+    /// transition can land on a pool thread via <c>Install()</c>'s teardown).</summary>
+    partial void OnIsRunningChanged(bool value)
+    {
+        AppUiThread.InvokeOrPost(() =>
+        {
+            InstallCommand.NotifyCanExecuteChanged();
+            CancelInstallCommand.NotifyCanExecuteChanged();
+        });
+    }
+
     /// <inheritdoc />
     public Task OnStepLeftAsync() => Task.CompletedTask;
 
     /// <inheritdoc />
     public ValueTask DisposeAsync()
     {
+        // Task #209: cancel-only on dispose — disposing the CTS while a PullModelAsync still
+        // holds its token would throw ObjectDisposedException from the token registrations;
+        // disposal happens exclusively in Install()'s finally once the run unwound.
         _runCts?.Cancel();
         return ValueTask.CompletedTask;
     }
@@ -615,5 +688,13 @@ public sealed partial class InstallReviewStepViewModel : ObservableObject, IWiza
             Rows.Add(new InstallRunRowVm(target, model, alias, context, present,
                 _targets().Rows.FirstOrDefault(r => r.Name == target)?.Liveness ?? "unknown", useMmap));
         }
+
+        // Task #209: re-entering the review step RESETS the previous run's state — a stale
+        // RunCompleted/RunResultText would show the old result banner and re-enable Done
+        // over the freshly rebuilt (Pending) rows; the Install command re-gates on the new
+        // rows (marshaled: the entry can follow a pool-thread fetch teardown).
+        RunCompleted = false;
+        RunResultText = null;
+        AppUiThread.InvokeOrPost(() => InstallCommand.NotifyCanExecuteChanged());
     }
 }

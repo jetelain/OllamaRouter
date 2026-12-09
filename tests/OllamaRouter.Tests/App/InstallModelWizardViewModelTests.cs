@@ -1,5 +1,6 @@
 using System.Globalization;
 using System.Net;
+using System.Net.Http;
 using OllamaRouter.App.ViewModels.InstallModelWizard;
 using OllamaRouter.Client;
 using OllamaRouter.Endpoints.RouterApi.Benchmark;
@@ -1428,5 +1429,293 @@ public sealed class InstallModelWizardViewModelTests
         Assert.Equal("Succeeded", vm.ReviewStep.RunResultText);
 
         await vm.DisposeAsync();
+    }
+
+    // ------------------------------------------------------------------
+    //  Task #209 — command gates, validation, re-entry reset, benchmark hardening
+    // ------------------------------------------------------------------
+
+    [Fact]
+    public async Task CommandGates_InstallCancelDone_FireCanExecuteChanged_OnRowPopulationAndRunTransitions()
+    {
+        var fake = MakeFake();
+        var vm = new InstallModelWizardViewModel(() => fake);
+        vm.ModelStep.ModelReference = Model;
+        vm.NextCommand.Execute(null);
+        await OpenAtStepAsync(vm, vm.TargetsStep, 1);
+        vm.TargetsStep.Rows[0]!.Selected = true; // Alpha
+        vm.TargetsStep.Rows[1]!.Selected = true; // Beta
+        vm.TargetsStep.CreateAlias = false;
+        vm.TargetsStep.RefreshGate();
+        Assert.True(vm.TargetsStep.IsValid);
+
+        // Subscribe BEFORE entering step 2: the Avalonia buttons re-query CanExecute on
+        // these events, so a missing notification IS the disabled-button bug.
+        var installFired = 0;
+        var cancelFired = 0;
+        var doneFired = 0;
+        vm.ReviewStep.InstallCommand.CanExecuteChanged += (_, _) => installFired++;
+        vm.ReviewStep.CancelInstallCommand.CanExecuteChanged += (_, _) => cancelFired++;
+        vm.DoneCommand.CanExecuteChanged += (_, _) => doneFired++;
+
+        // Entering step 2 populates the rows → InstallCommand's gate re-opens.
+        vm.NextCommand.Execute(null);
+        await WaitUntilAsync(() => vm.ReviewStep.Rows.Count == 2);
+        await WaitUntilAsync(() => installFired > 0);
+        Assert.True(vm.ReviewStep.InstallCommand.CanExecute(null));
+
+        // The completed install flips IsRunning twice (start + the marshaled teardown) —
+        // BOTH notify CancelInstallCommand; the teardown completes the run → DoneCommand's
+        // gate opens via the wizard's ReviewStep.PropertyChanged subscription.
+        await vm.ReviewStep.InstallCommand.ExecuteAsync(null);
+        await WaitUntilAsync(() => cancelFired >= 2 && doneFired > 0);
+
+        Assert.False(vm.ReviewStep.CancelInstallCommand.CanExecute(null));
+        Assert.True(vm.DoneCommand.CanExecute(null));
+
+        await vm.DisposeAsync();
+    }
+
+    [Fact]
+    public async Task Validation_CreateAliasOff_StillBlocksOnInvalidQuantTag()
+    {
+        var vm = new InstallModelWizardViewModel(() => MakeFake());
+        vm.ModelStep.ModelReference = Model;
+        vm.NextCommand.Execute(null);
+        await OpenAtStepAsync(vm, vm.TargetsStep, 1);
+
+        vm.TargetsStep.Rows[0]!.Selected = true;
+        vm.TargetsStep.CreateAlias = false;
+        vm.TargetsStep.RefreshGate();
+        Assert.True(vm.TargetsStep.IsValid); // the prefilled tag is valid
+
+        // Task #209: an invalid tag reaches the server and 400s in BOTH alias states — the
+        // gate no longer skips HasValidModelRef while CreateAlias is OFF.
+        vm.TargetsStep.Rows[0]!.QuantTag = "bad tag!";
+        vm.TargetsStep.RefreshGate();
+        Assert.False(vm.TargetsStep.IsValid);
+        Assert.Equal(
+            "Enter a valid quant/tag (e.g. q4_K_M) for every selected target.",
+            vm.TargetsStep.NextGateHint);
+        Assert.False(vm.NextCommand.CanExecute(null));
+        vm.NextCommand.Execute(null); // the body's internal guard still blocks it
+        Assert.Equal(1, vm.SelectedStep);
+
+        // Fixing the tag re-enables the gate (and the CanExecute predicate tracks it).
+        vm.TargetsStep.Rows[0]!.QuantTag = "q4_K_M";
+        vm.TargetsStep.RefreshGate();
+        Assert.True(vm.TargetsStep.IsValid);
+        await WaitUntilAsync(() => vm.NextCommand.CanExecute(null));
+        vm.NextCommand.Execute(null);
+        Assert.Equal(2, vm.SelectedStep);
+
+        await vm.DisposeAsync();
+    }
+
+    [Fact]
+    public async Task Step2Reentry_ResetsRunState_AndRebuildsRows()
+    {
+        var fake = MakeFake();
+        var vm = await WalkToReviewAsync(fake);
+
+        await vm.ReviewStep.InstallCommand.ExecuteAsync(null);
+        Assert.True(vm.ReviewStep.RunCompleted);
+        Assert.NotNull(vm.ReviewStep.RunResultText);
+        Assert.True(vm.DoneCommand.CanExecute(null));
+
+        // Back to step 1 (its fetch-on-entry REBUILDS the rows in manual mode — the
+        // selection is cleared), re-select, Next back to step 2: the stale run state is
+        // RESET and the rows are rebuilt as Pending — Done re-disables (task #209).
+        vm.BackCommand.Execute(null);
+        await WaitUntilAsync(() => vm.SelectedStep == 1 && !vm.TargetsStep.IsFetching);
+        vm.TargetsStep.Rows[0]!.Selected = true; // Alpha
+        vm.TargetsStep.Rows[1]!.Selected = true; // Beta
+        vm.TargetsStep.CreateAlias = false;
+        vm.TargetsStep.RefreshGate();
+        Assert.True(vm.TargetsStep.IsValid);
+        vm.NextCommand.Execute(null);
+        await WaitUntilAsync(() => vm.SelectedStep == 2 && !vm.ReviewStep.RunCompleted);
+
+        Assert.False(vm.ReviewStep.RunCompleted);
+        Assert.Null(vm.ReviewStep.RunResultText);
+        Assert.All(vm.ReviewStep.Rows, row => Assert.Equal(InstallRunStatus.Pending, row.Status));
+        Assert.False(vm.DoneCommand.CanExecute(null));
+
+        await vm.DisposeAsync();
+    }
+
+    [Fact]
+    public async Task PostInstallBenchmark_StartTransportError_SkipsPhaseAndRestoresRunGate()
+    {
+        var fake = MakeFake();
+        fake.StartBenchmarkException = new HttpRequestException("router unreachable");
+        var vm = await WalkToReviewAsync(fake);
+        vm.ReviewStep.RunBenchmarkAfterInstall = true;
+        vm.ReviewStep.BenchmarkPollInterval = TimeSpan.FromMilliseconds(1);
+
+        var pollsBeforeInstall = fake.Calls.Count(c => c == nameof(IOllamaRouterApiClient.GetBenchmarkResultsAsync));
+        await vm.ReviewStep.InstallCommand.ExecuteAsync(null);
+
+        // Task #209: a transport failure on StartBenchmarkAsync skips the WHOLE phase with
+        // zero polls; the try/finally contract restores the run gate with the result intact.
+        Assert.Equal(pollsBeforeInstall, fake.Calls.Count(c => c == nameof(IOllamaRouterApiClient.GetBenchmarkResultsAsync)));
+        Assert.All(vm.ReviewStep.Rows, row =>
+        {
+            Assert.Null(row.BenchmarkNote);
+            Assert.Null(row.BenchmarkSummaryText);
+        });
+        Assert.Equal("Succeeded", vm.ReviewStep.RunResultText);
+        Assert.True(vm.ReviewStep.RunCompleted);
+        Assert.False(vm.ReviewStep.IsRunning);
+        Assert.False(vm.ReviewStep.IsBenchmarking);
+
+        await vm.DisposeAsync();
+    }
+
+    [Fact]
+    public async Task PostInstallBenchmark_PollTransportError_RetriesNextTick()
+    {
+        var fake = MakeFake();
+        var vm = await WalkToReviewAsync(fake);
+        vm.ReviewStep.RunBenchmarkAfterInstall = true;
+        vm.ReviewStep.BenchmarkPollInterval = TimeSpan.FromMilliseconds(1);
+
+        var viableRow = new BenchmarkContextResult(
+            Model, UsageRole.AgenticChat, 32768, 512, 21_000_000_000L, 24.3, 900.0, true, null);
+
+        // ONE transient transport blip on the first poll (dequeued + thrown at the top of
+        // GetBenchmarkResultsAsync), then the queue serves the terminal responses — the
+        // loop retries on the next tick instead of skipping the phase.
+        fake.BenchmarkResultsExceptions.Enqueue(new HttpRequestException("blip"));
+        fake.BenchmarkResultsQueue = new Queue<RouterBenchmarkResultsResponse>
+        (
+        [
+            new([new BenchmarkTargetResult("Alpha", BenchmarkRunStatus.Succeeded, null, null, [viableRow])]),
+            new([new BenchmarkTargetResult("Beta", BenchmarkRunStatus.Succeeded, null, null, [viableRow])])
+        ]);
+
+        var alpha = vm.ReviewStep.Rows[0]!;
+        var beta = vm.ReviewStep.Rows[1]!;
+        var installTask = vm.ReviewStep.InstallCommand.ExecuteAsync(null);
+        await WaitUntilAsync(() => beta.BenchmarkSummaryText == "max viable ctx 32768 @ 24.3 t/s");
+        await installTask;
+
+        Assert.Equal("max viable ctx 32768 @ 24.3 t/s", alpha.BenchmarkSummaryText);
+        Assert.Equal("max viable ctx 32768 @ 24.3 t/s", beta.BenchmarkSummaryText);
+        Assert.Equal("Succeeded", vm.ReviewStep.RunResultText);
+        Assert.True(vm.ReviewStep.RunCompleted);
+
+        await vm.DisposeAsync();
+    }
+
+    [Fact]
+    public async Task PostInstallBenchmark_NotStartedTarget_IsNotTerminal()
+    {
+        var fake = MakeFake();
+        var vm = await WalkToReviewAsync(fake);
+        vm.ReviewStep.RunBenchmarkAfterInstall = true;
+        vm.ReviewStep.BenchmarkPollInterval = TimeSpan.FromMilliseconds(1);
+
+        var viableRow = new BenchmarkContextResult(
+            Model, UsageRole.AgenticChat, 32768, 512, 21_000_000_000L, 24.3, 900.0, true, null);
+
+        // Task #209: NotStarted (the enum default) is NON-terminal — the loop polls PAST it
+        // and only the Succeeded response renders the summary.
+        fake.BenchmarkResultsQueue = new Queue<RouterBenchmarkResultsResponse>
+        (
+        [
+            new([new BenchmarkTargetResult("Alpha", BenchmarkRunStatus.NotStarted, null, null, [])]),
+            new([new BenchmarkTargetResult("Alpha", BenchmarkRunStatus.Succeeded, null, null, [viableRow])]),
+            new([new BenchmarkTargetResult("Beta", BenchmarkRunStatus.Succeeded, null, null, [viableRow])])
+        ]);
+
+        var alpha = vm.ReviewStep.Rows[0]!;
+        var beta = vm.ReviewStep.Rows[1]!;
+        var installTask = vm.ReviewStep.InstallCommand.ExecuteAsync(null);
+        await WaitUntilAsync(() => beta.BenchmarkSummaryText == "max viable ctx 32768 @ 24.3 t/s");
+        await installTask;
+
+        Assert.Equal("max viable ctx 32768 @ 24.3 t/s", alpha.BenchmarkSummaryText);
+        Assert.Equal("Succeeded", vm.ReviewStep.RunResultText);
+
+        await vm.DisposeAsync();
+    }
+
+    [Fact]
+    public async Task PostInstallBenchmark_Summary_FiltersRowsByTheRowModel()
+    {
+        var fake = MakeFake();
+        var vm = await WalkToReviewAsync(fake);
+        vm.ReviewStep.RunBenchmarkAfterInstall = true;
+        vm.ReviewStep.BenchmarkPollInterval = TimeSpan.FromMilliseconds(1);
+
+        // The server-side scoped-run merge (task #209) makes a terminal target's Results
+        // carry OTHER models' rows too — the summary must render ONLY the row's own model.
+        var rowModel = new BenchmarkContextResult(
+            Model, UsageRole.AgenticChat, 32768, 512, 21_000_000_000L, 24.3, 900.0, true, null);
+        var otherModel = new BenchmarkContextResult(
+            "other:q8", UsageRole.AgenticChat, 65536, 512, 21_000_000_000L, 99.0, 900.0, true, null);
+
+        fake.BenchmarkResultsQueue = new Queue<RouterBenchmarkResultsResponse>
+        (
+        [
+            new([new BenchmarkTargetResult("Alpha", BenchmarkRunStatus.Succeeded, null, null, [rowModel, otherModel])]),
+            new([new BenchmarkTargetResult("Beta", BenchmarkRunStatus.Succeeded, null, null, [otherModel])])
+        ]);
+
+        var alpha = vm.ReviewStep.Rows[0]!;
+        var beta = vm.ReviewStep.Rows[1]!;
+        var installTask = vm.ReviewStep.InstallCommand.ExecuteAsync(null);
+        await WaitUntilAsync(() => beta.HasBenchmarkSummary);
+        await installTask;
+
+        // NOT 65536 — the other model's row never leaks into the summary.
+        Assert.Equal("max viable ctx 32768 @ 24.3 t/s", alpha.BenchmarkSummaryText);
+        // Beta has NO rows for its model → the no-measured-rows fallback.
+        Assert.Equal("benchmark succeeded", beta.BenchmarkSummaryText);
+
+        await vm.DisposeAsync();
+    }
+
+    [Fact]
+    public void RunRow_SetSucceeded_RaisesAliasAndSummaryNotifications_AndSummaryCarriesSsdMmap()
+    {
+        var row = new InstallRunRowVm("Alpha", Model, alias: null, context: 32768,
+            present: false, liveness: "Online", useMmap: true);
+        Assert.Equal($"{Model} · ctx 32768 · [SSD mmap] · Online", row.Summary);
+
+        var notifications = new List<string?>();
+        row.PropertyChanged += (_, e) => notifications.Add(e.PropertyName);
+        row.SetSucceeded("llama3.2-32k");
+
+        Assert.Contains(nameof(InstallRunRowVm.Alias), notifications);
+        Assert.Contains(nameof(InstallRunRowVm.Summary), notifications);
+        Assert.Equal("llama3.2-32k", row.Alias);
+        Assert.Equal($"{Model} · alias llama3.2-32k · ctx 32768 · [SSD mmap] · Online", row.Summary);
+    }
+
+    [Fact]
+    public void RunRow_ShowInstallProgress_GatesOnActiveStatus()
+    {
+        var row = new InstallRunRowVm("Alpha", Model, null, 32768, false, "Online");
+        Assert.False(row.ShowInstallProgress); // Pending
+        Assert.DoesNotContain("[SSD mmap]", row.Summary); // no flag → no marker
+
+        var notifications = new List<string?>();
+        row.PropertyChanged += (_, e) => notifications.Add(e.PropertyName);
+
+        row.Status = InstallRunStatus.Running;
+        Assert.True(row.ShowInstallProgress);
+        row.Status = InstallRunStatus.Present;
+        Assert.True(row.ShowInstallProgress);
+        row.Status = InstallRunStatus.Succeeded;
+        Assert.True(row.ShowInstallProgress);
+        row.Status = InstallRunStatus.Failed;
+        Assert.False(row.ShowInstallProgress);
+        row.Status = InstallRunStatus.Cancelled;
+        Assert.False(row.ShowInstallProgress);
+
+        // EVERY status transition re-raises the gate (the ProgressBar's IsVisible binding).
+        Assert.Equal(5, notifications.Count(n => n == nameof(InstallRunRowVm.ShowInstallProgress)));
     }
 }

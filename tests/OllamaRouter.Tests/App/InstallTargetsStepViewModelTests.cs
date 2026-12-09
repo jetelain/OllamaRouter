@@ -485,4 +485,59 @@ public sealed class InstallTargetsStepViewModelTests
         Assert.False(alpha.ProbingHardware);
         Assert.Equal("CPU · BW 1 GB/s", alpha.HardwareText);
     }
+
+    // ------------------------------------------------------------------
+    //  Task #209 — alias-OFF validation + the UseMmapEnabled parent push
+    // ------------------------------------------------------------------
+
+    [Fact]
+    public async Task CreateAliasOff_InvalidQuantTag_BlocksIsValid_AndShowsTheQuantHint()
+    {
+        var fake = new FakeRouterApiClient
+        {
+            FleetResponse = new RouterFleetResponse([Target("Alpha", "Online")])
+        };
+        var step = Step(fake);
+        await step.OnStepEnteredAsync();
+
+        var row = step.Rows.Single();
+        row.Selected = true;
+        step.CreateAlias = false;
+        step.RefreshGate();
+        Assert.True(step.IsValid); // the prefilled tag is valid in BOTH modes
+
+        // Task #209: an invalid tag reaches the server and 400s regardless of the alias
+        // switch — IsValid / NextGateHint no longer skip HasValidModelRef while OFF.
+        row.QuantTag = "bad tag!";
+        step.RefreshGate();
+        Assert.False(step.IsValid);
+        Assert.Equal(
+            "Enter a valid quant/tag (e.g. q4_K_M) for every selected target.",
+            step.NextGateHint);
+
+        row.QuantTag = "q4_K_M";
+        step.RefreshGate();
+        Assert.True(step.IsValid);
+        Assert.Null(step.NextGateHint);
+    }
+
+    [Fact]
+    public async Task RefreshAliasHints_PushesUseMmapEnabled_FromTheCreateAliasSwitch()
+    {
+        var fake = new FakeRouterApiClient
+        {
+            FleetResponse = new RouterFleetResponse([Target("Alpha", "Online")])
+        };
+        var step = Step(fake);
+        await step.OnStepEnteredAsync();
+
+        var row = step.Rows.Single();
+        Assert.True(row.UseMmapEnabled); // CreateAlias defaults ON
+
+        step.CreateAlias = false;
+        Assert.False(row.UseMmapEnabled); // the SSD mmap checkbox disables with the alias
+
+        step.CreateAlias = true;
+        Assert.True(row.UseMmapEnabled);
+    }
 }

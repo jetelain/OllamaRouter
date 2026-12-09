@@ -162,15 +162,31 @@ public sealed class MicroBenchmarkRunner : IMicroBenchmarkRunner
 
         // Mark all targets as Running immediately so GetStatusAsync can report them;
         // task #174: each target also starts in the Queued live-progress phase.
+        // Task #209: a MODEL-SCOPED run (non-blank model filter — the Install Model wizard's
+        // post-install benchmark, {target, model} or {model}) MERGES into each target's
+        // existing results: the other models' rows are carried into the new Running state
+        // (the requested model's stale rows are EXCLUDED — otherwise a mid-run failure would
+        // leave the stale measurement AND the new error row for the same model). The carry
+        // under _stateGate protects every abort path (SetTargetStateIfRunning /
+        // MarkRemainingCancelled preserve existing.Results). Runs WITHOUT a model filter
+        // (full fleet / Setup Wizard / target-only) keep the exact replacement behavior.
+        var scopedModel = string.IsNullOrWhiteSpace(model) ? null : model.Trim();
         lock (_stateGate)
         {
             _queueOrder = selected.Select(t => t.Name!).ToList();
             var now = DateTimeOffset.UtcNow;
             foreach (var t in selected)
             {
+                var carried = scopedModel is null
+                    ? []
+                    : _states.TryGetValue(t.Name!, out var existing)
+                        ? existing.Results
+                            .Where(r => !string.Equals(r.Model, scopedModel, StringComparison.OrdinalIgnoreCase))
+                            .ToList()
+                        : [];
                 _states[t.Name!] = new BenchmarkTargetState(
                     t.Name!, BenchmarkRunStatus.Running, now, null, now,
-                    SizingSourceAssumed, []);
+                    SizingSourceAssumed, carried);
                 _progress[t.Name!] = new BenchmarkTargetProgress(
                     BenchmarkPhase.Queued,
                     Message: BenchmarkProgressText.QueuedMessage(),
@@ -534,6 +550,25 @@ public sealed class MicroBenchmarkRunner : IMicroBenchmarkRunner
         var url = target.Url?.TrimEnd('/');
         var startedAt = DateTimeOffset.UtcNow;
 
+        // Task #209: a model-scoped run seeds the carried rows (the target's existing OTHER-
+        // model results — TryStartRun already carried them into the Running state minus the
+        // requested model's stale rows) and MERGES them at every publish/persist point, so a
+        // scoped {target, model} run never wipes prior Setup Wizard benchmark results on the
+        // target. allResults STAYS this-run-only: the status decision and SeedSpeedSnapshot
+        // below use it untouched (a scoped run that measures nothing still yields
+        // allResults.Count == 0 → Failed; the seed never flips hasMeasured/hasError).
+        List<BenchmarkContextResult> carriedRows = [];
+        if (!string.IsNullOrWhiteSpace(modelFilter))
+        {
+            lock (_stateGate)
+            {
+                if (_states.TryGetValue(name, out var existing))
+                {
+                    carriedRows = existing.Results.ToList();
+                }
+            }
+        }
+
         // 1. Filter catalog candidates by roles/model, then drop the run-scoped exclusions of
         // THIS target (task #152): a case-insensitive name set (blank entries dropped; unknown
         // keys never match). Excluded models produce no rows — no sizing, no /api/tags presence
@@ -607,7 +642,7 @@ public sealed class MicroBenchmarkRunner : IMicroBenchmarkRunner
                         Viable: false,
                         Reason: "sizing-pruned"));
                 }
-                PublishPartial(name, startedAt, sizingSource, allResults);
+                PublishPartial(name, startedAt, sizingSource, MergedResults(carriedRows, allResults));
                 continue;
             }
 
@@ -621,7 +656,7 @@ public sealed class MicroBenchmarkRunner : IMicroBenchmarkRunner
                     0, 0, 0, 0,
                     Viable: false,
                     Reason: "error:pull"));
-                PublishPartial(name, startedAt, sizingSource, allResults);
+                PublishPartial(name, startedAt, sizingSource, MergedResults(carriedRows, allResults));
                 continue;
             }
 
@@ -776,7 +811,7 @@ public sealed class MicroBenchmarkRunner : IMicroBenchmarkRunner
                     allResults.Add(result);
                     // Task #174: stream this measured rung row to the polling clients NOW
                     // (the target is still Running — the final state is written at the end).
-                    PublishPartial(name, startedAt, sizingSource, allResults);
+                    PublishPartial(name, startedAt, sizingSource, MergedResults(carriedRows, allResults));
                 }
 
                 rungIndex++;
@@ -840,10 +875,21 @@ public sealed class MicroBenchmarkRunner : IMicroBenchmarkRunner
         SeedSpeedSnapshot(name, allResults);
 
         SetTargetState(name, new BenchmarkTargetState(
-            name, status, startedAt, finishedAt, finishedAt, sizingSource, allResults));
+            name, status, startedAt, finishedAt, finishedAt, sizingSource, MergedResults(carriedRows, allResults)));
 
         PersistStateSafe();
     }
+
+    /// <summary>
+    /// Task #209 — the model-scoped-run merge: the published/persisted rows are the CARRIED
+    /// rows (the target's prior OTHER-model results, seeded in <see cref="TryStartRun"/>)
+    /// followed by this run's measured rows; an empty carry returns this run's rows verbatim
+    /// (the exact pre-#209 replacement behavior for full/target-only runs).
+    /// </summary>
+    private static List<BenchmarkContextResult> MergedResults(
+        List<BenchmarkContextResult> carriedRows,
+        List<BenchmarkContextResult> thisRun)
+        => carriedRows.Count == 0 ? thisRun : [.. carriedRows, .. thisRun];
 
     // ------------------------------------------------------------------
     //  Candidate filtering

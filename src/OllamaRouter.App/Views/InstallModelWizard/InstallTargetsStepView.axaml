@@ -84,6 +84,7 @@
                     <TextBox Text="{Binding QuantTag}" Width="120" PlaceholderText="e.g. q4_K_M" />
                     <TextBox Text="{Binding Context}" Width="110" PlaceholderText="context (tokens)" />
                     <CheckBox IsChecked="{Binding UseMmap}" Content="SSD mmap" VerticalAlignment="Center"
+                              IsEnabled="{Binding UseMmapEnabled}"
                               ToolTip.Tip="Serve the weights through lazy SSD mmap access — pins use_mmap = true on the context alias" />
                     <Border Theme="{DynamicResource TagBorder}" Padding="6,2" CornerRadius="4" VerticalAlignment="Center"
                             IsVisible="{Binding AliasHint, Converter={x:Static StringConverters.IsNotNullOrEmpty}}">

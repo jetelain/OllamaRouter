@@ -135,9 +135,14 @@ public sealed class InstallModelWizardWindowLayoutTests :
 
             var byContent = buttons.ToDictionary(b => (string)b.Content!);
             Assert.NotNull(BindingOperations.GetBindingExpressionBase(byContent["Install"], Button.CommandProperty));
-            Assert.Equal("ReviewStep.IsRunning", BindingPath(byContent["Install"], Control.IsVisibleProperty));
+            // Task #209: the footer visibility gates moved to the single-path Show* properties
+            // (the Setup Wizard ShowNextButton/ShowFinishButton convention) — Cancel install
+            // keeps ReviewStep.IsRunning (an in-flight run only exists on the review step).
+            Assert.Equal("ShowBackButton", BindingPath(byContent["Back"], Control.IsVisibleProperty));
+            Assert.Equal("ShowNextButton", BindingPath(byContent["Next"], Control.IsVisibleProperty));
+            Assert.Equal("ShowInstallButton", BindingPath(byContent["Install"], Control.IsVisibleProperty));
             Assert.Equal("ReviewStep.IsRunning", BindingPath(byContent["Cancel install"], Control.IsVisibleProperty));
-            Assert.Equal("ReviewStep.RunCompleted", BindingPath(byContent["Done"], Control.IsVisibleProperty));
+            Assert.Equal("ShowDoneButton", BindingPath(byContent["Done"], Control.IsVisibleProperty));
         });
     }
 

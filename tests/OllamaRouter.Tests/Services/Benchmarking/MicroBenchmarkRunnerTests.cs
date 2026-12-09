@@ -2701,4 +2701,93 @@ public sealed class MicroBenchmarkRunnerTests : IDisposable
         Assert.True(reloaded[TargetName]!.Results[1].UseMmap);
         Assert.Equal("jetelain/Qwen4-35B-A3B:q8", reloaded[TargetName]!.Results[1].Model);
     }
+
+    // ------------------------------------------------------------------
+    //  Task #209 — model-SCOPED runs merge (never wipe prior results)
+    // ------------------------------------------------------------------
+
+    /// <summary>
+    /// Task #209 seed: a terminal <c>benchmarks.json</c> state for the single target carrying
+    /// a viable <c>legacy-model:q8</c> row (the raw-JSON idiom of the #183 round-trip test —
+    /// the runner ctor's <c>LoadPersistedState</c> loads it through the real serialization
+    /// context).
+    /// </summary>
+    private void SeedLegacyResults()
+    {
+        const string SeedJson = """
+            {
+              "bench-node": {
+                "target": "bench-node",
+                "status": "Succeeded",
+                "startedAt": "2026-12-09T00:00:00Z",
+                "finishedAt": "2026-12-09T00:01:00Z",
+                "updatedAt": "2026-12-09T00:01:00Z",
+                "sizingSource": "profile",
+                "results": [
+                  { "model": "legacy-model:q8", "role": "AgenticChat", "numCtx": 32768,
+                    "evalCount": 64, "evalDurationNs": 2000000000,
+                    "decodeTokensPerSecond": 24.3, "prefillTokensPerSecond": 900.0,
+                    "viable": true, "reason": null }
+                ]
+              }
+            }
+            """;
+        File.WriteAllText(Path.Combine(_stateDirectory, "benchmarks.json"), SeedJson);
+    }
+
+    [Fact]
+    public async Task ScopedModelRun_MergesIntoExistingResults_PreservingOtherModels()
+    {
+        // Task #209: a scoped {target, model} run (the Install Model wizard's post-install
+        // benchmark) MERGES into the target's existing results — the legacy other-model row
+        // survives in memory AND in benchmarks.json; the requested model's rungs are measured.
+        SeedLegacyResults();
+        var runner = CreateRunner(Profile(32_768), modelPresent: true);
+        _handler.EnqueueGenerateResponse(GenerateJson(64, 2_000_000_000)); // 16k
+        _handler.EnqueueGenerateResponse(GenerateJson(64, 2_000_000_000)); // 32k
+
+        Assert.True(runner.TryStartRun(new RoutingTarget(TargetName), null, TestModel.Name));
+
+        // The live carry: the Running state ALREADY shows the legacy row (the carry lands in
+        // the Queued-phase state at TryStartRun time, protecting every abort path).
+        var live = await runner.GetStatusAsync(new RoutingTarget(TargetName));
+        Assert.NotNull(live);
+        Assert.Contains(live.Results, r => r.Model == "legacy-model:q8");
+
+        await WaitUntilRunCompleteAsync(runner);
+
+        var result = runner.GetAllResults().Single();
+        Assert.Equal(BenchmarkRunStatus.Succeeded, result.Status);
+        Assert.Contains(result.Results, r => r.Model == "legacy-model:q8");
+        Assert.Contains(result.Results, r => r.Model == TestModel.Name && r.Viable);
+
+        // The persisted state preserves BOTH models.
+        var statePath = Path.Combine(_stateDirectory, "benchmarks.json");
+        Assert.True(await WaitForFileContentAsync(statePath, "legacy-model:q8"));
+        var persisted = File.ReadAllText(statePath);
+        Assert.Contains("legacy-model:q8", persisted);
+        Assert.Contains(TestModel.Name, persisted);
+    }
+
+    [Fact]
+    public async Task ScopedModelRun_NonCatalogModel_FailsWithoutWipingPriorResults()
+    {
+        // Task #209: a scoped run for a model OUTSIDE the catalog yields 0 candidates → no
+        // generate/pull HTTP at all, a terminal Failed state, and the prior rows are NOT
+        // wiped (in memory or on disk) — the wizard's row renders "benchmark failed".
+        SeedLegacyResults();
+        var runner = CreateRunner(Profile(32_768), modelPresent: true);
+
+        Assert.True(runner.TryStartRun(new RoutingTarget(TargetName), null, "no-such-model:tag"));
+        await WaitUntilRunCompleteAsync(runner);
+
+        var result = runner.GetAllResults().Single();
+        Assert.Equal(BenchmarkRunStatus.Failed, result.Status);
+        Assert.Contains(result.Results, r => r.Model == "legacy-model:q8");
+        Assert.DoesNotContain(result.Results, r => r.Model == TestModel.Name);
+        Assert.Equal(0, _handler.GenerateCallCount);
+
+        var statePath = Path.Combine(_stateDirectory, "benchmarks.json");
+        Assert.True(await WaitForFileContentAsync(statePath, "legacy-model:q8"));
+    }
 }

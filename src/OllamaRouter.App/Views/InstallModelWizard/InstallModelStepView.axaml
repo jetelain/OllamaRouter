@@ -31,7 +31,7 @@
           <TextBlock Text="Mode" FontSize="14" FontWeight="SemiBold" />
           <StackPanel Orientation="Horizontal" Spacing="18">
             <RadioButton Content="Manual (pick target(s), quantization, context)"
-                         IsChecked="{Binding Manual}" />
+                         IsChecked="{Binding Manual, Mode=OneWay}" />
             <RadioButton Content="Benchmark-assisted (auto-suggest from fleet data, user confirms)"
                          IsChecked="{Binding Assisted}" />
           </StackPanel>

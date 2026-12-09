@@ -37,6 +37,29 @@ public sealed class AppUiThreadTests
         Assert.True(ran, "without an application the action must run synchronously");
         Assert.Equal(callingThread, executedThread);
     }
+
+    [Fact]
+    public async Task RunOnUiAsync_WithoutApplication_RunsSynchronouslyOnTheCallingThread()
+    {
+        Assert.Null(Avalonia.Application.Current);
+
+        var callingThread = Thread.CurrentThread.ManagedThreadId;
+        int? executedThread = null;
+        bool ran = false;
+
+        // No Application ⇒ the awaitable marshall runs INLINE (headless determinism): the
+        // returned task is already completed when RunOnUiAsync returns.
+        var task = AppUiThread.RunOnUiAsync(() =>
+        {
+            ran = true;
+            executedThread = Thread.CurrentThread.ManagedThreadId;
+        });
+
+        Assert.True(ran, "without an application the action must run synchronously");
+        Assert.Equal(callingThread, executedThread);
+        Assert.True(task.IsCompleted);
+        await task;
+    }
 }
 
 /// <summary>
@@ -122,6 +145,69 @@ public sealed class AppUiThreadSessionTests : IClassFixture<PreloadDialogLayoutT
     }
 
     private int _poolThread;
+
+    [Fact]
+    public async Task RunOnUiAsync_OnUiThread_RunsSynchronously()
+    {
+        await _fixture.DispatchAsync(() =>
+        {
+            var uiThread = Thread.CurrentThread.ManagedThreadId;
+            int? executedThread = null;
+            bool ran = false;
+
+            // On the UI thread the awaitable marshall takes the INLINE branch (CheckAccess)
+            // — the returned task completes synchronously (no dispatch hop).
+            var task = AppUiThread.RunOnUiAsync(() =>
+            {
+                ran = true;
+                executedThread = Thread.CurrentThread.ManagedThreadId;
+            });
+
+            Assert.True(ran, "on the UI thread the action must run synchronously");
+            Assert.Equal(uiThread, executedThread);
+            Assert.True(task.IsCompleted);
+        });
+    }
+
+    [Fact]
+    public async Task RunOnUiAsync_FromPoolThread_PostsToUiThreadExactlyOnce()
+    {
+        int executedCount = 0;
+        int executedThread = 0;
+        int poolThread = 0;
+
+        // The task #173 posted-job recipe: Task.Run INSIDE an active dispatch — the
+        // headless session exposes the Application and the dispatcher, so the guard takes
+        // its dispatch branch exactly as in production. The headless dispatcher only
+        // processes queued operations while the dispatch job AWAITs (a BLOCKING wait on
+        // the dispatch thread deadlocks the session), so the bounded pump is an async
+        // Task.Delay loop; the pin is thread-identity (never the raising pool thread).
+        await _fixture.DispatchAsync(async () =>
+        {
+            var work = Task.Run(async () =>
+            {
+                poolThread = Thread.CurrentThread.ManagedThreadId;
+                await AppUiThread.RunOnUiAsync(() =>
+                {
+                    executedCount++;
+                    executedThread = Thread.CurrentThread.ManagedThreadId;
+                });
+            });
+
+            var deadline = System.Diagnostics.Stopwatch.StartNew();
+            while (executedCount == 0 && deadline.Elapsed < TimeSpan.FromSeconds(5))
+            {
+                await Task.Delay(5);
+            }
+            await work;
+
+            // Executed EXACTLY ONCE, and off the raising pool thread: an unguarded
+            // (synchronous) invocation would have run inline on the pool thread.
+            Assert.Equal(1, executedCount);
+            Assert.True(executedThread != poolThread,
+                $"the action ran on the raising pool thread {poolThread}, not a dispatcher thread");
+        });
+    }
 
     [Fact]
     public async Task InvokeOrPost_TwiceFromPoolThreads_RunsTwice_WithoutThrowing()

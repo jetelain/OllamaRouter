@@ -75,6 +75,11 @@ public sealed class InstallTargetsStepViewLayoutTests
         Assert.Equal("SSD mmap", checkBox.GetValue(ContentControl.ContentProperty));
         Assert.NotNull(BindingOperations.GetBindingExpressionBase(checkBox, CheckBox.IsCheckedProperty));
         Assert.Equal("UseMmap", BindingPath(checkBox, CheckBox.IsCheckedProperty));
+        // Task #209: the parent-driven enabled state (the checkbox is disabled while the
+        // step-level CreateAlias switch is OFF — the row cannot see the switch under
+        // compiled bindings, so the parent pushes UseMmapEnabled via RefreshAliasHints).
+        Assert.NotNull(BindingOperations.GetBindingExpressionBase(checkBox, InputElement.IsEnabledProperty));
+        Assert.Equal("UseMmapEnabled", BindingPath(checkBox, InputElement.IsEnabledProperty));
     }
 
     private static StackPanel LoadRow()

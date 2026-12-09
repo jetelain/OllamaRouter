@@ -1,3 +1,4 @@
+using System.ComponentModel;
 using CommunityToolkit.Mvvm.ComponentModel;
 using CommunityToolkit.Mvvm.Input;
 using OllamaRouter.App.ViewModels.Wizard;
@@ -45,30 +46,42 @@ public sealed partial class InstallModelWizardViewModel : ObservableObject, IAsy
         TargetsStep = targetsStep;
         ReviewStep = reviewStep;
 
-        _selectedStep = 0;
-        BackCommand = new RelayCommand(() =>
-        {
-            if (SelectedStep > 0 && !ReviewStep.IsRunning)
-            {
-                SelectedStep--;
-            }
-        });
-        NextCommand = new RelayCommand(() =>
-        {
-            if (ReviewStep.IsRunning)
-            {
-                return;
-            }
+        // Task #209: per-step gate tracking (the Setup Wizard pattern) — the step VMs raise
+        // IsValid / IsRunning / RunCompleted from arbitrary threads (the targets step's
+        // pool-thread fetch teardown; the review step's benchmark phase), so the funnel
+        // marshals its own notifications through AppUiThread.
+        modelStep.PropertyChanged += OnStepPropertyChanged;
+        targetsStep.PropertyChanged += OnStepPropertyChanged;
+        reviewStep.PropertyChanged += OnStepPropertyChanged;
 
-            if (SelectedStep == 0 && ModelStep.IsValid)
+        _selectedStep = 0;
+        BackCommand = new RelayCommand(
+            () =>
             {
-                SelectedStep = 1;
-            }
-            else if (SelectedStep == 1 && TargetsStep.IsValid)
+                if (SelectedStep > 0 && !ReviewStep.IsRunning)
+                {
+                    SelectedStep--;
+                }
+            },
+            () => CanGoBack);
+        NextCommand = new RelayCommand(
+            () =>
             {
-                SelectedStep = 2;
-            }
-        });
+                if (ReviewStep.IsRunning)
+                {
+                    return;
+                }
+
+                if (SelectedStep == 0 && ModelStep.IsValid)
+                {
+                    SelectedStep = 1;
+                }
+                else if (SelectedStep == 1 && TargetsStep.IsValid)
+                {
+                    SelectedStep = 2;
+                }
+            },
+            () => CanGoNext);
         CancelCommand = new RelayCommand(() => RequestClose(false, null));
         DoneCommand = new RelayCommand(
             () =>
@@ -116,6 +129,7 @@ public sealed partial class InstallModelWizardViewModel : ObservableObject, IAsy
         OnPropertyChanged(nameof(Step0Active));
         OnPropertyChanged(nameof(Step1Active));
         OnPropertyChanged(nameof(Step2Active));
+        NotifyNavigationStateChanged();
         _ = RunStepEnteredAsync(_steps[value]);
     }
 
@@ -124,6 +138,68 @@ public sealed partial class InstallModelWizardViewModel : ObservableObject, IAsy
     public bool Step1Active => SelectedStep == 1;
 
     public bool Step2Active => SelectedStep == 2;
+
+    /// <summary>Whether Back is available (not on step 0 and no install in flight — task #209).</summary>
+    public bool CanGoBack => SelectedStep > 0 && !ReviewStep.IsRunning;
+
+    /// <summary>Whether Next is available (no install in flight and the CURRENT step's gate
+    /// passes — task #209; the command body keeps its own guards).</summary>
+    public bool CanGoNext =>
+        !ReviewStep.IsRunning
+        && ((SelectedStep == 0 && ModelStep.IsValid) || (SelectedStep == 1 && TargetsStep.IsValid));
+
+    /// <summary>Whether the Back button is visible in the footer (hidden on step 0 — task #209).</summary>
+    public bool ShowBackButton => SelectedStep > 0;
+
+    /// <summary>Whether the Next button is visible in the footer (hidden on the review step — task #209).</summary>
+    public bool ShowNextButton => SelectedStep < 2;
+
+    /// <summary>Whether the Install button is visible in the footer (review step, idle — task #209).</summary>
+    public bool ShowInstallButton => SelectedStep == 2 && !ReviewStep.IsRunning;
+
+    /// <summary>Whether the Done button is visible in the footer (review step, run completed — task #209).</summary>
+    public bool ShowDoneButton => SelectedStep == 2 && ReviewStep.RunCompleted;
+
+    /// <summary>
+    /// Task #209 — the step gate funnel: reacts to the steps' IsValid / IsRunning /
+    /// RunCompleted changes and re-raises every navigation property + command gate (the
+    /// Setup Wizard's <c>OnStepPropertyChanged</c> pattern). The handler can be reached from
+    /// a pool thread (the targets step's fetch teardown), so the whole notification set is
+    /// marshaled through <see cref="AppUiThread"/>.
+    /// </summary>
+    private void OnStepPropertyChanged(object? sender, PropertyChangedEventArgs e)
+    {
+        var relevant =
+            (ReferenceEquals(sender, ModelStep) && e.PropertyName is nameof(InstallModelStepViewModel.IsValid))
+            || (ReferenceEquals(sender, TargetsStep) && e.PropertyName is nameof(InstallTargetsStepViewModel.IsValid))
+            || (ReferenceEquals(sender, ReviewStep) && e.PropertyName is nameof(InstallReviewStepViewModel.IsRunning) or nameof(InstallReviewStepViewModel.RunCompleted));
+
+        if (relevant)
+        {
+            NotifyNavigationStateChanged();
+        }
+    }
+
+    /// <summary>
+    /// Re-raises the six footer-visibility properties and re-gates Back / Next / Done
+    /// (marshaled to the UI thread — the Avalonia buttons re-query <c>CanExecute</c> on
+    /// <c>CanExecuteChanged</c> on the raising thread).
+    /// </summary>
+    private void NotifyNavigationStateChanged()
+    {
+        AppUiThread.InvokeOrPost(() =>
+        {
+            OnPropertyChanged(nameof(CanGoBack));
+            OnPropertyChanged(nameof(CanGoNext));
+            OnPropertyChanged(nameof(ShowBackButton));
+            OnPropertyChanged(nameof(ShowNextButton));
+            OnPropertyChanged(nameof(ShowInstallButton));
+            OnPropertyChanged(nameof(ShowDoneButton));
+            BackCommand.NotifyCanExecuteChanged();
+            NextCommand.NotifyCanExecuteChanged();
+            DoneCommand.NotifyCanExecuteChanged();
+        });
+    }
 
     /// <summary>Invoked by the window's Done / Cancel buttons (step 2) or the Cancel button.</summary>
     public event Action<bool, string?>? CloseRequestedSignal;
@@ -172,6 +248,10 @@ public sealed partial class InstallModelWizardViewModel : ObservableObject, IAsy
     /// <inheritdoc />
     public async ValueTask DisposeAsync()
     {
+        ModelStep.PropertyChanged -= OnStepPropertyChanged;
+        TargetsStep.PropertyChanged -= OnStepPropertyChanged;
+        ReviewStep.PropertyChanged -= OnStepPropertyChanged;
+
         foreach (var step in _steps)
         {
             await step.DisposeAsync().ConfigureAwait(false);

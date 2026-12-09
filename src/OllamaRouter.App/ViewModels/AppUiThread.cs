@@ -30,4 +30,35 @@ internal static class AppUiThread
             Avalonia.Threading.Dispatcher.UIThread.Post(action);
         }
     }
+
+    /// <summary>
+    /// AWAITABLE counterpart of <see cref="InvokeOrPost"/> for UI-affine state mutations
+    /// (task #209 — <c>ObservableCollection</c> mutations must run on the UI thread, and
+    /// unlike <see cref="InvokeOrPost"/>'s fire-and-forget <c>Post</c> the caller needs the
+    /// mutation to have LANDED before the next step continues). Semantics (the promoted
+    /// <c>WizardTargetsStepViewModel</c>/<c>InstallTargetsStepViewModel</c> private helper):
+    /// with no <see cref="Avalonia.Application.Current"/> or when already on the UI thread the
+    /// action runs SYNCHRONOUSLY inline (headless tests stay deterministic); otherwise the
+    /// action is awaited via <see cref="Avalonia.Threading.Dispatcher.UIThread.InvokeAsync"/>.
+    /// A dispatch failure falls back to a last-resort inline run so an update is never
+    /// silently dropped.
+    /// </summary>
+    public static async Task RunOnUiAsync(Action action)
+    {
+        try
+        {
+            if (Avalonia.Application.Current is null || Avalonia.Threading.Dispatcher.UIThread.CheckAccess())
+            {
+                action();
+            }
+            else
+            {
+                await Avalonia.Threading.Dispatcher.UIThread.InvokeAsync(action);
+            }
+        }
+        catch
+        {
+            action();
+        }
+    }
 }

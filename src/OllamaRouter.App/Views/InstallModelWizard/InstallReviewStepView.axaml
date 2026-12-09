@@ -54,7 +54,8 @@
                              VerticalAlignment="Center" Foreground="{DynamicResource SemiColorText2}" />
                 </StackPanel>
                 <ProgressBar Value="{Binding ProgressValue}" Minimum="0" Maximum="100" Height="6"
-                             IsIndeterminate="{Binding ProgressIndeterminate}" />
+                             IsIndeterminate="{Binding ProgressIndeterminate}"
+                             IsVisible="{Binding ShowInstallProgress}" />
                 <!-- Task #174: the opt-in post-install micro-benchmark feedback (live phase
                      message + slim fractional bar + terminal summary) -->
                 <TextBlock Text="{Binding BenchmarkNote}"
