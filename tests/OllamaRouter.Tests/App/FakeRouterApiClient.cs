@@ -44,9 +44,10 @@ internal sealed class FakeRouterApiClient : IOllamaRouterApiClient, IDisposable
     /// <summary>The ordered log of every invoked method (test assertion surface).</summary>
     public List<string> Calls { get; } = [];
 
-    /// <summary>The ordered log of <c>PullModelAsync</c> calls (model, target, aliasContext).
-    /// (task #125 — the install wizard's per-target pull assertions.)</summary>
-    public List<(string Model, string? Target, int? AliasContext)> PullCalls { get; } = [];
+    /// <summary>The ordered log of <c>PullModelAsync</c> calls (model, target, aliasContext,
+    /// useMmap — task #185). (task #125 — the install wizard's per-target pull assertions;
+    /// useMmap is null when the caller did not pin the flag.)</summary>
+    public List<(string Model, string? Target, int? AliasContext, bool? UseMmap)> PullCalls { get; } = [];
 
     /// <summary>The result of <c>PullModelAsync</c> (null = default success: the alias is
     /// computed from the reference + context via <see cref="ModelPullNaming"/>).</summary>
@@ -558,7 +559,7 @@ internal sealed class FakeRouterApiClient : IOllamaRouterApiClient, IDisposable
         bool? useMmap = null)
     {
         Log(nameof(PullModelAsync));
-        PullCalls.Add((model, target, aliasContext));
+        PullCalls.Add((model, target, aliasContext, useMmap));
 
         if (PullDelayMs > 0)
         {

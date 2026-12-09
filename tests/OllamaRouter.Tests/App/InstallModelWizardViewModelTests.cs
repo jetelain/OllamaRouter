@@ -212,8 +212,8 @@ public sealed class InstallModelWizardViewModelTests
         // context (the router creates the context alias from it).
         Assert.Equal(
             [
-                (Model, "Alpha", 8192),
-                (Model, "Beta", 8192)
+                (Model, "Alpha", 8192, (bool?)null),
+                (Model, "Beta", 8192, (bool?)null)
             ],
             fake.PullCalls);
 
@@ -258,7 +258,7 @@ public sealed class InstallModelWizardViewModelTests
         await WaitUntilAsync(() => vm.ReviewStep.Rows.Count == 1);
         await vm.ReviewStep.InstallCommand.ExecuteAsync(null);
 
-        Assert.Equal([(Model, "Alpha", (int?)null)], fake.PullCalls);
+        Assert.Equal([(Model, "Alpha", (int?)null, (bool?)null)], fake.PullCalls);
         Assert.Equal(InstallRunStatus.Succeeded, vm.ReviewStep.Rows[0]!.Status);
 
         await vm.DisposeAsync();
@@ -288,8 +288,8 @@ public sealed class InstallModelWizardViewModelTests
         // BOTH targets were attempted (the failure did not stop the loop).
         Assert.Equal(
             [
-                (Model, "Alpha", 8192),
-                (Model, "Beta", 8192)
+                (Model, "Alpha", 8192, (bool?)null),
+                (Model, "Beta", 8192, (bool?)null)
             ],
             fake.PullCalls);
 
@@ -530,8 +530,8 @@ public sealed class InstallModelWizardViewModelTests
         // The OVERRIDDEN values (not the suggestions) went out on the wire.
         Assert.Equal(
             [
-                (Model, "Alpha", 2048),
-                (Model, "Beta", 4096)
+                (Model, "Alpha", 2048, (bool?)null),
+                (Model, "Beta", 4096, (bool?)null)
             ],
             fake.PullCalls);
 
@@ -617,6 +617,37 @@ public sealed class InstallModelWizardViewModelTests
     }
 
     [Fact]
+    public void SuggestContext_WinningBenchmarkRowUseMmap_SurfacesTheFlag()
+    {
+        // Task #185 (SSD engram offloading): the mmap flag rides the WINNING (largest
+        // viable) benchmark row — a non-viable larger row neither wins nor leaks its flag.
+        var rows = new[]
+        {
+            new BenchmarkContextResult("m", UsageRole.AgenticChat, 32768, 100, 2_000L, 18.0, 700.0, true, null, true),
+            new BenchmarkContextResult("m", UsageRole.AgenticChat, 65536, 100, 3_000L, 9.0, 600.0, false, "oom")
+        };
+        var fromBenchmark = InstallAssistSuggester.SuggestContext("T", rows, true, 49152, null);
+        Assert.Equal(32768, fromBenchmark.Context);
+        Assert.True(fromBenchmark.UseMmap);
+
+        // A LOWER-context mmap row never displaces the largest viable non-mmap row
+        // (and its flag never leaks into the suggestion).
+        var lowerMmapRows = new[]
+        {
+            new BenchmarkContextResult("m", UsageRole.AgenticChat, 8192, 100, 1_000L, 30.0, 800.0, true, null, true),
+            new BenchmarkContextResult("m", UsageRole.AgenticChat, 32768, 100, 2_000L, 18.0, 700.0, true, null)
+        };
+        var fromLarger = InstallAssistSuggester.SuggestContext("T", lowerMmapRows, true, null, null);
+        Assert.Equal(32768, fromLarger.Context);
+        Assert.False(fromLarger.UseMmap);
+
+        // The non-benchmark branches carry no mmap evidence (default false).
+        Assert.False(InstallAssistSuggester.SuggestContext("T", null, true, 49152, null).UseMmap);
+        Assert.False(InstallAssistSuggester.SuggestContext("T", null, false, null, "insufficient VRAM").UseMmap);
+        Assert.False(InstallAssistSuggester.SuggestContext("T", null, false, null, null).UseMmap);
+    }
+
+    [Fact]
     public void SuggestTag_UserTagIsAuthoritative_ThenCatalog_ThenRegistryDefault()
     {
         Assert.Equal(("q8_0", "user-specified"),
@@ -633,14 +664,22 @@ public sealed class InstallModelWizardViewModelTests
     [Fact]
     public void PlanTarget_ComputesTheAlias_AndPassesThroughPresenceAndModelReference()
     {
-        var (target, model, context, alias, present) = InstallAssistSuggester.PlanTarget("Alpha", Model, 8192, true);
+        var (target, model, context, alias, present, useMmap) = InstallAssistSuggester.PlanTarget("Alpha", Model, 8192, true);
         Assert.Equal("Alpha", target);
         Assert.Equal(Model, model);
         Assert.Equal(8192, context);
         Assert.Equal("llama3.2:13b-q4_K_M-8k", alias);
         Assert.True(present);
+        Assert.False(useMmap); // default: no mmap pinning
 
-        var (_, noAliasModel, noAliasContext, noAliasName, noAliasPresent) = InstallAssistSuggester.PlanTarget("Beta", Model, null, false);
+        // Task #185: the flag rides the tuple AND the computed alias name is IDENTICAL
+        // with it on (the 4-arg TryComputeAliasName accepts it for validation only).
+        var (_, _, _, mmapAlias, _, mmapFlag) = InstallAssistSuggester.PlanTarget("Alpha", Model, 8192, true, true);
+        Assert.Equal("llama3.2:13b-q4_K_M-8k", mmapAlias);
+        Assert.True(mmapFlag);
+
+        var (_, noAliasModel, noAliasContext, noAliasName, noAliasPresent, _) =
+            InstallAssistSuggester.PlanTarget("Beta", Model, null, false);
         Assert.Equal(Model, noAliasModel);
         Assert.Null(noAliasName);
         Assert.False(noAliasPresent);
@@ -699,7 +738,7 @@ public sealed class InstallModelWizardViewModelTests
         Assert.Equal("llama3.2:latest-8k", vm.ReviewStep.Rows[0]!.Alias);
 
         await vm.ReviewStep.InstallCommand.ExecuteAsync(null);
-        Assert.Equal([(ModelBase, "Alpha", 8192)], fake.PullCalls);
+        Assert.Equal([(ModelBase, "Alpha", 8192, (bool?)null)], fake.PullCalls);
 
         await vm.DisposeAsync();
     }
@@ -726,7 +765,7 @@ public sealed class InstallModelWizardViewModelTests
         await WaitUntilAsync(() => vm.ReviewStep.Rows.Count == 1);
         await vm.ReviewStep.InstallCommand.ExecuteAsync(null);
 
-        Assert.Equal([(Model, "Alpha", 8192)], fake.PullCalls);
+        Assert.Equal([(Model, "Alpha", 8192, (bool?)null)], fake.PullCalls);
 
         await vm.DisposeAsync();
     }
@@ -769,8 +808,8 @@ public sealed class InstallModelWizardViewModelTests
         // ONE pull per target, in plan order, with THAT target's own ref + alias context.
         Assert.Equal(
             [
-                ("llama3.2:13b-q8_0", "Alpha", 16384),
-                ("llama3.2:13b-q4_K_M", "Beta", 8192)
+                ("llama3.2:13b-q8_0", "Alpha", 16384, (bool?)null),
+                ("llama3.2:13b-q4_K_M", "Beta", 8192, (bool?)null)
             ],
             fake.PullCalls);
         Assert.All(vm.ReviewStep.Rows, row => Assert.Equal(InstallRunStatus.Succeeded, row.Status));
@@ -848,7 +887,7 @@ public sealed class InstallModelWizardViewModelTests
     }
 
     [Fact]
-    public async Task BuildPlan_EmitsPerTargetFiveFieldTuples_InFleetOrder()
+    public async Task BuildPlan_EmitsPerTargetSixFieldTuples_InFleetOrder()
     {
         var fake = MakeFake();
         var vm = new InstallModelWizardViewModel(() => fake);
@@ -868,19 +907,30 @@ public sealed class InstallModelWizardViewModelTests
         var plan = vm.TargetsStep.BuildPlan();
         Assert.Equal(
             [
-                ("Alpha", "llama3.2:13b-q8_0", 16384, "llama3.2:13b-q8_0-16k", false),
-                ("Beta", "llama3.2:13b-q4_K_M", 8192, "llama3.2:13b-q4_K_M-8k", false)
+                ("Alpha", "llama3.2:13b-q8_0", 16384, "llama3.2:13b-q8_0-16k", false, false),
+                ("Beta", "llama3.2:13b-q4_K_M", 8192, "llama3.2:13b-q4_K_M-8k", false, false)
             ],
             plan);
 
-        // Alias OFF: the context is NOT required and the tuple's context + alias are null.
+        // Task #185: the per-row "SSD mmap" toggle rides the plan (context set → flag ON).
+        alpha.UseMmap = true;
+        Assert.Equal(
+            [
+                ("Alpha", "llama3.2:13b-q8_0", 16384, "llama3.2:13b-q8_0-16k", false, true),
+                ("Beta", "llama3.2:13b-q4_K_M", 8192, "llama3.2:13b-q4_K_M-8k", false, false)
+            ],
+            vm.TargetsStep.BuildPlan());
+
+        // Alias OFF: the context is NOT required and the tuple's context + alias are null —
+        // AND the mmap flag is DROPPED with them (the server-400 guard: useMmap requires an
+        // alias context, even when the toggle itself is ON).
         vm.TargetsStep.CreateAlias = false;
         alpha.Context = string.Empty;
         Assert.True(vm.TargetsStep.IsValid);
         Assert.Equal(
             [
-                ("Alpha", "llama3.2:13b-q8_0", (int?)null, null, false),
-                ("Beta", "llama3.2:13b-q4_K_M", (int?)null, null, false)
+                ("Alpha", "llama3.2:13b-q8_0", (int?)null, null, false, false),
+                ("Beta", "llama3.2:13b-q4_K_M", (int?)null, null, false, false)
             ],
             vm.TargetsStep.BuildPlan());
 
@@ -917,6 +967,163 @@ public sealed class InstallModelWizardViewModelTests
         vm.TargetsStep.CreateAlias = true;
         Assert.True(alpha.ComputedAlias is null); // valid ref, but no context
         Assert.False(vm.TargetsStep.IsValid);
+
+        await vm.DisposeAsync();
+    }
+
+    // ------------------------------------------------------------------
+    //  Task #185 — SSD engram offloading: the per-row UseMmap signal
+    // ------------------------------------------------------------------
+
+    [Fact]
+    public async Task AssistedMode_TargetRow_SeededUseMmap_IsForwardedToThePull()
+    {
+        // Task #185: the winning benchmark row's mmap latch seeds the per-row "SSD mmap"
+        // toggle (assisted mode); the flag rides the pull ONLY for that row; and the user
+        // may uncheck it before installing (the suggestion never locks).
+        static FakeRouterApiClient MakeBenchmarkedFake() => new FakeRouterApiClient
+        {
+            FleetResponse = new RouterFleetResponse([Target("Alpha", "Online"), Target("Beta", "Online")]),
+            BenchmarkResults = new RouterBenchmarkResultsResponse(
+            [
+                new BenchmarkTargetResult("Alpha", BenchmarkRunStatus.Succeeded, null, null,
+                [
+                    new BenchmarkContextResult(Model, UsageRole.AgenticChat, 32768, 512, 21_000_000_000L, 24.3, 900.0, true, null, true)
+                ]),
+                new BenchmarkTargetResult("Beta", BenchmarkRunStatus.Succeeded, null, null, [])
+            ]),
+            // Fleet catalog: Alpha capable (ceiling 49152 — below the benchmark win), Beta
+            // NOT capable with a veto reason (no mmap evidence there).
+            ModelDetailResponse = new RouterModelDetailResponse(
+                Model, "Dense", 8_000_000_000L, 8192, 32768,
+                [
+                    new RouterModelTargetCompatibility("Alpha", true, 49152, false, 0, null),
+                    new RouterModelTargetCompatibility("Beta", false, 0, false, 0, "insufficient VRAM for llama3.2")
+                ])
+        };
+
+        // PHASE 1: the seeded toggle (Alpha) + the veto row (Beta, no evidence) ride the
+        // pulls as true / null — and the alias NAME is identical with the flag on.
+        var fake = MakeBenchmarkedFake();
+        var vm = new InstallModelWizardViewModel(() => fake);
+        vm.ModelStep.Assisted = true;
+        vm.ModelStep.ModelReference = Model;
+        vm.NextCommand.Execute(null);
+        await OpenAtStepAsync(vm, vm.TargetsStep, 1);
+
+        var alpha = vm.TargetsStep.Rows[0]!;
+        var beta = vm.TargetsStep.Rows[1]!;
+        Assert.True(alpha.UseMmap); // seeded from the winning mmap benchmark row
+        Assert.False(beta.UseMmap); // veto provenance: no mmap evidence
+        Assert.Equal("llama3.2:13b-q4_K_M-32k", alpha.ComputedAlias); // the name is flag-independent
+        Assert.Equal("llama3.2:13b-q4_K_M-32k", alpha.AliasHint);
+
+        // Beta has no suggested context — set one manually so the gate passes.
+        beta.Context = "4096";
+        vm.TargetsStep.RefreshGate();
+        Assert.True(vm.TargetsStep.IsValid);
+
+        vm.NextCommand.Execute(null);
+        await WaitUntilAsync(() => vm.ReviewStep.Rows.Count == 2);
+        Assert.True(vm.ReviewStep.Rows[0]!.UseMmap); // the plan carries the flag
+        Assert.False(vm.ReviewStep.Rows[1]!.UseMmap);
+
+        await vm.ReviewStep.InstallCommand.ExecuteAsync(null);
+
+        Assert.Equal(
+            [
+                (Model, "Alpha", 32768, (bool?)true),
+                (Model, "Beta", 4096, (bool?)null)
+            ],
+            fake.PullCalls);
+        Assert.Equal("Succeeded", vm.ReviewStep.RunResultText);
+        await vm.DisposeAsync();
+
+        // PHASE 2 (fresh wizard — a step re-entry re-seeds the rows from the wire): the
+        // user UNCHECKS the toggle before confirming → the flag is dropped (null on the
+        // wire; the suggestion never locks).
+        var fake2 = MakeBenchmarkedFake();
+        var vm2 = new InstallModelWizardViewModel(() => fake2);
+        vm2.ModelStep.Assisted = true;
+        vm2.ModelStep.ModelReference = Model;
+        vm2.NextCommand.Execute(null);
+        await OpenAtStepAsync(vm2, vm2.TargetsStep, 1);
+
+        var alpha2 = vm2.TargetsStep.Rows[0]!;
+        Assert.True(alpha2.UseMmap);
+        alpha2.UseMmap = false; // user override
+        vm2.TargetsStep.Rows[1]!.Context = "4096";
+        vm2.TargetsStep.RefreshGate();
+
+        vm2.NextCommand.Execute(null);
+        await WaitUntilAsync(() => vm2.ReviewStep.Rows.Count == 2);
+        await vm2.ReviewStep.InstallCommand.ExecuteAsync(null);
+
+        Assert.Equal(
+            [
+                (Model, "Alpha", 32768, (bool?)null),
+                (Model, "Beta", 4096, (bool?)null)
+            ],
+            fake2.PullCalls);
+        await vm2.DisposeAsync();
+    }
+
+    [Fact]
+    public async Task ManualMode_UseMmapToggle_ForwardedWithAliasOn_DroppedWithAliasOff()
+    {
+        // Task #185 (manual mode): the toggle defaults OFF and is fully user-driven; with
+        // the alias ON it rides the plan + the pull request, and with the alias OFF the
+        // flag is DROPPED even while the toggle is ON (the server-400 guard: useMmap
+        // requires an alias context).
+        var fake = MakeFake();
+        var vm = new InstallModelWizardViewModel(() => fake);
+
+        vm.ModelStep.ModelReference = Model;
+        vm.NextCommand.Execute(null);
+        await OpenAtStepAsync(vm, vm.TargetsStep, 1);
+
+        var alpha = vm.TargetsStep.Rows[0]!;
+        alpha.Selected = true;
+        alpha.Context = "8192";
+        Assert.False(alpha.UseMmap); // manual mode: the toggle defaults OFF
+        alpha.UseMmap = true;
+        Assert.Equal("llama3.2:13b-q4_K_M-8k", alpha.ComputedAlias); // the name is flag-independent
+
+        var plan = vm.TargetsStep.BuildPlan();
+        Assert.True(plan[0].UseMmap); // alias ON + valid context → the flag rides the plan
+
+        vm.NextCommand.Execute(null);
+        await WaitUntilAsync(() => vm.ReviewStep.Rows.Count == 1);
+        Assert.True(vm.ReviewStep.Rows[0]!.UseMmap);
+
+        await vm.ReviewStep.InstallCommand.ExecuteAsync(null);
+
+        Assert.Equal([(Model, "Alpha", 8192, (bool?)true)], fake.PullCalls);
+
+        // Alias OFF: the context (and with it the flag) is dropped — the plan never pairs
+        // useMmap with a null context (BuildPlan gate; the review step re-gates).
+        vm.BackCommand.Execute(null);
+        await OpenAtStepAsync(vm, vm.TargetsStep, 1);
+        vm.TargetsStep.CreateAlias = false;
+        var alpha2 = vm.TargetsStep.Rows[0]!; // re-entry rebuilt the rows
+        alpha2.Selected = true;
+        alpha2.UseMmap = true; // the toggle stays ON — the alias-OFF gate must still drop it
+
+        var plan2 = vm.TargetsStep.BuildPlan();
+        Assert.Null(plan2[0].Context);
+        Assert.False(plan2[0].UseMmap);
+
+        // The row count stays 1 across the re-run — wait for the REBUILT review row
+        // (instance identity), not just the count.
+        var staleReviewRow = vm.ReviewStep.Rows[0]!;
+        vm.NextCommand.Execute(null);
+        await WaitUntilAsync(() =>
+            vm.ReviewStep.Rows.Count == 1 && !ReferenceEquals(vm.ReviewStep.Rows[0], staleReviewRow));
+        Assert.False(vm.ReviewStep.Rows[0]!.UseMmap);
+
+        await vm.ReviewStep.InstallCommand.ExecuteAsync(null);
+
+        Assert.Equal([(Model, "Alpha", 8192, (bool?)true), (Model, "Alpha", (int?)null, (bool?)null)], fake.PullCalls);
 
         await vm.DisposeAsync();
     }

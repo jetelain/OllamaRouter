@@ -6,9 +6,13 @@ namespace OllamaRouter.App.ViewModels.InstallModelWizard;
 /// <summary>
 /// One per-target context suggestion of the benchmark-assisted install mode (task #125):
 /// the suggested <see cref="Context"/> (null = no data — the user must set the context
-/// manually) and the human-readable <see cref="Provenance"/> line shown under the input.
+/// manually), the human-readable <see cref="Provenance"/> line shown under the input and
+/// <see cref="UseMmap"/> (task #185, SSD engram offloading): true when the WINNING
+/// (largest viable) benchmark row was measured with mmap-offloaded weights — the seed of
+/// the per-row "SSD mmap" toggle. The catalog-ceiling / veto / no-data branches carry no
+/// mmap evidence and keep the default false.
 /// </summary>
-public sealed record ContextSuggestion(int? Context, string Provenance);
+public sealed record ContextSuggestion(int? Context, string Provenance, bool UseMmap = false);
 
 /// <summary>
 /// One quant/tag suggestion of the install wizard (task #125): the suggested registry tag
@@ -52,7 +56,8 @@ public static class InstallAssistSuggester
         {
             return new ContextSuggestion(
                 best.NumCtx,
-                $"{best.NumCtx} tok — benchmark: viable @ {best.DecodeTokensPerSecond:0.0} t/s");
+                $"{best.NumCtx} tok — benchmark: viable @ {best.DecodeTokensPerSecond:0.0} t/s",
+                best.UseMmap);
         }
 
         if (catalogCapable && catalogCeiling is { } ceiling and > 0)
@@ -93,16 +98,19 @@ public static class InstallAssistSuggester
 
     /// <summary>
     /// The pull plan of the wizard: one entry per selected target with its (PER-TARGET)
-    /// model reference, its effective context (null = alias OFF) and its precomputed
+    /// model reference, its effective context (null = alias OFF), its precomputed
     /// context alias (null when the alias is OFF or the context is missing/invalid — the
-    /// server would then 400, but the wizard gate prevents reaching that state).
+    /// server would then 400, but the wizard gate prevents reaching that state) and —
+    /// task #185 — its <see cref="UseMmap"/> flag (the "SSD mmap" toggle, forwarded to
+    /// <c>PullModelAsync</c> ONLY when the context is set: the server answers 400 for
+    /// <c>useMmap: true</c> without an alias context).
     /// </summary>
-    public static (string Target, string Model, int? Context, string? Alias, bool Present) PlanTarget(
-        string target, string modelReference, int? context, bool present)
+    public static (string Target, string Model, int? Context, string? Alias, bool Present, bool UseMmap) PlanTarget(
+        string target, string modelReference, int? context, bool present, bool useMmap = false)
     {
-        var alias = context is { } ctx && ModelPullNaming.TryComputeAliasName(modelReference, ctx, out var computed)
+        var alias = context is { } ctx && ModelPullNaming.TryComputeAliasName(modelReference, ctx, out var computed, useMmap)
             ? computed
             : null;
-        return (target, modelReference, context, alias, present);
+        return (target, modelReference, context, alias, present, useMmap);
     }
 }

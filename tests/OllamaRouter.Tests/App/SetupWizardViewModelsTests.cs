@@ -3265,8 +3265,15 @@ public sealed class SetupWizardViewModelsTests
                 "llama3:8b", [UsageRole.BasicModel], "q4", "Dense",
                 8_000_000_000, null, 8_192, BenchmarkCandidateFit.Assumed, 8_192)])]);
 
-    private static RouterBenchmarkCandidateModel CandidateModel(string name, BenchmarkCandidateFit fit) =>
-        new(name, [UsageRole.BasicModel], "q4", "Dense", 8_000_000_000, null, 8_192, fit, 8_192);
+    /// <summary>
+    /// Task #185: the candidate helper grew the trailing <paramref name="maxFitsContext"/> /
+    /// <paramref name="requiresMmap"/> optionals (the wire fields of the fit verdict) — every
+    /// existing call site keeps compiling with the legacy 8192 / false defaults.
+    /// </summary>
+    private static RouterBenchmarkCandidateModel CandidateModel(
+        string name, BenchmarkCandidateFit fit, int maxFitsContext = 8192, bool requiresMmap = false) =>
+        new(name, [UsageRole.BasicModel], "q4", "Dense", 8_000_000_000, null, 8_192, fit, maxFitsContext,
+            RequiresMmap: requiresMmap);
 
     private static WizardBenchmarkStepViewModel BuildBenchmark(
         Mock<IOllamaRouterApiClient> mock,
@@ -3274,8 +3281,12 @@ public sealed class SetupWizardViewModelsTests
         Func<TimeSpan, CancellationToken, Task> delay) =>
         new(() => mock.Object, tick, delay);
 
-    private static BenchmarkContextResult Ctx(string model, UsageRole role, int ctx, double tps, bool viable, string? reason = null) =>
-        new(model, role, ctx, 100, 1_000_000_000, tps, 500.0, viable, reason);
+    /// <summary>Task #185: the trailing <paramref name="useMmap"/> optional mirrors the wire
+    /// <c>BenchmarkContextResult.UseMmap</c> (the per-rung mmap latch) — existing call sites
+    /// keep the legacy false default.</summary>
+    private static BenchmarkContextResult Ctx(
+        string model, UsageRole role, int ctx, double tps, bool viable, string? reason = null, bool useMmap = false) =>
+        new(model, role, ctx, 100, 1_000_000_000, tps, 500.0, viable, reason, useMmap);
 
     [Fact]
     public async Task Step3_Run_AllSelected_SendsNullRequest()
@@ -3499,6 +3510,89 @@ public sealed class SetupWizardViewModelsTests
         Assert.True(unified.Models.Single(m => m.Model == "llama3:8b").IsSelected);   // Fits
         Assert.True(remote.Models.Single(m => m.Model == "qwen3.8:27b").IsSelected);  // Assumed
         Assert.True(vm.RunBenchmarksCommand.CanExecute(null));
+        await vm.DisposeAsync();
+    }
+
+    // ==================================================================
+    //  Task #185: SSD engram offloading — the UseMmap display signals
+    // ==================================================================
+
+    [Fact]
+    public async Task Step4_CandidateRow_RequiresMmap_FitTextAnnotatesTheSsdMmapVerdict()
+    {
+        // Task #185 (D1): a Fits candidate whose fit verdict relies on mmap-offloaded
+        // weights renders "ctx ≤ {MaxFitsContext} (SSD mmap)"; the flag is INERT for the
+        // Pruned / Assumed verdict strings (byte-identical legacy text).
+        var mock = MockClient();
+        mock.Setup(c => c.GetBenchmarkCandidatesAsync(It.IsAny<CancellationToken>())).ReturnsAsync(
+            new RouterBenchmarkCandidatesResponse(
+            [
+                new RouterBenchmarkCandidateTarget("Local", null,
+                [
+                    CandidateModel("mmap-fit", BenchmarkCandidateFit.Fits, requiresMmap: true),
+                    CandidateModel("plain-fit", BenchmarkCandidateFit.Fits),
+                    CandidateModel("pruned-mmap", BenchmarkCandidateFit.Pruned, maxFitsContext: 0, requiresMmap: true),
+                    CandidateModel("assumed-mmap", BenchmarkCandidateFit.Assumed, requiresMmap: true),
+                ]),
+            ]));
+        WizardBenchmarkStepViewModel vm = null!;
+        vm = BuildBenchmark(mock, ct => vm.RefreshAsync(ct), GatedDelay);
+
+        await vm.OnStepEnteredAsync();
+        await WaitUntilAsync(() => vm.CandidateGroups.Count > 0 && vm.CandidateGroups[0].Models.Count == 4, "all candidate rows");
+
+        var rows = vm.CandidateGroups[0].Models;
+        Assert.Equal("ctx ≤ 8192 (SSD mmap)", rows.Single(m => m.Model == "mmap-fit").FitText);
+        Assert.True(rows.Single(m => m.Model == "mmap-fit").RequiresMmap);
+        Assert.Equal("ctx ≤ 8192", rows.Single(m => m.Model == "plain-fit").FitText); // byte-identical legacy
+        Assert.False(rows.Single(m => m.Model == "plain-fit").RequiresMmap);
+        Assert.Equal("won't fit this node", rows.Single(m => m.Model == "pruned-mmap").FitText); // flag inert
+        Assert.Equal("no profile (assumed)", rows.Single(m => m.Model == "assumed-mmap").FitText); // flag inert
+
+        // The suffixed Fits string still resolves to the GREEN Fits brush through the
+        // converter (its StartsWith("ctx") branch — no converter/view change needed).
+        var culture = CultureInfo.InvariantCulture;
+        var suffixed = Assert.IsAssignableFrom<Avalonia.Media.ISolidColorBrush>(
+            FitTextToBrushConverter.Instance.Convert("ctx ≤ 8192 (SSD mmap)", typeof(object), null, culture));
+        var legacy = Assert.IsAssignableFrom<Avalonia.Media.ISolidColorBrush>(
+            FitTextToBrushConverter.Instance.Convert("ctx ≤ 8192", typeof(object), null, culture));
+        Assert.Equal(legacy.Color, suffixed.Color);
+        Assert.Equal(Avalonia.Media.Color.Parse("#10B981"), suffixed.Color);
+        await vm.DisposeAsync();
+    }
+
+    [Fact]
+    public async Task Step4_ResultRow_UseMmap_ContextTextCarriesTheMmapBadge()
+    {
+        // Task #185 (D2): a measured rung that ran with mmap-offloaded weights renders the
+        // " (mmap)" badge on ContextText (the BenchmarkProgressText convention); the
+        // throughput text stays byte-identical. Non-mmap rows keep the legacy strings.
+        var mock = MockClient();
+        var now = DateTimeOffset.UtcNow;
+        mock.Setup(c => c.GetBenchmarkResultsAsync(It.IsAny<CancellationToken>())).ReturnsAsync(
+            new RouterBenchmarkResultsResponse(
+            [
+                new BenchmarkTargetResult("Local", BenchmarkRunStatus.Succeeded, now, now,
+                [
+                    Ctx("llama3:8b", UsageRole.BasicModel, 8192, 25.0, true, useMmap: true),
+                    Ctx("llama3:8b", UsageRole.BasicModel, 4096, 30.0, true),
+                ]),
+            ]));
+        WizardBenchmarkStepViewModel vm = null!;
+        vm = BuildBenchmark(mock, ct => vm.RefreshAsync(ct), GatedDelay);
+
+        await vm.OnStepEnteredAsync();
+        await WaitUntilAsync(() => vm.ResultRows.Count == 2, "both result rows");
+
+        var mmapRow = vm.ResultRows.Single(r => r.NumCtx == 8192);
+        Assert.True(mmapRow.UseMmap);
+        Assert.Equal("ctx 8192 (mmap)", mmapRow.ContextText);
+        Assert.Equal("25.0 t/s", mmapRow.ThroughputText); // unchanged
+
+        var legacyRow = vm.ResultRows.Single(r => r.NumCtx == 4096);
+        Assert.False(legacyRow.UseMmap);
+        Assert.Equal("ctx 4096", legacyRow.ContextText); // byte-identical legacy
+        Assert.Equal("30.0 t/s", legacyRow.ThroughputText);
         await vm.DisposeAsync();
     }
 
@@ -4295,6 +4389,100 @@ public sealed class SetupWizardViewModelsTests
         Assert.Contains("alias creation failed on 1 target(s): Desktop: boom", vm.Message);
         Assert.Contains("applied ceilings (Local → 4096)", vm.Message);
         Assert.NotEmpty(vm.AppliedTargets);
+        await vm.DisposeAsync();
+    }
+
+    [Fact]
+    public async Task Step5_NodeRow_UseMmap_NodeLineAnnotatesTheSsdMmapNode()
+    {
+        // Task #185 (D3): a node whose role profile carries UseMmap renders the
+        // " [SSD mmap]" suffix on its NodeLine; non-mmap nodes keep the byte-identical
+        // legacy line. Loaded via the read-only refresh path (no alias run).
+        var moe = "jetelain/Flint:q4";
+        var roles = new Dictionary<string, RoleRecommendation>
+        {
+            ["junior_developer"] = new RoleRecommendation(
+                "junior_developer", moe, 262_144, "junior developer",
+                [
+                    new NodeRoleProfile("Desktop", 262_144, 131_072, 42.0, 98_304, "jetelain/Flint:q4-128k", UseMmap: true),
+                    new NodeRoleProfile("Aiserver", 262_144, 131_072, 38.0, 98_304, "jetelain/Flint:q4-128k")
+                ],
+                Alias: "jetelain/Flint:q4-128k", UseMmap: true),
+        };
+        var models = new Dictionary<string, ModelNodeProfile>
+        {
+            [moe] = new ModelNodeProfile(
+                moe, "MoE", 262_144, "UD-Q4_K_XL",
+                [
+                    new NodeRoleProfile("Desktop", 262_144, 131_072, 42.0, 98_304, "jetelain/Flint:q4-128k", UseMmap: true),
+                    new NodeRoleProfile("Aiserver", 262_144, 131_072, 38.0, 98_304, "jetelain/Flint:q4-128k")
+                ]),
+        };
+        var fake = new FakeRouterApiClient
+        {
+            Recommendations = new FleetRecommendations(DateTimeOffset.UtcNow, roles, models)
+        };
+        var vm = new WizardRecommendationsStepViewModel(() => fake);
+        await vm.RefreshAsync();
+
+        var junior = vm.RoleRows.Single(r => r.Role == "junior_developer");
+        var mmapNode = junior.Nodes.Single(n => n.Target == "Desktop");
+        Assert.True(mmapNode.UseMmap);
+        Assert.Equal("Desktop: jetelain/Flint:q4-128k 262144 ctx @ 42.0 t/s [SSD mmap]", mmapNode.NodeLine);
+
+        var legacyNode = junior.Nodes.Single(n => n.Target == "Aiserver");
+        Assert.False(legacyNode.UseMmap);
+        Assert.Equal("Aiserver: jetelain/Flint:q4-128k 262144 ctx @ 38.0 t/s", legacyNode.NodeLine); // byte-identical legacy
+        await vm.DisposeAsync();
+    }
+
+    [Fact]
+    public async Task Step5_CreateAliasesForMatrix_PassesUseMmapTrueOnlyForMmapNodes()
+    {
+        // Task #185 (D4): the alias run pins use_mmap ONLY on the (model, target) pairs
+        // whose node profile carries UseMmap — every other pair sends null (the request
+        // DTO omits the flag: wire shape byte-identical to the legacy run).
+        var moe = "jetelain/Flint:q4";
+        var roles = new Dictionary<string, RoleRecommendation>
+        {
+            ["junior_developer"] = new RoleRecommendation(
+                "junior_developer", moe, 262_144, "junior developer",
+                [
+                    new NodeRoleProfile("Desktop", 262_144, 131_072, 42.0, 98_304, "jetelain/Flint:q4-128k", UseMmap: true),
+                    new NodeRoleProfile("Aiserver", 262_144, 131_072, 38.0, 98_304, "jetelain/Flint:q4-128k")
+                ],
+                Alias: "jetelain/Flint:q4-128k", UseMmap: true),
+        };
+        var models = new Dictionary<string, ModelNodeProfile>
+        {
+            [moe] = new ModelNodeProfile(
+                moe, "MoE", 262_144, "UD-Q4_K_XL",
+                [
+                    new NodeRoleProfile("Desktop", 262_144, 131_072, 42.0, 98_304, "jetelain/Flint:q4-128k", UseMmap: true),
+                    new NodeRoleProfile("Aiserver", 262_144, 131_072, 38.0, 98_304, "jetelain/Flint:q4-128k")
+                ]),
+        };
+        var fake = new FakeRouterApiClient
+        {
+            GenerateResponse = new RouterRecommendationsGeneratedResponse(
+                true, DateTimeOffset.UtcNow, 1, 1, ["Desktop", "Aiserver"],
+                new FleetRecommendations(DateTimeOffset.UtcNow, roles, models))
+        };
+        var vm = new WizardRecommendationsStepViewModel(() => fake);
+        await vm.GenerateAndApplyCommand.ExecuteAsync(CancellationToken.None);
+
+        // Exactly one pull per (model, target): the mmap node pins useMmap true, the
+        // non-mmap node sends null (both use the BASELINE context 131 072).
+        Assert.Equal(
+            [
+                (moe, "Desktop", 131_072, (bool?)true),
+                (moe, "Aiserver", 131_072, (bool?)null)
+            ],
+            fake.PullCalls.Select(c => (c.Model, c.Target, c.AliasContext, c.UseMmap)).ToList());
+
+        // Both pairs succeeded (the flag does not change the pull outcome).
+        var junior = vm.RoleRows.Single(r => r.Role == "junior_developer");
+        Assert.All(junior.Nodes, n => Assert.Contains("created", n.StatusText));
         await vm.DisposeAsync();
     }
 

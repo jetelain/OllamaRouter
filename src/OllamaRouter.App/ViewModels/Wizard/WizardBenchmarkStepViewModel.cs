@@ -34,7 +34,8 @@ public sealed partial class BenchmarkCandidateRow : ObservableObject
         string fitText,
         Action selectionChanged,
         bool isSelected = true,
-        bool isPruned = false)
+        bool isPruned = false,
+        bool requiresMmap = false)
     {
         Target = target ?? throw new ArgumentNullException(nameof(target));
         Model = model ?? throw new ArgumentNullException(nameof(model));
@@ -44,6 +45,7 @@ public sealed partial class BenchmarkCandidateRow : ObservableObject
         _selectionChanged = selectionChanged ?? throw new ArgumentNullException(nameof(selectionChanged));
         _isSelected = isSelected;
         IsPruned = isPruned;
+        RequiresMmap = requiresMmap;
     }
 
     /// <summary>The target (group) this candidate is tested on.</summary>
@@ -54,6 +56,14 @@ public sealed partial class BenchmarkCandidateRow : ObservableObject
 
     /// <summary>Whether pre-flight sizing marked this candidate as pruned (does not fit).</summary>
     public bool IsPruned { get; }
+
+    /// <summary>
+    /// Whether the candidate's fit verdict relies on SSD mmap weight offloading (task #185 —
+    /// the wire <c>requiresMmap</c> of the candidate plan: the rung at <c>MaxFitsContext</c>
+    /// only fits with mmap-offloaded weights). Display annotation only — the fit text carries
+    /// the <c>" (SSD mmap)"</c> badge; the flag is otherwise inert for non-Fits verdicts.
+    /// </summary>
+    public bool RequiresMmap { get; }
 
     /// <summary>
     /// The class/offload/size annotation (task #169, display only):
@@ -72,9 +82,10 @@ public sealed partial class BenchmarkCandidateRow : ObservableObject
 
     /// <summary>
     /// The pre-flight fit verdict (display only): "ctx ≤ N" (Fits — the largest ladder
-    /// context that fits this node), "won't fit this node" (Pruned — the run records
-    /// sizing-pruned rows and never pulls the model) or "no profile (assumed)" (Assumed —
-    /// fail-open, the benchmark proceeds and an OOM is the empirical safety net).
+    /// context that fits this node; "ctx ≤ N (SSD mmap)" when <see cref="RequiresMmap"/> —
+    /// task #185), "won't fit this node" (Pruned — the run records sizing-pruned rows and
+    /// never pulls the model) or "no profile (assumed)" (Assumed — fail-open, the benchmark
+    /// proceeds and an OOM is the empirical safety net).
     /// </summary>
     public string FitText { get; }
 
@@ -180,8 +191,17 @@ public sealed class BenchmarkResultRow
     public bool Viable { get; init; }
     public string? Reason { get; init; }
 
+    /// <summary>
+    /// Task #185 (SSD engram offloading): whether this rung was measured with the weights
+    /// mmap-offloaded to SSD (<see cref="BenchmarkContextResult.UseMmap"/>). Rendered as the
+    /// <c>" (mmap)"</c> badge on <see cref="ContextText"/> (the
+    /// <c>BenchmarkProgressText.BenchmarkingMessage</c> convention) — the throughput text
+    /// stays byte-identical.
+    /// </summary>
+    public bool UseMmap { get; init; }
+
     public string ThroughputText => $"{DecodeTokensPerSecond:0.0} t/s";
-    public string ContextText => $"ctx {NumCtx}";
+    public string ContextText => $"ctx {NumCtx}{(UseMmap ? " (mmap)" : string.Empty)}";
 }
 
 /// <summary>
@@ -713,12 +733,13 @@ public sealed partial class WizardBenchmarkStepViewModel : ObservableObject, IWi
                     candidate.Model,
                     ClassTextOf(candidate),
                     RolesTextOf(candidate.Roles),
-                    FitTextOf(candidate.Fit, candidate.MaxFitsContext),
+                    FitTextOf(candidate.Fit, candidate.MaxFitsContext, candidate.RequiresMmap),
                     NotifyRunCanExecute,
                     // Task #169 (D3): pre-flight Pruned candidates start UNCHECKED (no
                     // pre-checked 70+ GB model on an 8 GB node) but stay fully toggleable.
                     isSelected: candidate.Fit != BenchmarkCandidateFit.Pruned,
-                    isPruned: candidate.Fit == BenchmarkCandidateFit.Pruned));
+                    isPruned: candidate.Fit == BenchmarkCandidateFit.Pruned,
+                    requiresMmap: candidate.RequiresMmap));
             }
 
             groups.Add(new BenchmarkCandidateGroupRow
@@ -756,9 +777,16 @@ public sealed partial class WizardBenchmarkStepViewModel : ObservableObject, IWi
         });
     }
 
-    private static string FitTextOf(BenchmarkCandidateFit fit, int maxFitsContext) => fit switch
+    /// <summary>
+    /// The fit verdict text of one candidate (task #185): the Fits branch renders
+    /// "ctx ≤ {maxFitsContext}" plus the " (SSD mmap)" badge when <paramref name="requiresMmap"/>
+    /// (the wire <c>requiresMmap</c>: the rung at the context only fits with mmap-offloaded
+    /// weights). The Pruned / Assumed strings are BYTE-IDENTICAL regardless of the flag
+    /// (a pruned rung has no context to annotate; the flag is inert for them).
+    /// </summary>
+    private static string FitTextOf(BenchmarkCandidateFit fit, int maxFitsContext, bool requiresMmap = false) => fit switch
     {
-        BenchmarkCandidateFit.Fits => $"ctx ≤ {maxFitsContext}",
+        BenchmarkCandidateFit.Fits => $"ctx ≤ {maxFitsContext}{(requiresMmap ? " (SSD mmap)" : string.Empty)}",
         BenchmarkCandidateFit.Pruned => "won't fit this node",
         _ => "no profile (assumed)"
     };
@@ -833,6 +861,8 @@ public sealed partial class WizardBenchmarkStepViewModel : ObservableObject, IWi
                     DecodeTokensPerSecond = result.DecodeTokensPerSecond,
                     Viable = result.DecodeTokensPerSecond >= MinViableTokensPerSecond,
                     Reason = result.Reason,
+                    // Task #185: the per-rung mmap latch rides the ContextText badge.
+                    UseMmap = result.UseMmap,
                 });
             }
         }

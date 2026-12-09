@@ -29,7 +29,8 @@ public sealed partial class RecommendationNodeRow : ObservableObject
         int contextCeiling,
         double tokensPerSecond,
         int? vramMib,
-        string? alias)
+        string? alias,
+        bool useMmap = false)
     {
         Model = model;
         Target = target;
@@ -37,6 +38,7 @@ public sealed partial class RecommendationNodeRow : ObservableObject
         TokensPerSecond = tokensPerSecond;
         VramMib = vramMib;
         Alias = alias;
+        UseMmap = useMmap;
     }
 
     /// <summary>The role's winning NATIVE model (never an alias). The constructor (the only
@@ -52,6 +54,14 @@ public sealed partial class RecommendationNodeRow : ObservableObject
     public double TokensPerSecond { get; init; }
 
     public int? VramMib { get; init; }
+
+    /// <summary>
+    /// Task #185 (SSD engram offloading): whether this node supplies the role with
+    /// mmap-offloaded weights (<see cref="NodeRoleProfile.UseMmap"/> — the ceiling benchmark
+    /// row's <c>use_mmap</c> latch). Rendered as the <c>" [SSD mmap]"</c> suffix on
+    /// <see cref="NodeLine"/>.
+    /// </summary>
+    public bool UseMmap { get; init; }
 
     /// <summary>The context-sized alias: seeded with the engine/wire-computed name at
     /// rebuild, replaced by the ACTUAL created alias reported by the pull result on success.</summary>
@@ -75,8 +85,9 @@ public sealed partial class RecommendationNodeRow : ObservableObject
     [ObservableProperty]
     private bool _isErrorState;
 
-    /// <summary>The node summary line (target, alias, ceiling, throughput).</summary>
-    public string NodeLine => $"{Target}: {Alias ?? "\u2014"} {ContextCeiling} ctx @ {TokensPerSecond:0.0} t/s";
+    /// <summary>The node summary line (target, alias, ceiling, throughput; " [SSD mmap]"
+    /// suffix when <see cref="UseMmap"/> — task #185).</summary>
+    public string NodeLine => $"{Target}: {Alias ?? "\u2014"} {ContextCeiling} ctx @ {TokensPerSecond:0.0} t/s{(UseMmap ? " [SSD mmap]" : string.Empty)}";
 
     /// <summary>Whether a status line is present (the right-hand status TextBlock gate).</summary>
     public bool HasStatus => StatusText.Length > 0;
@@ -653,7 +664,8 @@ public sealed partial class WizardRecommendationsStepViewModel : ObservableObjec
                     Benchmarked = true,
                     Alias = rec.Alias,
                     Nodes = rec.Nodes.Select(n => new RecommendationNodeRow(
-                            rec.Model, n.Target, n.ContextCeiling, n.TokensPerSecond, n.VramMB, n.Alias))
+                            rec.Model, n.Target, n.ContextCeiling, n.TokensPerSecond, n.VramMB, n.Alias,
+                            useMmap: n.UseMmap))
                         .ToList(),
                 });
             }
@@ -694,10 +706,14 @@ public sealed partial class WizardRecommendationsStepViewModel : ObservableObjec
     /// ContextCeiling</c> — the shared <c>ModelPullService</c> skips the daemon pull when the
     /// native model is ALREADY present (the Step 4 models were pulled there) and idempotently
     /// creates (or adopts) the <c>{name}:{tag}-{ctx}k</c> alias with
-    /// <c>parameters.num_ctx = context</c>. One failing pair does NOT stop the rest (the
-    /// Install Model Wizard contract); the wizard-wide <c>IsAnyStepBusy</c> nav lock gates the
-    /// run (no cancel button — consistent with the other Step 5 commands). Returns the
-    /// (created, failed) counts and the per-target failure lines
+    /// <c>parameters.num_ctx = context</c>. Task #185 (SSD engram offloading): pairs whose
+    /// <see cref="NodeRoleProfile.UseMmap"/> is set additionally pin
+    /// <c>useMmap: true</c> on the pull (the alias Modelfile gets
+    /// <c>parameters.use_mmap = true</c>); non-mmap pairs send <c>null</c> (the wire field
+    /// stays omitted — byte-identical legacy shape). One failing pair does NOT stop the rest
+    /// (the Install Model Wizard contract); the wizard-wide <c>IsAnyStepBusy</c> nav lock
+    /// gates the run (no cancel button — consistent with the other Step 5 commands). Returns
+    /// the (created, failed) counts and the per-target failure lines
     /// (<c>"{target}: {error}"</c>, run order).
     /// </summary>
     private async Task<(int Created, int Failed, List<string> Failures)> CreateAliasesForMatrixAsync(FleetRecommendations matrix)
@@ -705,13 +721,14 @@ public sealed partial class WizardRecommendationsStepViewModel : ObservableObjec
         // Plan: the engine guarantees unique (model, node) pairs within a model's list, so
         // no de-duplication is needed. The (model, target, context) triple is exactly what
         // the server-side POST /api/router/models/pull handler names the created alias from
-        // (ModelPullNaming), so the wire-reported name equals the created name.
-        var plan = new List<(string Model, string Target, int Context, string? Alias)>();
+        // (ModelPullNaming), so the wire-reported name equals the created name. The per-node
+        // UseMmap flag (task #185) rides along: mmap nodes pin use_mmap on the alias.
+        var plan = new List<(string Model, string Target, int Context, string? Alias, bool UseMmap)>();
         foreach (var profile in matrix.Models.Values)
         {
             foreach (var node in profile.Nodes)
             {
-                plan.Add((profile.Model, node.Target, node.BaselineContext ?? node.ContextCeiling, node.Alias));
+                plan.Add((profile.Model, node.Target, node.BaselineContext ?? node.ContextCeiling, node.Alias, node.UseMmap));
             }
         }
 
@@ -722,7 +739,7 @@ public sealed partial class WizardRecommendationsStepViewModel : ObservableObjec
         var created = 0;
         var failed = 0;
         var failures = new List<string>();
-        foreach (var (model, target, context, alias) in plan)
+        foreach (var (model, target, context, alias, useMmap) in plan)
         {
             // Every role that won this model renders its OWN row for the same (model, target)
             // (the engine shares one node list) — the run broadcasts the live state to all of
@@ -757,7 +774,11 @@ public sealed partial class WizardRecommendationsStepViewModel : ObservableObjec
 
             try
             {
-                var result = await client.PullModelAsync(model, target, context, progress, CancellationToken.None)
+                // Task #185: mmap nodes pin use_mmap = true on the alias Modelfile; every
+                // other pair sends null (the request DTO omits the flag — WhenWritingNull).
+                var result = await client.PullModelAsync(
+                    model, target, context, progress, CancellationToken.None,
+                    useMmap: useMmap ? true : null)
                     .ConfigureAwait(false);
                 if (result.Succeeded)
                 {

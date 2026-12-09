@@ -39,7 +39,8 @@ public sealed partial class InstallRunRowVm : ObservableObject
         string? alias,
         int? context,
         bool present,
-        string liveness)
+        string liveness,
+        bool useMmap = false)
     {
         Target = target;
         Model = model;
@@ -47,6 +48,7 @@ public sealed partial class InstallRunRowVm : ObservableObject
         Context = context;
         Present = present;
         Liveness = liveness;
+        UseMmap = useMmap;
         Summary = BuildSummary(model, alias, context, present, liveness);
     }
 
@@ -61,6 +63,15 @@ public sealed partial class InstallRunRowVm : ObservableObject
     public bool Present { get; }
 
     public string Liveness { get; }
+
+    /// <summary>
+    /// Task #185 (SSD engram offloading): whether this row's pull pins
+    /// <c>use_mmap = true</c> on the context alias (forwarded to
+    /// <c>PullModelAsync</c> ONLY together with a non-null context — the server answers 400
+    /// for useMmap without an alias context; <see cref="InstallTargetsStepViewModel.BuildPlan"/>
+    /// already guarantees the implication, the install loop re-gates defensively).
+    /// </summary>
+    public bool UseMmap { get; }
 
     /// <summary>The one-line review summary (model + alias + context + liveness + present).</summary>
     public string Summary { get; private set; }
@@ -335,7 +346,11 @@ public sealed partial class InstallReviewStepViewModel : ObservableObject, IWiza
             {
                 // ConfigureAwait(true) (default): the post-await continuations run back on
                 // the UI synchronization context (no-op in headless tests).
-                var result = await client.PullModelAsync(row.Model, row.Target, row.Context, progress, cts.Token);
+                // Task #185: the mmap flag rides ONLY a non-null context (defensive
+                // double gate — BuildPlan already implies context ⇒ flag).
+                var result = await client.PullModelAsync(
+                    row.Model, row.Target, row.Context, progress, cts.Token,
+                    useMmap: row.UseMmap && row.Context is not null ? true : null);
                 if (result.Succeeded)
                 {
                     row.SetSucceeded(result.Alias);
@@ -595,10 +610,10 @@ public sealed partial class InstallReviewStepViewModel : ObservableObject, IWiza
     private void BuildRows()
     {
         Rows.Clear();
-        foreach (var (target, model, context, alias, present) in _targets().BuildPlan())
+        foreach (var (target, model, context, alias, present, useMmap) in _targets().BuildPlan())
         {
-            Rows.Add(new InstallRunRowVm(target, model, alias, context, present, _targets().Rows
-                .FirstOrDefault(r => r.Name == target)?.Liveness ?? "unknown"));
+            Rows.Add(new InstallRunRowVm(target, model, alias, context, present,
+                _targets().Rows.FirstOrDefault(r => r.Name == target)?.Liveness ?? "unknown", useMmap));
         }
     }
 }

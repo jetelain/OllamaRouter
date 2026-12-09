@@ -1,6 +1,7 @@
 using Avalonia;
 using Avalonia.Controls;
 using Avalonia.Data;
+using Avalonia.Input;
 using Avalonia.Markup.Xaml.Templates;
 using OllamaRouter.App.Views.InstallModelWizard;
 
@@ -12,7 +13,9 @@ namespace OllamaRouter.Tests.App;
 /// the per-row RE-PROBE button (visible only via <c>ShowReprobe</c>, gated by
 /// <c>CanReprobe</c>, busy content via <c>ReprobeButtonContent</c>) right after the
 /// <c>HardwareText</c> line in the row's identity strip, so unprobed rows can trigger the
-/// daemon-side hardware probe manually. Structural assertions only —
+/// daemon-side hardware probe manually; and (task #185) the row's PULLABLE input strip
+/// carries the "SSD mmap" CheckBox bound to <c>UseMmap</c> (the SSD engram-offloading
+/// pull flag). Structural assertions only —
 /// <see cref="InstallTargetsStepView"/> is a <see cref="UserControl"/>, so construction needs
 /// no windowing platform (the <see cref="MonitorViewLayoutTests"/> precedent).
 /// </summary>
@@ -54,7 +57,27 @@ public sealed class InstallTargetsStepViewLayoutTests
         Assert.Equal(Array.IndexOf(children, hardwareText) + 1, Array.IndexOf(children, reProbe));
     }
 
-    private static StackPanel LoadIdentityStrip()
+    [Fact]
+    public void RowTemplate_InputStrip_ContainsSsdMmapCheckBoxBoundToUseMmap()
+    {
+        // Task #185 (D7): the per-row input strip (BOTH modes, Pullable-gated) carries a
+        // stock interactive CheckBox with the LITERAL "SSD mmap" content whose IsChecked
+        // binds to the row's UseMmap toggle (same convention as the row's Selected
+        // checkbox). Avalonia 12's binding expressions expose no Mode property — assert
+        // the path + literal content only.
+        var inputStrip = LoadInputStrip();
+
+        // The strip is the pullable-gated input row (QuantTag + Context TextBoxes).
+        Assert.NotNull(BindingOperations.GetBindingExpressionBase(inputStrip, InputElement.IsEnabledProperty));
+        Assert.Equal("Pullable", BindingPath(inputStrip, InputElement.IsEnabledProperty));
+
+        var checkBox = Assert.Single(inputStrip.Children.OfType<CheckBox>());
+        Assert.Equal("SSD mmap", checkBox.GetValue(ContentControl.ContentProperty));
+        Assert.NotNull(BindingOperations.GetBindingExpressionBase(checkBox, CheckBox.IsCheckedProperty));
+        Assert.Equal("UseMmap", BindingPath(checkBox, CheckBox.IsCheckedProperty));
+    }
+
+    private static StackPanel LoadRow()
     {
         var view = new InstallTargetsStepView();
         HeadlessThemeHelper.Apply(view);
@@ -66,11 +89,29 @@ public sealed class InstallTargetsStepViewLayoutTests
         var template = Assert.IsType<DataTemplate>(itemsControl.ItemTemplate);
         var built = template.Build(null);
 
-        var row = Assert.IsType<StackPanel>(Assert.IsType<Border>(built).Child);
+        return Assert.IsType<StackPanel>(Assert.IsType<Border>(built).Child);
+    }
+
+    private static StackPanel LoadIdentityStrip()
+    {
+        var row = LoadRow();
         // The identity strip is the row's first (horizontal, checkbox-leading) StackPanel.
         return row.Children.OfType<StackPanel>().Single(sp =>
             sp.Children.OfType<CheckBox>().Any() &&
             sp.Children.OfType<TextBlock>().Any(tb => BindingPath(tb, TextBlock.TextProperty) == "HardwareText"));
+    }
+
+    /// <summary>
+    /// Task #185: the row's PULLABLE input strip — the horizontal StackPanel gated by
+    /// <c>IsEnabled="{Binding Pullable}"</c> that carries the per-target QuantTag +
+    /// Context TextBox inputs (BOTH modes, task #131) and the "SSD mmap" toggle.
+    /// </summary>
+    private static StackPanel LoadInputStrip()
+    {
+        var row = LoadRow();
+        return row.Children.OfType<StackPanel>().Single(sp =>
+            sp.Children.OfType<TextBox>().Any(tb => BindingPath(tb, TextBox.TextProperty) == "QuantTag") &&
+            sp.Children.OfType<TextBox>().Any(tb => BindingPath(tb, TextBox.TextProperty) == "Context"));
     }
 
     /// <summary>

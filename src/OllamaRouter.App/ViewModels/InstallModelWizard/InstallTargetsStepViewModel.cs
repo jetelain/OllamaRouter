@@ -39,7 +39,8 @@ public sealed partial class InstallTargetRowVm : ObservableObject
         string? suggestionBadge = null,
         string? suggestionProvenance = null,
         string? benchmarkNote = null,
-        bool probeable = false)
+        bool probeable = false,
+        bool useMmap = false)
     {
         Name = name;
         Liveness = liveness;
@@ -53,6 +54,7 @@ public sealed partial class InstallTargetRowVm : ObservableObject
         _suggestionProvenance = suggestionProvenance;
         _benchmarkNote = benchmarkNote;
         _showReprobe = probeable;
+        _useMmap = useMmap;
 
         // The FULL step-0 reference, parsed ONCE (the step-0 gate guarantees validity — the
         // parse failure below is the impossible case): the tag prefill is the EXPLICIT tag
@@ -141,6 +143,19 @@ public sealed partial class InstallTargetRowVm : ObservableObject
     [ObservableProperty]
     private string? _benchmarkNote;
 
+    /// <summary>
+    /// Task #185 (SSD engram offloading): the per-row "SSD mmap" toggle — pins
+    /// <c>use_mmap = true</c> on this row's context alias when the alias is ON and the
+    /// context is set (the server answers 400 for useMmap without an alias context, so
+    /// <c>BuildPlan</c> gates the flag on a non-null context). Seeded from the assisted
+    /// suggestion (default OFF in manual mode); NEVER locked — the user may toggle it in
+    /// BOTH modes (the assistance never locks). The alias NAME is identical with the flag
+    /// on or off (maintainer decision: one plain <c>{name}:{tag}-{ctx}k</c> alias per
+    /// model+context — the flag only rides the pull request's Modelfile parameters).
+    /// </summary>
+    [ObservableProperty]
+    private bool _useMmap;
+
     /// <summary>Whether the row's context parses to >= 1 (the per-row gate while the alias is
     /// ON).</summary>
     public bool HasValidContext => int.TryParse(Context, out var value) && value >= 1;
@@ -196,10 +211,13 @@ public sealed partial class InstallTargetRowVm : ObservableObject
     }
 
     /// <summary>The computed per-target context alias from THIS row's own reference +
-    /// context (pure, independent of the alias switch; null while invalid/uncomputable).</summary>
+    /// context (pure, independent of the alias switch; null while invalid/uncomputable).
+    /// The name is IDENTICAL with or without <see cref="UseMmap"/> (the 4-argument
+    /// <c>TryComputeAliasName</c> overload accepts the flag for caller validation only —
+    /// task #185).</summary>
     public string? ComputedAlias =>
         HasValidModelRef && HasValidContext &&
-        ModelPullNaming.TryComputeAliasName(EffectiveModelRef, int.Parse(Context), out var alias)
+        ModelPullNaming.TryComputeAliasName(EffectiveModelRef, int.Parse(Context), out var alias, UseMmap)
             ? alias
             : null;
 
@@ -312,17 +330,22 @@ public sealed partial class InstallTargetsStepViewModel : ObservableObject, IWiz
 
     /// <summary>
     /// The install plan of the selected targets (fleet order): (target, per-target model
-    /// reference, context-or-null, alias-or-null, already-present) — the review step renders
-    /// it, the install loop executes it SEQUENTIALLY in this order (one pull per target with
-    /// THAT target's own reference + alias context).
+    /// reference, context-or-null, alias-or-null, already-present, use-mmap-flag) — the
+    /// review step renders it, the install loop executes it SEQUENTIALLY in this order (one
+    /// pull per target with THAT target's own reference + alias context). Task #185: the
+    /// UseMmap field is true ONLY when the row's context is set (alias ON + a valid
+    /// context) AND the row's "SSD mmap" toggle is ON — the server-400 guard (useMmap
+    /// requires an alias context) lives here so the review step can forward it verbatim.
     /// </summary>
-    public List<(string Target, string Model, int? Context, string? Alias, bool Present)> BuildPlan()
+    public List<(string Target, string Model, int? Context, string? Alias, bool Present, bool UseMmap)> BuildPlan()
     {
-        var plan = new List<(string, string, int?, string?, bool)>();
+        var plan = new List<(string, string, int?, string?, bool, bool)>();
         foreach (var row in Rows.Where(r => r.Pullable && r.Selected))
         {
             var context = CreateAlias ? row.EffectiveContext : null;
-            plan.Add(InstallAssistSuggester.PlanTarget(row.Name, row.EffectiveModelRef, context, row.Present));
+            // Task #185 (server-400 guard): the flag rides ONLY a non-null context.
+            var useMmap = context is not null && row.UseMmap;
+            plan.Add(InstallAssistSuggester.PlanTarget(row.Name, row.EffectiveModelRef, context, row.Present, useMmap));
         }
 
         return plan;
@@ -445,6 +468,7 @@ public sealed partial class InstallTargetsStepViewModel : ObservableObject, IWiz
                 string? badge = null;
                 string? provenance = null;
                 string? benchmarkNote = null;
+                var suggestionUseMmap = false;
                 var context = string.Empty;
                 if (assisted)
                 {
@@ -457,6 +481,9 @@ public sealed partial class InstallTargetsStepViewModel : ObservableObject, IWiz
                     badge = suggestion.Context is { } suggested ? $"Suggested: {suggested}" : null;
                     provenance = suggestion.Provenance;
                     context = suggestion.Context is { } prefilled ? prefilled.ToString() : string.Empty;
+                    // Task #185: the winning benchmark row's mmap latch seeds the per-row
+                    // "SSD mmap" toggle (manual mode keeps the default OFF).
+                    suggestionUseMmap = suggestion.UseMmap;
 
                     // Task #174: a target mid-benchmark (Running + a non-blank live progress
                     // message) shows it on the row instead of the "no data" provenance.
@@ -483,6 +510,7 @@ public sealed partial class InstallTargetsStepViewModel : ObservableObject, IWiz
                     suggestionBadge: badge,
                     suggestionProvenance: provenance,
                     benchmarkNote: benchmarkNote,
+                    useMmap: suggestionUseMmap,
                     probeable: hardwareByName is not null &&
                         (hardwareByName.TryGetValue(item.Name, out var hardwareNode) is false ||
                          string.Equals(hardwareNode.Source, "none", StringComparison.OrdinalIgnoreCase) ||
