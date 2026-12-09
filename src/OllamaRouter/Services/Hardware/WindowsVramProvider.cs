@@ -57,7 +57,7 @@ internal sealed class WindowsVramProvider : IGpuVramProvider
         try
         {
             var result = _processRunner.Run(
-                "wmic", "path win32_videocard get AdapterRAM /format:list", WmicTimeoutMs);
+                "wmic", "path win32_videocontroller get AdapterRAM /format:list", WmicTimeoutMs);
             if (!result.Succeeded)
             {
                 return 0;

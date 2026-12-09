@@ -311,6 +311,70 @@ public class HardwareProfileTests
         Assert.True(isUnified);
     }
 
+    // ------------------------------------------------------------------
+    //  HardwareMetrics.DetectUnifiedMemory: task #212 discrete-GPU fixes
+    // ------------------------------------------------------------------
+
+    [Fact]
+    public void DiscreteAmdCard_Rx7900Xtx24Gb_On32GbDdr5_NotUnified()
+    {
+        // Task #212: RX 7900 XTX 24 GB on 32 GB DDR5 — the pre-fix Branch C fired on the
+        // 49152 >= 32768 ratio even though the NAMED discrete card carries a disqualifier.
+        var gpus = new[]
+        {
+            new GpuDeviceProfile("AMD", "Radeon RX 7900 XTX", 24576, "GDDR6", 384, 960)
+        };
+
+        var isUnified = HardwareMetrics.DetectUnifiedMemory(
+            "linux", "x64", "AMD Ryzen 9 7950X", SystemRamType.Ddr5, gpus, 32768);
+        Assert.False(isUnified);
+    }
+
+    [Fact]
+    public void DiscreteAmdCard_Rx7800Xt16Gb_On16GbDdr5_NotUnified()
+    {
+        // Task #212: RX 7800 XT 16 GB on 16 GB DDR5 — the pre-fix Branch C fired on the
+        // 32768 >= 16384 ratio for a named discrete card.
+        var gpus = new[]
+        {
+            new GpuDeviceProfile("AMD", "Radeon RX 7800 XT", 16384, "GDDR6", 256, 624)
+        };
+
+        var isUnified = HardwareMetrics.DetectUnifiedMemory(
+            "linux", "x64", "AMD Ryzen 5 7800X3D", SystemRamType.Ddr5, gpus, 16384);
+        Assert.False(isUnified);
+    }
+
+    [Fact]
+    public void DiscreteIntelArcA770_OnAmdCpu_NotUnified()
+    {
+        // Task #212: discrete Intel Arc A770 (16 GB) on an AMD CPU must disqualify — the
+        // pre-fix disqualifier was AMD-only, so Unknown ramType + known RAM hit Branch B.
+        var gpus = new[]
+        {
+            new GpuDeviceProfile("Intel", "Intel Arc A770", 16384, "GDDR6", 256, 0)
+        };
+
+        var isUnified = HardwareMetrics.DetectUnifiedMemory(
+            "linux", "x64", "AMD Ryzen 9 7950X", SystemRamType.Unknown, gpus, 32768);
+        Assert.False(isUnified);
+    }
+
+    [Fact]
+    public void DiscreteIntelGpu_DoesNotDisqualifyBelowThreshold()
+    {
+        // Task #212 guard: an Intel iGPU reporting a small shared-memory carveout (≤ 2048 MB)
+        // must NOT disqualify the node.
+        var gpus = new[]
+        {
+            new GpuDeviceProfile("Intel", "Intel UHD Graphics 770", 512, "Unknown", 0, 0)
+        };
+
+        var isUnified = HardwareMetrics.DetectUnifiedMemory(
+            "linux", "x64", "AMD Ryzen 9 7950X", SystemRamType.Unknown, gpus, 32768);
+        Assert.True(isUnified);
+    }
+
     [Fact]
     public void AiserverWithoutSudo_CarveoutGpu_KnownRam_FastMemoryIsSystemRam()
     {
@@ -710,6 +774,47 @@ public class HardwareProfileTests
 
         Assert.Equal(16384, ramMB);
         Assert.Equal(SystemRamType.Ddr5, type);
+    }
+
+    // ------------------------------------------------------------------
+    //  LocalHardwareProfileProvider.ParseRocmSmiJson (task #212 — Windows
+    //  rocm-smi dual-schema parse; generic name + ClassifyAmdGpu, bus 0)
+    // ------------------------------------------------------------------
+
+    [Fact]
+    public void ParseRocmSmiJson_ModernSchema_BytesToMbFloor()
+    {
+        // 25769803776 bytes = 24576 MB; ≥ 8192 MB → GDDR6, bus 0 → 512 * 0.5 = 256 GB/s.
+        const string json = "{\"card0\": {\"VRAM Total Memory (B)\": \"25769803776\"}}";
+
+        var gpus = LocalHardwareProfileProvider.ParseRocmSmiJson(json);
+
+        var gpu = Assert.Single(gpus);
+        Assert.Equal("AMD", gpu.Vendor);
+        Assert.Equal("AMD GPU (rocm-smi)", gpu.ModelName);
+        Assert.Equal(24576, gpu.VramMB);
+        Assert.Equal("GDDR6", gpu.VramType);
+        Assert.Equal(0, gpu.BusWidthBits);
+        Assert.Equal(256, gpu.BandwidthGBs, precision: 2);
+    }
+
+    [Fact]
+    public void ParseRocmSmiJson_LegacySchema_KbToMbFloor()
+    {
+        // Behavior preservation: 33554432 KB → 32768 MB.
+        const string json = "{\"card0\": { \"vram_total\": 33554432 }}";
+
+        var gpus = LocalHardwareProfileProvider.ParseRocmSmiJson(json);
+
+        var gpu = Assert.Single(gpus);
+        Assert.Equal(32768, gpu.VramMB);
+    }
+
+    [Fact]
+    public void ParseRocmSmiJson_EmptyOrMalformed_ReturnsEmpty()
+    {
+        Assert.Empty(LocalHardwareProfileProvider.ParseRocmSmiJson(string.Empty));
+        Assert.Empty(LocalHardwareProfileProvider.ParseRocmSmiJson("not json"));
     }
 
     [Theory]

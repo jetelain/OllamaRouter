@@ -612,16 +612,7 @@ public sealed class LocalHardwareProfileProvider : IHardwareProfileProvider
             var rocm = _processRunner.Run("rocm-smi", "--showmeminfo vram --json", 5000);
             if (rocm.Succeeded && rocm.StdOut.Length > 0)
             {
-                var matches = Regex.Matches(rocm.StdOut, "\"vram_total\"\\s*:\\s*(\\d+)");
-                foreach (Match match in matches)
-                {
-                    if (long.TryParse(match.Groups[1].Value, out var totalKb))
-                    {
-                        var vramMB = (int)Math.Max(0, totalKb / 1024);
-                        var (vramType, bandwidth) = ClassifyAmdGpu("AMD GPU (rocm-smi)", vramMB);
-                        gpus.Add(new GpuDeviceProfile("AMD", "AMD GPU (rocm-smi)", vramMB, vramType, 0, bandwidth));
-                    }
-                }
+                gpus.AddRange(ParseRocmSmiJson(rocm.StdOut));
             }
         }
         catch
@@ -630,6 +621,51 @@ public sealed class LocalHardwareProfileProvider : IHardwareProfileProvider
         }
 
         return gpus;
+    }
+
+    /// <summary>
+    /// Parses <c>rocm-smi --showmeminfo vram --json</c> output into GPU profiles (task #212):
+    /// the modern byte-string schema ("VRAM Total Memory (B)") is tried FIRST, then the legacy
+    /// KB schema ("vram_total"). There is no lspci cross-reference on this path, so the GPU
+    /// name stays the generic <c>AMD GPU (rocm-smi)</c> and classification uses
+    /// <see cref="ClassifyAmdGpu"/>. Malformed values are skipped (never fabricated).
+    /// </summary>
+    internal static IReadOnlyList<GpuDeviceProfile> ParseRocmSmiJson(string rocmStdOut)
+    {
+        var gpus = new List<GpuDeviceProfile>();
+
+        // Modern schema: byte strings, e.g. {"card0": {"VRAM Total Memory (B)": "25769803776"}}.
+        var modernMatches = Regex.Matches(rocmStdOut, "\"VRAM Total Memory \\(B\\)\"\\s*:\\s*\"(\\d+)\"");
+        if (modernMatches.Count > 0)
+        {
+            foreach (Match match in modernMatches)
+            {
+                if (long.TryParse(match.Groups[1].Value, out var totalBytes) && totalBytes >= 0)
+                {
+                    AddRocmGpu(gpus, (int)(totalBytes / 1024 / 1024));
+                }
+            }
+
+            return gpus;
+        }
+
+        // Legacy schema: KB values, e.g. {"card0": {"vram_total": 33554432}}.
+        foreach (Match match in Regex.Matches(rocmStdOut, "\"vram_total\"\\s*:\\s*(\\d+)"))
+        {
+            if (long.TryParse(match.Groups[1].Value, out var totalKb))
+            {
+                AddRocmGpu(gpus, (int)Math.Max(0, totalKb / 1024));
+            }
+        }
+
+        return gpus;
+    }
+
+    private static void AddRocmGpu(List<GpuDeviceProfile> gpus, int vramMB)
+    {
+        const string name = "AMD GPU (rocm-smi)";
+        var (vramType, bandwidth) = ClassifyAmdGpu(name, vramMB);
+        gpus.Add(new GpuDeviceProfile("AMD", name, vramMB, vramType, 0, bandwidth));
     }
 
     internal static (string VramType, double Bandwidth) ClassifyNvidiaGpu(string name, int busWidth)
@@ -727,7 +763,7 @@ public sealed class LocalHardwareProfileProvider : IHardwareProfileProvider
                 return Array.Empty<GpuDeviceProfile>();
             }
 
-            var root = System.Text.Json.JsonDocument.Parse(result.StdOut);
+            using var root = System.Text.Json.JsonDocument.Parse(result.StdOut);
             var gpus = new List<GpuDeviceProfile>();
             if (root.RootElement.TryGetProperty("SPDisplaysDataType", out var displays) &&
                 displays.ValueKind == System.Text.Json.JsonValueKind.Array)

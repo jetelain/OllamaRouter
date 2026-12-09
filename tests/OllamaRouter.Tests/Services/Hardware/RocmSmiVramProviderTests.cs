@@ -104,4 +104,69 @@ public class RocmSmiVramProviderTests
 
         Assert.Equal(1024, provider.GetFreeVramMB());
     }
+
+    // ------------------------------------------------------------------
+    //  Modern rocm-smi schema (task #212): "VRAM Total Memory (B)" /
+    //  "VRAM Total Used Memory (B)" byte strings
+    // ------------------------------------------------------------------
+
+    [Fact]
+    public void GetFreeVramMB_ParsesModernSchema_TotalMinusUsed()
+    {
+        // (25769803776 - 12884901888) bytes = 12288 MB
+        var json = "{\"card0\":{\"VRAM Total Memory (B)\":\"25769803776\",\"VRAM Total Used Memory (B)\":\"12884901888\"}}";
+        var runner = new FakeProcessRunner().Succeeds("rocm-smi", Args, json);
+
+        var provider = new RocmSmiVramProvider(runner);
+
+        Assert.Equal((25769803776L - 12884901888L) / 1024 / 1024, provider.GetFreeVramMB());
+    }
+
+    [Fact]
+    public void GetFreeVramMB_ModernSchema_UsedAbsent_TreatsAllAsFree()
+    {
+        // 25769803776 bytes = 24576 MB; an absent used field is treated as 0 (all free).
+        var json = "{\"card0\":{\"VRAM Total Memory (B)\":\"25769803776\"}}";
+        var runner = new FakeProcessRunner().Succeeds("rocm-smi", Args, json);
+
+        var provider = new RocmSmiVramProvider(runner);
+
+        Assert.Equal(24576, provider.GetFreeVramMB());
+    }
+
+    [Fact]
+    public void GetFreeVramMB_SumsModernAcrossCards()
+    {
+        // card0: 1073741824 B = 1024 MB; card1: 2147483648 B = 2048 MB → 3072 MB total.
+        var json = "{\"card0\":{\"VRAM Total Memory (B)\":\"1073741824\"},\"card1\":{\"VRAM Total Memory (B)\":\"2147483648\"}}";
+        var runner = new FakeProcessRunner().Succeeds("rocm-smi", Args, json);
+
+        var provider = new RocmSmiVramProvider(runner);
+
+        Assert.Equal(3072, provider.GetFreeVramMB());
+    }
+
+    [Fact]
+    public void GetFreeVramMB_ModernSchema_UsedExceedsTotal_ClampedToZero()
+    {
+        // used > total → clamped to 0 per card (never negative, never fabricated).
+        var json = "{\"card0\":{\"VRAM Total Memory (B)\":\"1048576\",\"VRAM Total Used Memory (B)\":\"2097152\"}}";
+        var runner = new FakeProcessRunner().Succeeds("rocm-smi", Args, json);
+
+        var provider = new RocmSmiVramProvider(runner);
+
+        Assert.Equal(0, provider.GetFreeVramMB());
+    }
+
+    [Fact]
+    public void GetFreeVramMB_ModernSchema_AcceptsBareJsonNumbers()
+    {
+        // Lenient number-or-string parity with the legacy schema: 1073741824 B = 1024 MB.
+        var json = "{\"card0\":{\"VRAM Total Memory (B)\":1073741824}}";
+        var runner = new FakeProcessRunner().Succeeds("rocm-smi", Args, json);
+
+        var provider = new RocmSmiVramProvider(runner);
+
+        Assert.Equal(1024, provider.GetFreeVramMB());
+    }
 }

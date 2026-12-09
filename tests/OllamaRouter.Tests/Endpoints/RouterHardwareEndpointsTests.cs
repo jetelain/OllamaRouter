@@ -7,6 +7,7 @@ using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Options;
 using Moq;
 using OllamaRouter.Endpoints;
+using OllamaRouter.Endpoints.RouterApi.Fleet;
 using OllamaRouter.Options;
 using OllamaRouter.Serialization;
 using OllamaRouter.Services.Hardware;
@@ -547,6 +548,52 @@ public class RouterHardwareEndpointsTests
 
         // Exactly ONE bash launch, script over stdin (the local probe path is the single
         // embedded-script path — no per-tool launches).
+        var invocation = Assert.Single(runner.GetInvocations());
+        Assert.Equal("bash", invocation.FileName);
+        Assert.Equal(LinuxHardwareProbeScript.ScriptText, invocation.StandardInput);
+    }
+
+    // ------------------------------------------------------------------
+    //  ProbeLocalTargetAsync seam (task #212 — the CI container is LINUX, so
+    //  the non-Linux local-probe branch is exercised through the explicit flag)
+    // ------------------------------------------------------------------
+
+    [Fact]
+    public async Task ProbeLocalTarget_NonLinuxHost_ServesProviderProfile_AndNeverLaunchesBash()
+    {
+        // Windows/macOS local hosts have NO bash probe script: the native provider profile
+        // is echoed (stored with source "local" by the caller) and bash is NEVER launched.
+        var runner = new FakeProcessRunner().FailsToStart("bash", string.Empty);
+        var executor = new LinuxHardwareProbeExecutor(
+            runner, Microsoft.Extensions.Logging.Abstractions.NullLogger<LinuxHardwareProbeExecutor>.Instance);
+
+        var canned = new NodeHardwareProfile(
+            "win-node", "windows", "x64", false, 32768, SystemRamType.Ddr5,
+            [new GpuDeviceProfile("AMD", "AMD GPU (rocm-smi)", 16384, "GDDR6", 0, 256)],
+            16384, 0);
+        var provider = FakeLocalProvider(canned);
+
+        var result = await RouterFleetEndpoints.ProbeLocalTargetAsync(
+            executor, provider, isLinuxHost: false, CancellationToken.None);
+
+        Assert.Same(canned, result.Profile);
+        Assert.Null(result.Error);
+        Assert.Empty(runner.GetInvocations());
+    }
+
+    [Fact]
+    public async Task ProbeLocalTarget_LinuxHost_UsesProbeExecutorBashPath()
+    {
+        // On Linux the bash probe script remains the single local collector (unchanged path).
+        var runner = new FakeProcessRunner().Succeeds("bash", string.Empty, ProbeFrame("linux-node"));
+        var executor = new LinuxHardwareProbeExecutor(
+            runner, Microsoft.Extensions.Logging.Abstractions.NullLogger<LinuxHardwareProbeExecutor>.Instance);
+
+        var result = await RouterFleetEndpoints.ProbeLocalTargetAsync(
+            executor, FakeLocalProvider(), isLinuxHost: true, CancellationToken.None);
+
+        Assert.Equal("linux-node", result.Profile!.NodeName);
+        Assert.Null(result.Error);
         var invocation = Assert.Single(runner.GetInvocations());
         Assert.Equal("bash", invocation.FileName);
         Assert.Equal(LinuxHardwareProbeScript.ScriptText, invocation.StandardInput);

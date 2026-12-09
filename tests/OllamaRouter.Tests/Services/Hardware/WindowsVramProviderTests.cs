@@ -4,7 +4,7 @@ namespace OllamaRouter.Tests.Services.Hardware;
 
 public class WindowsVramProviderTests
 {
-    private const string WmicArgs = "path win32_videocard get AdapterRAM /format:list";
+    private const string WmicArgs = "path win32_videocontroller get AdapterRAM /format:list";
     private const string PowerShellArgs = "-NoProfile -NonInteractive -Command \"(Get-CimInstance Win32_VideoController).AdapterRAM\"";
 
     [Fact]
@@ -67,5 +67,21 @@ public class WindowsVramProviderTests
 
         Assert.Equal(2, runner.InvocationCount("wmic", WmicArgs));
         Assert.Equal(2, runner.InvocationCount("powershell", PowerShellArgs));
+    }
+
+    [Fact]
+    public void GetFreeVramMB_QueriesWin32VideoController_NotWin32Videocard()
+    {
+        // Task #212 regression pin: the wmic query must target the real WMI class
+        // Win32_VideoController (the old "win32_videocard" class does not exist — every
+        // Windows host silently degraded to the PowerShell fallback).
+        var runner = new FakeProcessRunner().Succeeds("wmic", WmicArgs, "AdapterRAM=4294967296\n");
+
+        var provider = new WindowsVramProvider(runner);
+
+        Assert.Equal(4096, provider.GetFreeVramMB());
+        var invocation = Assert.Single(runner.GetInvocations());
+        Assert.Equal("wmic", invocation.FileName);
+        Assert.Equal("path win32_videocontroller get AdapterRAM /format:list", invocation.Arguments);
     }
 }

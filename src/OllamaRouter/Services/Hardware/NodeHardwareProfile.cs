@@ -18,7 +18,10 @@ public static class HardwareMetrics
     /// ramType (dmidecode probed without passwordless sudo degrades it) and known RAM
     /// capacity is unified too when no GPU disqualifies — otherwise the carveout-sized VRAM
     /// sum would collapse the fast-memory total to a few hundred MB. Nvidia GPUs always
-    /// disqualify. <paramref name="systemRamMB"/> defaults to 0, which keeps the capacity
+    /// disqualify; discrete Intel GPUs (&gt; 2048 MB VRAM)
+    /// always disqualify too (task #212), and Branch C additionally requires per-GPU
+    /// integrated/UMA corroboration with NO disqualifying GPU on the node.
+    /// <paramref name="systemRamMB"/> defaults to 0, which keeps the capacity
     /// corroboration inert (fail-closed) for legacy 5-argument callers. Classification
     /// only — no numbers are fabricated here.
     /// </summary>
@@ -51,12 +54,18 @@ public static class HardwareMetrics
             return false;
         }
 
-        // (4) An AMD GPU with > 2048 MB VRAM disqualifies the node UNLESS it is an APU
-        // integrated GPU or a unified-memory-sized pool (approved composite rule).
+        // (4) Disqualifiers (task #186 composite rule + task #212 Intel clause):
+        //  - an AMD GPU with > 2048 MB VRAM disqualifies UNLESS it is an APU integrated
+        //    GPU or a unified-memory-sized pool (Strix Halo BIOS UMA carveouts and rocm
+        //    GTT totals routinely exceed 2 GB on unified nodes);
+        //  - a discrete Intel GPU (> 2048 MB VRAM, e.g. Arc A750/A770) always disqualifies —
+        //    an Intel iGPU reporting a small shared-memory carveout (≤ 2048 MB) must not.
         var hasDisqualifier = devices.Any(g =>
-            g.Vendor.Equals("AMD", StringComparison.OrdinalIgnoreCase) &&
-            g.VramMB > 2048 &&
-            !IsAmdIntegratedOrUnifiedSized(g, systemRamMB));
+            (g.Vendor.Equals("AMD", StringComparison.OrdinalIgnoreCase) &&
+             g.VramMB > 2048 &&
+             !IsAmdIntegratedOrUnifiedSized(g, systemRamMB)) ||
+            (g.Vendor.Equals("Intel", StringComparison.OrdinalIgnoreCase) &&
+             g.VramMB > 2048));
 
         // (5) Branch A — the EXISTING LPDDR5X APU rule, with the hardened disqualifier test.
         if (ramType == SystemRamType.LpDdr5X)
@@ -74,13 +83,14 @@ public static class HardwareMetrics
         }
 
         // (7) Branch C — capacity-decisive corroboration for any OTHER ramType: an AMD GPU
-        // reporting ≥ 50% of system RAM that is not a datacenter accelerator is a UMA/GTT
-        // pool of the system memory (a NAMED card is never capacity-corroborated — a
-        // discrete-marker name wins even at a ≥ 50% ratio).
-        if (systemRamMB > 0 && devices.Any(g =>
+        // reporting ≥ 50% of system RAM that is corroborated integrated/UMA (a NAMED discrete
+        // card never is) on a node WITHOUT any disqualifying GPU (task #212: the missing
+        // gates let named RX cards at a decisive ratio flip the node unified).
+        if (!hasDisqualifier && systemRamMB > 0 && devices.Any(g =>
                 g.Vendor.Equals("AMD", StringComparison.OrdinalIgnoreCase) &&
                 (long)g.VramMB * 2 >= systemRamMB &&
-                !IsAmdDatacenterAccelerator(g)))
+                !IsAmdDatacenterAccelerator(g) &&
+                IsAmdIntegratedOrUnifiedSized(g, systemRamMB)))
         {
             return true;
         }

@@ -133,16 +133,21 @@ public static class RouterFleetEndpoints
         .WithDescription("Manual profile push for bare Ollama targets without a router daemon. Request body: a NodeHardwareProfile "
             + "JSON with a non-empty 'nodeName' (missing → 400 OllamaErrorResponse); unknown targetName → 404. On success the "
             + "stored profile is echoed (200). Protected by the API-key middleware (default protected set).");
-        // Task #143: the daemon-side EXPLICIT hardware probe — the single embedded bash probe
-        // script (the only Linux collector) run locally via `bash` (stdin) for the local
+        // Task #143: the daemon-side EXPLICIT hardware probe — on LINUX the single embedded bash
+        // probe script (the only bash collector) run locally via `bash` (stdin) for the local
         // workstation target, or base64-over-ssh (key-based, BatchMode, 30 s bound) for remote
         // targets with a configured sshUser; the digest result is stored with the provenance
         // label "local"/"ssh" and REPLACES whatever was stored (an explicit probe is
-        // authoritative — it overwrites even "manual" profiles). The store is only touched
-        // AFTER a successful digest (a probe failure never clobbers the stored state).
+        // authoritative — it overwrites even "manual" profiles). Task #212: on NON-Linux local
+        // hosts (Windows/macOS) there is NO bash probe script — the local target is instead
+        // refreshed through the native IHardwareProfileProvider (the same source
+        // FleetHardwareService serves for local rows on every OS), never the bash script and
+        // never zeroed Linux telemetry. The store is only touched AFTER a successful probe (a
+        // probe failure never clobbers the stored state).
         app.MapPost("/api/router/fleet/hardware/{targetName}/probe", async (
             IOptionsMonitor<OllamaRouterOptions> options,
             LinuxHardwareProbeExecutor probeExecutor,
+            IHardwareProfileProvider localProfileProvider,
             IFleetHardwareService fleetHardware,
             string targetName,
             CancellationToken cancellationToken) =>
@@ -163,7 +168,9 @@ public static class RouterFleetEndpoints
             if (FleetHardwareService.IsLocalWorkstationTarget(target))
             {
                 source = "local";
-                outcome = await probeExecutor.ProbeLocalAsync(cancellationToken).ConfigureAwait(false);
+                outcome = await ProbeLocalTargetAsync(
+                    probeExecutor, localProfileProvider, OperatingSystem.IsLinux(), cancellationToken)
+                    .ConfigureAwait(false);
             }
             else
             {
@@ -208,9 +215,11 @@ public static class RouterFleetEndpoints
         .WithName("PostRouterFleetHardwareProbe")
         .WithTags("Hardware Profiling")
         .WithSummary("Runs the daemon-side explicit hardware probe for a target (protected: API key required).")
-        .WithDescription("Runs the single embedded bash probe script daemon-side and digests its output with the shared C# "
-            + "digest engine (task #143). The local workstation target runs the script via `bash` and stores the result with "
-            + "provenance \"local\"; a remote target requires a configured 'sshUser' (missing → 400) and runs the script over "
+        .WithDescription("Runs the daemon-side explicit hardware probe (task #143). On a Linux host the single embedded bash probe script "
+            + "is digested with the shared C# digest engine; the local workstation target runs the script via `bash` and stores the result with "
+            + "provenance \"local\". On a NON-Linux host (Windows/macOS) the local workstation target is refreshed through the native "
+            + "IHardwareProfileProvider instead — the bash probe script never runs there (task #212). A remote target requires a configured "
+            + "'sshUser' (missing → 400) and runs the script over "
             + "ssh to {sshUser}@{host} on sshPort (default 22) with KEY-BASED authentication only (the ssh user's installed "
             + "private key — no password support), BatchMode non-interactive hardening and a 30 s bound, storing the result with "
             + "provenance \"ssh\". An explicit probe is AUTHORITATIVE: it replaces the stored profile (including \"manual\" ones). "
@@ -219,6 +228,32 @@ public static class RouterFleetEndpoints
             + "marker frame — the stored profile is untouched). Protected by the API-key middleware (default protected set — "
             + "it launches an outbound ssh). No request body.");
         return app;
+    }
+
+    /// <summary>
+    /// Local-workstation-target probe dispatch (task #212 seam; internal for unit testing).
+    /// On Linux the embedded bash probe script runs via <see cref="LinuxHardwareProbeExecutor"/>;
+    /// on Windows/macOS there is NO bash probe script — the native
+    /// <see cref="IHardwareProfileProvider"/> profile is the authoritative local source (the same
+    /// source <see cref="FleetHardwareService"/> serves for local rows on every OS), so the bash
+    /// script never runs and zeroed Linux telemetry is never stored. The provider is fail-soft by
+    /// contract (never throws, never returns null), so no error mapping is needed here.
+    /// </summary>
+    /// <param name="isLinuxHost">Passed explicitly (rather than calling
+    /// <see cref="OperatingSystem.IsLinux()"/> inline) so tests exercise both branches on any host.</param>
+    internal static async Task<LinuxProbeResult> ProbeLocalTargetAsync(
+        LinuxHardwareProbeExecutor probeExecutor,
+        IHardwareProfileProvider localProfileProvider,
+        bool isLinuxHost,
+        CancellationToken cancellationToken)
+    {
+        if (!isLinuxHost)
+        {
+            return LinuxProbeResult.Success(await localProfileProvider
+                .GetLocalProfileAsync(cancellationToken).ConfigureAwait(false));
+        }
+
+        return await probeExecutor.ProbeLocalAsync(cancellationToken).ConfigureAwait(false);
     }
 
     // ------------------------------------------------------------------
