@@ -1,6 +1,6 @@
 {
   "schemaVersion": 1,
-  "updatedAt": "2026-12-08T00:00:00Z",
+  "updatedAt": "2026-12-09T00:00:00Z",
   "benchmarkContextLadder": [
     32768,
     49152,
@@ -206,7 +206,19 @@
       "estimatedWeightsMB": 12288,
       "kvBytesPerToken": 65536,
       "family": "Qwen3.8-27B",
-      "qualityRank": 4
+      "qualityRank": 4,
+      "benchmarks": [
+        {
+          "name": "NightCodeForge-v1-full",
+          "score": 0.753,
+          "inputTokens": 72520867,
+          "cachedInputTokens": null,
+          "outputTokens": 1306636,
+          "durationSeconds": 72245.6,
+          "outputTokensPerSecond": 20.9,
+          "hardware": "AMD Ryzen AI MAX+ 395 / Radeon 8060S (91 GiB)"
+        }
+      ]
     },
     {
       "name": "jetelain/Qwen3.8-27B:latest",
