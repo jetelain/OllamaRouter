@@ -170,6 +170,11 @@ namespace OllamaRouter.Serialization;
 [JsonSerializable(typeof(OpenAiToolCallDto))]
 [JsonSerializable(typeof(OpenAiToolCallFunctionDto))]
 [JsonSerializable(typeof(OpenAiResponseFormatDto))]
+// Tool definition DTO pair (task #213): shared by BOTH inbound parsers (OpenAI + Ollama tool
+// definition wire shapes are identical). WireFunctionTool is deliberately NOT registered here —
+// it is never STJ-serialized (both native clients read its properties directly).
+[JsonSerializable(typeof(OpenAiToolDefinitionDto))]
+[JsonSerializable(typeof(OpenAiToolDefinitionFunctionDto))]
 [JsonSerializable(typeof(Dictionary<string, JsonElement>))]
 // Outbound OpenAI-compatible client DTOs (task #60; task #112: the request/response DTOs and
 // their element targets were deleted with the hand-rolled OpenAiHttpChatClient — only the

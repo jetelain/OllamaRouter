@@ -1964,8 +1964,10 @@ public sealed class OllamaRoutingMiddleware(
     /// </summary>
     internal enum RequestProtocol
     {
-        /// <summary>POST /api/chat or POST /api/generate (Ollama NDJSON wire).</summary>
+        /// <summary>POST /api/chat (Ollama NDJSON wire, chat response shape).</summary>
         OllamaChat,
+        /// <summary>POST /api/generate (Ollama NDJSON wire, generate response shape — task #213).</summary>
+        OllamaGenerate,
         /// <summary>POST /v1/chat/completions (OpenAI SSE wire).</summary>
         OpenAIChat,
         /// <summary>POST /v1/completions (legacy completions; same-protocol family only, NEVER translated).</summary>
@@ -1981,7 +1983,7 @@ public sealed class OllamaRoutingMiddleware(
     internal static RequestProtocol ClassifyRequestProtocol(string? path) => path switch
     {
         "/api/chat" => RequestProtocol.OllamaChat,
-        "/api/generate" => RequestProtocol.OllamaChat,
+        "/api/generate" => RequestProtocol.OllamaGenerate,
         "/v1/chat/completions" => RequestProtocol.OpenAIChat,
         "/v1/completions" => RequestProtocol.OpenAICompletions,
         "/api/embeddings" => RequestProtocol.OllamaEmbeddings,
@@ -1993,10 +1995,12 @@ public sealed class OllamaRoutingMiddleware(
     /// (the converter path): an Ollama client reaching an OpenAI target, or an OpenAI client
     /// reaching an Ollama target (incl. cloud relay daemons). Same-protocol pairs and the
     /// never-translated endpoints (/v1/completions, /api/embeddings) take the YARP fast path.
+    /// <c>/api/generate</c> → Ollama target is SAME protocol (YARP fast path — task #213).
     /// </summary>
     internal static bool ShouldUseConverterPath(RequestProtocol protocol, TargetType targetType) => protocol switch
     {
         RequestProtocol.OllamaChat => targetType == TargetType.OpenAI,
+        RequestProtocol.OllamaGenerate => targetType == TargetType.OpenAI,
         RequestProtocol.OpenAIChat => targetType == TargetType.Ollama,
         _ => false
     };
@@ -2029,7 +2033,9 @@ public sealed class OllamaRoutingMiddleware(
     /// </summary>
     private bool ConverterAvailable(RequestProtocol protocol)
         => _targetChatClientProvider is not null &&
-           (IChatRequestConverter?)(protocol == RequestProtocol.OllamaChat ? _ollamaRequestParser : _openAiRequestParser) is not null;
+           (IChatRequestConverter?)(protocol is RequestProtocol.OllamaChat or RequestProtocol.OllamaGenerate
+               ? _ollamaRequestParser
+               : _openAiRequestParser) is not null;
 
     /// <summary>
     /// Looks up the live options of a named target (case-insensitive); null for unknown names
@@ -2127,7 +2133,9 @@ public sealed class OllamaRoutingMiddleware(
     //      ⇒ terminal, never retry, never streak.
     private async Task<ConverterOutcome> TryConverterDispatchAsync(HttpContext context, byte[] bodyBytes, RequestProtocol protocol, OllamaTargetOptions targetOptions, CancellationToken ct, bool useMmap)
     {
-        IChatRequestConverter parser = protocol == RequestProtocol.OllamaChat ? _ollamaRequestParser! : _openAiRequestParser!;
+        IChatRequestConverter parser = protocol is RequestProtocol.OllamaChat or RequestProtocol.OllamaGenerate
+            ? _ollamaRequestParser!
+            : _openAiRequestParser!;
         if (parser is null || _targetChatClientProvider is null)
         {
             logger.LogWarning(
@@ -2145,8 +2153,8 @@ public sealed class OllamaRoutingMiddleware(
         }
 
         var isStreaming = ExtractStreamFlag(bodyBytes, protocol);
-        IChatResponseEncoder encoder = protocol == RequestProtocol.OllamaChat
-            ? new OllamaNdjsonResponseEncoder()
+        IChatResponseEncoder encoder = protocol is RequestProtocol.OllamaChat or RequestProtocol.OllamaGenerate
+            ? new OllamaNdjsonResponseEncoder(generateShape: protocol == RequestProtocol.OllamaGenerate)
             : new OpenAiSseResponseEncoder();
 
         IList<ChatMessage> messages;
@@ -2182,9 +2190,12 @@ public sealed class OllamaRoutingMiddleware(
         // true (NEVER a JsonElement: OllamaSharp 5.5.2's native option mapper casts (bool?)v
         // on the raw AdditionalProperties value, so a JsonElement would throw). The request
         // parsers store JsonElements for client-sent options; this overwrites any client-sent
-        // use_mmap with the authoritative boxed value. BuildNarrowedOptions copies exactly
-        // this one key through the narrowing; OllamaSharp then emits options.use_mmap on the
-        // outgoing /api/chat wire body.
+        // use_mmap with the authoritative boxed value. BuildNarrowedOptions copies exactly this
+        // key (plus the sibling boxed-int num_ctx key, task #213) through the narrowing;
+        // OllamaSharp then emits options.use_mmap on the outgoing /api/chat wire body.
+        // num_ctx needs NO injection here: the dynamic-sizing / overflow-clamp paths already
+        // rewrote options.num_ctx into the request BODY before the dispatch loop, and the
+        // parsers extract it (boxed int) from the body — one gap-free source of truth.
         if (useMmap)
         {
             requestOptions.AdditionalProperties ??= new AdditionalPropertiesDictionary();
@@ -2414,10 +2425,10 @@ public sealed class OllamaRoutingMiddleware(
     // {"error": {"message", "type", "code"}} envelope for the OpenAI-family endpoints.
     private static async Task WriteProtocolShapedErrorBodyAsync(HttpContext context, RequestProtocol protocol, string message)
     {
-        context.Response.ContentType = protocol == RequestProtocol.OllamaChat
+        context.Response.ContentType = protocol is RequestProtocol.OllamaChat or RequestProtocol.OllamaGenerate
             ? "application/x-ndjson"
             : "application/json";
-        var payload = protocol == RequestProtocol.OllamaChat
+        var payload = protocol is RequestProtocol.OllamaChat or RequestProtocol.OllamaGenerate
             ? JsonSerializer.Serialize(new OllamaErrorResponse(message), OllamaRouterJsonSerializerContext.Default.OllamaErrorResponse)
             : JsonSerializer.Serialize(
                 new OpenAiErrorResponseDto

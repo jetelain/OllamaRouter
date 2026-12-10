@@ -912,4 +912,508 @@ public partial class ProtocolConverterTests
             }
         }
     }
+
+    // ==================================================================
+    //  Task #213: tool calling / reasoning / dynamic num_ctx parsing
+    // ==================================================================
+
+    public class OpenAiParserToolReasoningTests
+    {
+        private readonly OpenAIChatRequestParser _parser = new();
+
+        [Fact]
+        public async Task Tools_MapToFunctionDeclarations_SkippingNonFunctionAndEmptyNames()
+        {
+            var (_, options, _) = await ParseAsync(_parser, """
+            {
+              "tools": [
+                {"type": "function", "function": {
+                  "name": "get_weather", "description": "weather lookup",
+                  "parameters": {"type": "object", "properties": {"city": {"type": "string"}}}
+                }},
+                {"type": "custom", "function": {"name": "skipped-type"}},
+                {"type": "function", "function": {"name": ""}},
+                {"type": "function"},
+                {"type": "function", "function": {"name": "no-params", "parameters": "not-an-object"}}
+              ]
+            }
+            """);
+
+            var tools = options.Tools;
+            Assert.NotNull(tools);
+            Assert.Equal(2, tools!.Count);
+
+            var first = Assert.IsType<WireFunctionTool>(tools[0]);
+            Assert.Equal("get_weather", first.Name);
+            Assert.Equal("weather lookup", first.Description);
+            using (var schemaDoc = JsonDocument.Parse(first.JsonSchema.GetRawText()))
+            {
+                Assert.Equal(JsonValueKind.Object, schemaDoc.RootElement.GetProperty("properties").ValueKind);
+            }
+
+            // Non-object parameters fall back to the MEAI default schema (an empty JSON object —
+            // any input admissible; AIJsonUtilities.DefaultJsonSchema).
+            var second = Assert.IsType<WireFunctionTool>(tools[1]);
+            Assert.Equal("no-params", second.Name);
+            Assert.Equal(JsonValueKind.Object, second.JsonSchema.ValueKind);
+        }
+
+        [Fact]
+        public async Task Tools_AbsentOrNull_StayNull()
+        {
+            var (_, absent, _) = await ParseAsync(_parser, "{\"messages\":[]}");
+            Assert.Null(absent.Tools);
+
+            var (_, empty, _) = await ParseAsync(_parser, "{\"tools\":[]}");
+            Assert.Null(empty.Tools);
+        }
+
+        [Theory]
+        [InlineData("\"none\"", typeof(NoneChatToolMode))]
+        [InlineData("\"auto\"", typeof(AutoChatToolMode))]
+        [InlineData("\"required\"", typeof(RequiredChatToolMode))]
+        [InlineData("\"AUTO\"", typeof(AutoChatToolMode))]
+        [InlineData("{\"type\":\"function\",\"function\":{\"name\":\"get_weather\"}}", typeof(RequiredChatToolMode))]
+        // Unknown strings (incl. legacy bare function names) and malformed objects are ignored.
+        [InlineData("\"forced\"", null)]
+        [InlineData("\"get_weather\"", null)]
+        [InlineData("{\"bogus\":1}", null)]
+        [InlineData("7", null)]
+        public async Task ToolChoice_MapsToCanonicalModes(string toolChoiceJson, Type? expected)
+        {
+            var (_, options, _) = await ParseAsync(_parser, $"{{\"tool_choice\":{toolChoiceJson}}}");
+
+            if (expected is null)
+            {
+                Assert.Null(options.ToolMode);
+            }
+            else
+            {
+                Assert.IsAssignableFrom(expected, options.ToolMode);
+            }
+        }
+
+        [Fact]
+        public async Task ToolChoice_NamedFunctionObject_CarriesTheRequiredFunctionName()
+        {
+            var (_, options, _) = await ParseAsync(_parser,
+                """{"tool_choice": {"type": "function", "function": {"name": "get_weather"}}}""");
+
+            var mode = Assert.IsType<RequiredChatToolMode>(options.ToolMode);
+            Assert.Equal("get_weather", mode.RequiredFunctionName);
+        }
+
+        [Theory]
+        [InlineData("\"low\"", ReasoningEffort.Low)]
+        [InlineData("\"minimal\"", ReasoningEffort.Low)]
+        [InlineData("\"medium\"", ReasoningEffort.Medium)]
+        [InlineData("\"high\"", ReasoningEffort.High)]
+        [InlineData("\"xhigh\"", ReasoningEffort.ExtraHigh)]
+        [InlineData("\"extra_high\"", ReasoningEffort.ExtraHigh)]
+        [InlineData("\"extra-high\"", ReasoningEffort.ExtraHigh)]
+        [InlineData("\"none\"", ReasoningEffort.None)]
+        [InlineData("\"HIGH\"", ReasoningEffort.High)]
+        [InlineData("\"turbo\"", null)] // unknown values are ignored
+        [InlineData("7", null)]          // non-string kinds never fail the parse
+        public async Task ReasoningEffort_MapsToCanonicalEffort(string effortJson, ReasoningEffort? expected)
+        {
+            var (_, options, _) = await ParseAsync(_parser, $"{{\"reasoning_effort\":{effortJson}}}");
+
+            if (expected is null)
+            {
+                Assert.Null(options.Reasoning);
+            }
+            else
+            {
+                Assert.NotNull(options.Reasoning);
+                Assert.Equal(expected, options.Reasoning!.Effort);
+            }
+        }
+
+        [Fact]
+        public async Task OptionsNumCtx_ExtractedAsBoxedInt_OnlyPositiveInts()
+        {
+            var (_, positive, _) = await ParseAsync(_parser, """
+            {"options": {"num_ctx": 32768, "repeat_penalty": 1.2, "keep_alive": "10m"}}
+            """);
+            Assert.NotNull(positive.AdditionalProperties);
+            Assert.Equal(1, positive.AdditionalProperties!.Count); // ONLY num_ctx is extracted
+            Assert.Equal(32768, Assert.IsType<int>(positive.AdditionalProperties["num_ctx"]));
+
+            // Zero / negative / non-number values are dropped; an absent options object keeps a null dict.
+            var (_, zero, _) = await ParseAsync(_parser, "{\"options\":{\"num_ctx\":0}}");
+            Assert.True(zero.AdditionalProperties is null || !zero.AdditionalProperties.ContainsKey("num_ctx"));
+            var (_, negative, _) = await ParseAsync(_parser, "{\"options\":{\"num_ctx\":-5}}");
+            Assert.True(negative.AdditionalProperties is null || !negative.AdditionalProperties.ContainsKey("num_ctx"));
+            var (_, stringValued, _) = await ParseAsync(_parser, "{\"options\":{\"num_ctx\":\"big\"}}");
+            Assert.True(stringValued.AdditionalProperties is null || !stringValued.AdditionalProperties.ContainsKey("num_ctx"));
+            var (_, absent, _) = await ParseAsync(_parser, "{\"messages\":[]}");
+            Assert.Null(absent.AdditionalProperties);
+        }
+    }
+
+    public class OllamaParserToolThinkTests
+    {
+        private readonly OllamaChatRequestParser _parser = new();
+
+        [Fact]
+        public async Task ToolsAndToolChoice_MapToCanonicalOptions()
+        {
+            var (_, options, _) = await ParseAsync(_parser, """
+            {
+              "model": "m",
+              "messages": [{"role": "user", "content": "hi"}],
+              "tools": [
+                {"type": "function", "function": {"name": "get_weather", "description": "w", "parameters": {"type": "object"}}}
+              ],
+              "tool_choice": {"type": "function", "function": {"name": "get_weather"}}
+            }
+            """);
+
+            var tool = Assert.IsType<WireFunctionTool>(Assert.Single(options.Tools!));
+            Assert.Equal("get_weather", tool.Name);
+            var mode = Assert.IsType<RequiredChatToolMode>(options.ToolMode);
+            Assert.Equal("get_weather", mode.RequiredFunctionName);
+        }
+
+        [Theory]
+        [InlineData("true", ReasoningEffort.High)]       // canonical "enabled" value
+        [InlineData("false", ReasoningEffort.None)]
+        [InlineData("\"low\"", ReasoningEffort.Low)]
+        [InlineData("\"medium\"", ReasoningEffort.Medium)]
+        [InlineData("\"high\"", ReasoningEffort.High)]
+        [InlineData("\"HIGH\"", ReasoningEffort.High)]
+        [InlineData("\"auto\"", null)]                  // unknown strings ignored
+        [InlineData("7", null)]                          // numbers ignored
+        [InlineData("{}", null)]                         // objects ignored
+        public async Task Think_MapsToCanonicalReasoning(string thinkJson, ReasoningEffort? expected)
+        {
+            var (_, options, _) = await ParseAsync(_parser, $"{{\"think\":{thinkJson}}}");
+
+            if (expected is null)
+            {
+                Assert.Null(options.Reasoning);
+            }
+            else
+            {
+                Assert.NotNull(options.Reasoning);
+                Assert.Equal(expected, options.Reasoning!.Effort);
+            }
+        }
+
+        [Fact]
+        public async Task Think_Absent_LeavesReasoningNull_KeptOutOfAdditionalProperties()
+        {
+            // 'think' is a TOP-LEVEL field: a whitelist AdditionalProperties entry would
+            // UNCONDITIONALLY overwrite OllamaSharp's canonical Reasoning→think mapping.
+            var (_, options, _) = await ParseAsync(_parser, """
+            {"model": "m", "prompt": "hi", "think": "low", "options": {"temperature": 0.5}}
+            """);
+
+            Assert.NotNull(options.Reasoning);
+            Assert.Equal(ReasoningEffort.Low, options.Reasoning!.Effort);
+            Assert.False(options.AdditionalProperties!.ContainsKey("think"));
+        }
+    }
+
+    public class OpenAiSseEncoderToolReasoningTests
+    {
+        [Fact]
+        public async Task StreamChunk_WithFunctionCallContent_RendersToolCallsDelta()
+        {
+            var encoder = new OpenAiSseResponseEncoder();
+            var update = new ChatResponseUpdate(ChatRole.Assistant,
+            [
+                new FunctionCallContent("call_9", "get_weather", new Dictionary<string, object?>
+                {
+                    ["city"] = "Tokyo",
+                    ["days"] = 3,
+                }),
+            ]);
+
+            var raw = await CapturePipeAsync(writer => encoder.WriteStreamChunkAsync(writer, update, "m", CancellationToken.None));
+            var delta = JsonDocument.Parse(raw["data: ".Length..^2]).RootElement.GetProperty("choices")[0].GetProperty("delta");
+
+            // Tool-call-only update: NO spurious "content" key.
+            Assert.False(delta.TryGetProperty("content", out _));
+            var calls = delta.GetProperty("tool_calls");
+            var call = calls[0];
+            Assert.Equal(0, call.GetProperty("index").GetInt32());
+            Assert.Equal("call_9", call.GetProperty("id").GetString());
+            Assert.Equal("function", call.GetProperty("type").GetString());
+            Assert.Equal("get_weather", call.GetProperty("function").GetProperty("name").GetString());
+            // OpenAI arguments is a JSON-encoded STRING (round-trips to the argument dictionary).
+            var argsString = call.GetProperty("function").GetProperty("arguments").GetString()!;
+            using var argsDoc = JsonDocument.Parse(argsString);
+            Assert.Equal("Tokyo", argsDoc.RootElement.GetProperty("city").GetString());
+            Assert.Equal(3, argsDoc.RootElement.GetProperty("days").GetInt32());
+        }
+
+        [Fact]
+        public async Task StreamChunk_WithReasoningContent_RendersReasoningContent_WithoutContentKey()
+        {
+            var encoder = new OpenAiSseResponseEncoder();
+            var update = new ChatResponseUpdate(ChatRole.Assistant,
+            [
+                new TextReasoningContent("th"),
+                new TextReasoningContent("inking"),
+            ]);
+
+            var raw = await CapturePipeAsync(writer => encoder.WriteStreamChunkAsync(writer, update, "m", CancellationToken.None));
+            var delta = JsonDocument.Parse(raw["data: ".Length..^2]).RootElement.GetProperty("choices")[0].GetProperty("delta");
+
+            Assert.Equal("thinking", delta.GetProperty("reasoning_content").GetString());
+            Assert.False(delta.TryGetProperty("content", out _));
+        }
+
+        [Fact]
+        public async Task StreamChunk_UsageOnlyUpdate_RendersNoContentKey()
+        {
+            var encoder = new OpenAiSseResponseEncoder();
+            var update = new ChatResponseUpdate(null, [new UsageContent(new UsageDetails { InputTokenCount = 1 })]);
+
+            var raw = await CapturePipeAsync(writer => encoder.WriteStreamChunkAsync(writer, update, "m", CancellationToken.None));
+            var delta = JsonDocument.Parse(raw["data: ".Length..^2]).RootElement.GetProperty("choices")[0].GetProperty("delta");
+
+            Assert.False(delta.TryGetProperty("content", out _));
+            Assert.Equal(JsonValueKind.Object, delta.ValueKind);
+        }
+
+        [Fact]
+        public async Task ToolCallIndices_AreAPerStreamRunningCounter()
+        {
+            var encoder = new OpenAiSseResponseEncoder();
+            var raw = await CapturePipeAsync(async writer =>
+            {
+                await encoder.WriteStreamChunkAsync(writer, new ChatResponseUpdate(null,
+                    [new FunctionCallContent("c1", "a"), new FunctionCallContent("c2", "b")]), "m", CancellationToken.None);
+                await encoder.WriteStreamChunkAsync(writer, new ChatResponseUpdate(null,
+                    [new FunctionCallContent("c3", "c")]), "m", CancellationToken.None);
+            });
+
+            var frames = raw.Split("\n\n", StringSplitOptions.RemoveEmptyEntries);
+            var indices = frames.SelectMany(frame =>
+                JsonDocument.Parse(frame["data: ".Length..]).RootElement
+                    .GetProperty("choices")[0].GetProperty("delta").GetProperty("tool_calls").EnumerateArray())
+                .Select(call => call.GetProperty("index").GetInt32());
+            Assert.Equal(new[] { 0, 1, 2 }, indices);
+        }
+
+        [Fact]
+        public async Task StreamEnd_AfterToolCalls_UpgradesFinishReasonToToolCalls()
+        {
+            var encoder = new OpenAiSseResponseEncoder();
+            await encoder.WriteStreamChunkAsync(PipeWriter.Create(new MemoryStream()),
+                new ChatResponseUpdate(null, [new FunctionCallContent("c1", "f")]), "m", CancellationToken.None);
+
+            // null finish → upgraded; explicit Stop → upgraded; Length → passes through.
+            Assert.Equal("tool_calls", FinishOf(await CapturePipeAsync(w => encoder.WriteStreamEndAsync(w, "m", null, TimeSpan.Zero, null, CancellationToken.None))));
+            Assert.Equal("tool_calls", FinishOf(await CapturePipeAsync(w => encoder.WriteStreamEndAsync(w, "m", null, TimeSpan.Zero, ChatFinishReason.Stop, CancellationToken.None))));
+            Assert.Equal("length", FinishOf(await CapturePipeAsync(w => encoder.WriteStreamEndAsync(w, "m", null, TimeSpan.Zero, ChatFinishReason.Length, CancellationToken.None))));
+
+            static string FinishOf(string raw)
+            {
+                var first = raw.Split("\n\n", StringSplitOptions.RemoveEmptyEntries)[0];
+                return JsonDocument.Parse(first["data: ".Length..]).RootElement
+                    .GetProperty("choices")[0].GetProperty("finish_reason").GetString()!;
+            }
+        }
+
+        [Fact]
+        public async Task StreamEnd_WithoutToolCalls_KeepsPlainFinishReason()
+        {
+            var encoder = new OpenAiSseResponseEncoder();
+            var raw = await CapturePipeAsync(w => encoder.WriteStreamEndAsync(w, "m", null, TimeSpan.Zero, null, CancellationToken.None));
+            var first = raw.Split("\n\n", StringSplitOptions.RemoveEmptyEntries)[0];
+            Assert.Equal("stop", JsonDocument.Parse(first["data: ".Length..]).RootElement
+                .GetProperty("choices")[0].GetProperty("finish_reason").GetString());
+        }
+
+        [Fact]
+        public async Task NonStreaming_RendersReasoningContent_ToolCalls_AndFinishUpgrade()
+        {
+            var encoder = new OpenAiSseResponseEncoder();
+            var completion = new ChatResponse
+            {
+                Messages =
+                [
+                    new ChatMessage(ChatRole.Assistant,
+                    [
+                        new TextReasoningContent("pondering"),
+                        new TextContent("answer"),
+                        new FunctionCallContent("c1", "get_weather", new Dictionary<string, object?> { ["city"] = "Rome" }),
+                    ]),
+                ],
+                FinishReason = ChatFinishReason.Stop,
+            };
+
+            var raw = await CaptureStreamAsync(async (stream, ct) =>
+                await encoder.WriteNonStreamingResponseAsync(stream, completion, "m", TimeSpan.Zero, ct));
+
+            using var doc = JsonDocument.Parse(raw);
+            var choice = doc.RootElement.GetProperty("choices")[0];
+            var message = choice.GetProperty("message");
+            Assert.Equal("pondering", message.GetProperty("reasoning_content").GetString());
+            Assert.Equal("answer", message.GetProperty("content").GetString());
+            var call = message.GetProperty("tool_calls")[0];
+            Assert.Equal("c1", call.GetProperty("id").GetString());
+            Assert.Equal("get_weather", call.GetProperty("function").GetProperty("name").GetString());
+            Assert.Equal("Rome", JsonDocument.Parse(call.GetProperty("function").GetProperty("arguments").GetString()!).RootElement.GetProperty("city").GetString());
+            Assert.Equal("tool_calls", choice.GetProperty("finish_reason").GetString());
+        }
+
+        [Fact]
+        public async Task NonStreaming_WithoutReasoningOrToolCalls_OmitsBothKeys()
+        {
+            var encoder = new OpenAiSseResponseEncoder();
+            var completion = new ChatResponse
+            {
+                Messages = [new ChatMessage(ChatRole.Assistant, "plain")],
+                FinishReason = ChatFinishReason.Stop,
+            };
+
+            var raw = await CaptureStreamAsync(async (stream, ct) =>
+                await encoder.WriteNonStreamingResponseAsync(stream, completion, "m", TimeSpan.Zero, ct));
+
+            using var doc = JsonDocument.Parse(raw);
+            var message = doc.RootElement.GetProperty("choices")[0].GetProperty("message");
+            Assert.False(message.TryGetProperty("reasoning_content", out _));
+            Assert.False(message.TryGetProperty("tool_calls", out _));
+        }
+    }
+
+    public class OllamaNdjsonToolReasoningTests
+    {
+        [Fact]
+        public async Task StreamChunk_ChatMode_RendersThinkingAndToolCalls()
+        {
+            var encoder = new OllamaNdjsonResponseEncoder();
+            var update = new ChatResponseUpdate(ChatRole.Assistant,
+            [
+                new TextReasoningContent("thinking..."),
+                new TextContent("sure"),
+                new FunctionCallContent("c1", "get_weather", new Dictionary<string, object?>
+                {
+                    ["city"] = "Tokyo",
+                    ["days"] = 3,
+                }),
+            ]);
+
+            var raw = await CapturePipeAsync(writer => encoder.WriteStreamChunkAsync(writer, update, "m1", CancellationToken.None));
+            using var doc = JsonDocument.Parse(raw);
+            var message = doc.RootElement.GetProperty("message");
+
+            Assert.Equal("assistant", message.GetProperty("role").GetString());
+            Assert.Equal("sure", message.GetProperty("content").GetString());
+            Assert.Equal("thinking...", message.GetProperty("thinking").GetString());
+
+            var call = message.GetProperty("tool_calls")[0];
+            Assert.Equal("get_weather", call.GetProperty("function").GetProperty("name").GetString());
+            // Ollama's arguments field is a JSON OBJECT (not a string).
+            var arguments = call.GetProperty("function").GetProperty("arguments");
+            Assert.Equal(JsonValueKind.Object, arguments.ValueKind);
+            Assert.Equal("Tokyo", arguments.GetProperty("city").GetString());
+            Assert.Equal(3, arguments.GetProperty("days").GetInt32());
+        }
+
+        [Fact]
+        public async Task StreamChunk_WithoutReasoningOrToolCalls_OmitsBothKeys()
+        {
+            var encoder = new OllamaNdjsonResponseEncoder();
+            var raw = await CapturePipeAsync(writer => encoder.WriteStreamChunkAsync(
+                writer, new ChatResponseUpdate(ChatRole.Assistant, "hi"), "m1", CancellationToken.None));
+            using var doc = JsonDocument.Parse(raw);
+            var message = doc.RootElement.GetProperty("message");
+            Assert.False(message.TryGetProperty("thinking", out _));
+            Assert.False(message.TryGetProperty("tool_calls", out _));
+        }
+
+        [Fact]
+        public async Task StreamEnd_TerminalFrameStaysMinimal_NoThinkingOrToolCalls()
+        {
+            var encoder = new OllamaNdjsonResponseEncoder();
+            var raw = await CapturePipeAsync(writer => encoder.WriteStreamEndAsync(
+                writer, "m1", null, TimeSpan.FromSeconds(1), ChatFinishReason.Stop, CancellationToken.None));
+            using var doc = JsonDocument.Parse(raw);
+            var root = doc.RootElement;
+            Assert.True(root.GetProperty("done").GetBoolean());
+            Assert.False(root.TryGetProperty("thinking", out _));
+            Assert.False(root.GetProperty("message").TryGetProperty("tool_calls", out _));
+            Assert.False(root.TryGetProperty("tool_calls", out _));
+        }
+
+        [Fact]
+        public async Task GenerateMode_RendersResponseFramesWithoutMessageWrapper()
+        {
+            var encoder = new OllamaNdjsonResponseEncoder(generateShape: true);
+            var pipe = new Pipe();
+            var drain = DrainPipeAsync(pipe);
+            await encoder.WriteStreamChunkAsync(pipe.Writer,
+                new ChatResponseUpdate(ChatRole.Assistant, [new TextReasoningContent("hmm"), new TextContent("Hel")]), "m1", CancellationToken.None);
+            await encoder.WriteStreamChunkAsync(pipe.Writer,
+                new ChatResponseUpdate(null, [new TextContent("lo"), new FunctionCallContent("c1", "dropped")]), "m1", CancellationToken.None);
+            await encoder.WriteStreamEndAsync(pipe.Writer, "m1",
+                new UsageDetails { InputTokenCount = 4, OutputTokenCount = 2 }, TimeSpan.FromSeconds(1), ChatFinishReason.Stop, CancellationToken.None);
+            await pipe.Writer.CompleteAsync();
+
+            var lines = (await drain).TrimEnd('\n').Split('\n');
+            Assert.Equal(3, lines.Length);
+
+            using var first = JsonDocument.Parse(lines[0]);
+            Assert.Equal("Hel", first.RootElement.GetProperty("response").GetString());
+            Assert.Equal("hmm", first.RootElement.GetProperty("thinking").GetString());
+            Assert.False(first.RootElement.TryGetProperty("message", out _));
+            Assert.False(first.RootElement.GetProperty("done").GetBoolean());
+
+            // Second chunk: tool calls are DROPPED (the generate schema has no tool_calls).
+            using var second = JsonDocument.Parse(lines[1]);
+            Assert.Equal("lo", second.RootElement.GetProperty("response").GetString());
+            Assert.False(second.RootElement.TryGetProperty("thinking", out _));
+            Assert.False(second.RootElement.TryGetProperty("tool_calls", out _));
+
+            // Terminal frame: empty response + done + counts (minimal).
+            using var terminal = JsonDocument.Parse(lines[2]);
+            var root = terminal.RootElement;
+            Assert.Equal("", root.GetProperty("response").GetString());
+            Assert.True(root.GetProperty("done").GetBoolean());
+            Assert.Equal("stop", root.GetProperty("done_reason").GetString());
+            Assert.Equal(4, root.GetProperty("prompt_eval_count").GetInt32());
+            Assert.Equal(2, root.GetProperty("eval_count").GetInt32());
+            Assert.False(root.TryGetProperty("message", out _));
+            Assert.False(root.TryGetProperty("thinking", out _));
+        }
+
+        [Fact]
+        public async Task GenerateMode_NonStreaming_SingleFullFrameWithThinking()
+        {
+            var encoder = new OllamaNdjsonResponseEncoder(generateShape: true);
+            var completion = new ChatResponse
+            {
+                Messages =
+                [
+                    new ChatMessage(ChatRole.Assistant,
+                    [
+                        new TextReasoningContent("pondering"),
+                        new TextContent("the answer"),
+                        new FunctionCallContent("c1", "dropped"),
+                    ]),
+                ],
+                Usage = new UsageDetails { InputTokenCount = 9, OutputTokenCount = 3 },
+                FinishReason = ChatFinishReason.Stop,
+            };
+
+            var raw = await CaptureStreamAsync(async (stream, ct) =>
+                await encoder.WriteNonStreamingResponseAsync(stream, completion, "m1", TimeSpan.FromSeconds(1), ct));
+
+            using var doc = JsonDocument.Parse(raw);
+            var root = doc.RootElement;
+            Assert.Equal("the answer", root.GetProperty("response").GetString());
+            Assert.Equal("pondering", root.GetProperty("thinking").GetString());
+            Assert.False(root.TryGetProperty("message", out _));
+            Assert.False(root.TryGetProperty("tool_calls", out _));
+            Assert.True(root.GetProperty("done").GetBoolean());
+            Assert.Equal(9, root.GetProperty("prompt_eval_count").GetInt32());
+            Assert.EndsWith("\n", raw);
+        }
+    }
 }

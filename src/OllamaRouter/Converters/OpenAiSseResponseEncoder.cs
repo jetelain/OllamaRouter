@@ -23,6 +23,8 @@ public sealed class OpenAiSseResponseEncoder : IChatResponseEncoder
     private static readonly byte[] SseDataPrefix = Encoding.ASCII.GetBytes("data: ");
 
     private string? _responseId;
+    private bool _sawToolCalls; // task #213: terminal finish_reason upgrade to "tool_calls".
+    private int _toolCallIndex; // task #213: per-stream running tool-call delta index.
 
     public string ContentType => "text/event-stream";
 
@@ -39,10 +41,13 @@ public sealed class OpenAiSseResponseEncoder : IChatResponseEncoder
         CancellationToken cancellationToken)
     {
         var deltaRole = update.Role.HasValue ? update.Role.Value.ToString() : null;
-        // ChatResponseUpdate.Text is non-nullable (empty string when there are no contents):
-        // emit "content" only when the update actually carries content parts, so a bare update
-        // renders the spec's empty delta {"delta":{}} (explicitly-empty text still emits "").
-        var deltaContent = update.Contents.Count > 0 ? update.Text : null;
+        // ChatResponseUpdate.Text concatenates TextContent ONLY: emit "content" when the update
+        // actually carries at least one text part, so a reasoning-only / tool-call-only / usage-only
+        // update renders NO spurious "content":"" (a truly empty update still renders the spec's
+        // empty delta {}). Task #213: reasoning_content + tool_calls deltas join the delta object.
+        var deltaContent = HasText(update) ? update.Text : null;
+        var deltaReasoning = ExtractReasoning(update);
+        var deltaToolCalls = ExtractToolCalls(update);
 
         return RentedFrameWriter.WriteToPipeAsync(writer, EstimateSize(modelName, deltaContent?.Length ?? 0), (frame, json) =>
         {
@@ -60,6 +65,16 @@ public sealed class OpenAiSseResponseEncoder : IChatResponseEncoder
             if (deltaContent is not null)
             {
                 json.WriteString("content", deltaContent);
+            }
+
+            if (deltaReasoning.Length > 0)
+            {
+                json.WriteString("reasoning_content", deltaReasoning);
+            }
+
+            if (deltaToolCalls.Count > 0)
+            {
+                RenderToolCalls(json, deltaToolCalls);
             }
 
             json.WriteEndObject();
@@ -94,7 +109,7 @@ public sealed class OpenAiSseResponseEncoder : IChatResponseEncoder
         ChatFinishReason? finishReason,
         CancellationToken cancellationToken)
     {
-        var finishReasonWire = ProtocolConverterJsonHelpers.ToWireFinishReason(finishReason);
+        var finishReasonWire = ResolveFinishReasonWire(finishReason);
 
         await RentedFrameWriter.WriteToPipeAsync(writer, EstimateSize(modelName), (frame, json) =>
         {
@@ -140,7 +155,16 @@ public sealed class OpenAiSseResponseEncoder : IChatResponseEncoder
         CancellationToken cancellationToken)
     {
         var content = ProtocolConverterJsonHelpers.ExtractAssistantText(completion);
-        var finishReasonWire = ProtocolConverterJsonHelpers.ToWireFinishReason(completion.FinishReason);
+        var reasoning = ProtocolConverterJsonHelpers.ExtractAssistantReasoning(completion);
+        var toolCalls = ProtocolConverterJsonHelpers.ExtractAssistantToolCalls(completion);
+        // Mark BEFORE resolving the finish reason (RenderToolCalls runs inside the render
+        // delegate, which executes after the finish-reason string has been captured).
+        if (toolCalls.Count > 0)
+        {
+            _sawToolCalls = true;
+        }
+
+        var finishReasonWire = ResolveFinishReasonWire(completion.FinishReason);
         UsageDetails? usage = completion.Usage;
 
         return RentedFrameWriter.WriteToStreamAsync(responseStream, EstimateSize(modelName, content.Length), (frame, json) =>
@@ -157,6 +181,16 @@ public sealed class OpenAiSseResponseEncoder : IChatResponseEncoder
             json.WriteStartObject("message");
             json.WriteString("role", "assistant");
             json.WriteString("content", content);
+            if (reasoning.Length > 0)
+            {
+                json.WriteString("reasoning_content", reasoning);
+            }
+
+            if (toolCalls.Count > 0)
+            {
+                RenderToolCalls(json, toolCalls);
+            }
+
             json.WriteEndObject();
             json.WriteString("finish_reason", finishReasonWire);
             json.WriteEndObject();
@@ -172,6 +206,84 @@ public sealed class OpenAiSseResponseEncoder : IChatResponseEncoder
             json.Flush();
         }, cancellationToken);
     }
+
+    /// <summary>
+    /// Task #213: OpenAI-faithful finish_reason — upgrades a null / "stop" finish to
+    /// "tool_calls" when the stream (or the non-streaming completion) rendered tool calls;
+    /// explicit reasons (e.g. "length") pass through <see cref="ProtocolConverterJsonHelpers.ToWireFinishReason"/>
+    /// unchanged.
+    /// </summary>
+    private string ResolveFinishReasonWire(ChatFinishReason? finishReason)
+        => !_sawToolCalls || (finishReason is not null && finishReason != ChatFinishReason.Stop)
+            ? ProtocolConverterJsonHelpers.ToWireFinishReason(finishReason)
+            : "tool_calls";
+
+    /// <summary>
+    /// Task #213: renders <c>tool_calls</c> entries (streaming delta or non-streaming message —
+    /// identical field order): <c>{"index":N,"id":…,"type":"function","function":{"name":…,"arguments":
+    /// "&lt;JSON string&gt;"}}</c>. Each <see cref="FunctionCallContent"/> is a COMPLETE call from both
+    /// native client bindings (streaming fragments are accumulated internally); <c>index</c> is a
+    /// per-stream running counter and <c>id</c> is omitted when empty.
+    /// </summary>
+    private void RenderToolCalls(Utf8JsonWriter json, IList<FunctionCallContent> toolCalls)
+    {
+        _sawToolCalls = true;
+        json.WriteStartArray("tool_calls");
+        foreach (var call in toolCalls)
+        {
+            json.WriteStartObject();
+            json.WriteNumber("index", _toolCallIndex++);
+            if (!string.IsNullOrEmpty(call.CallId))
+            {
+                json.WriteString("id", call.CallId);
+            }
+
+            json.WriteString("type", "function");
+            json.WriteStartObject("function");
+            json.WriteString("name", call.Name);
+            json.WriteString("arguments", ConverterOptionMappers.SerializeToolArguments(call.Arguments));
+            json.WriteEndObject();
+            json.WriteEndObject();
+        }
+
+        json.WriteEndArray();
+    }
+
+    private static bool HasText(ChatResponseUpdate update)
+    {
+        foreach (var content in update.Contents)
+        {
+            if (content is TextContent)
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    /// <summary>
+    /// Concatenation of the update's <see cref="TextReasoningContent"/> parts ("" when absent).
+    /// </summary>
+    private static string ExtractReasoning(ChatResponseUpdate update)
+    {
+        var builder = new StringBuilder();
+        foreach (var content in update.Contents)
+        {
+            if (content is TextReasoningContent reasoning)
+            {
+                builder.Append(reasoning.Text);
+            }
+        }
+
+        return builder.ToString();
+    }
+
+    /// <summary>
+    /// The update's <see cref="FunctionCallContent"/> parts (empty when absent).
+    /// </summary>
+    private static List<FunctionCallContent> ExtractToolCalls(ChatResponseUpdate update)
+        => [.. update.Contents.OfType<FunctionCallContent>()];
 
     /// <summary>
     /// id + object + created (unix seconds) + model — the common head of every SSE chunk frame.

@@ -38,6 +38,22 @@ public sealed class OllamaRequestDto
     /// <summary>Generation options; the entire dictionary is passed through to ChatOptions.AdditionalProperties.</summary>
     [JsonPropertyName("options")]
     public Dictionary<string, JsonElement>? Options { get; set; }
+
+    /// <summary>Tool definitions (identical wire shape to the OpenAI <c>tools</c> array; task #213).</summary>
+    [JsonPropertyName("tools")]
+    public List<OpenAiToolDefinitionDto>? Tools { get; set; }
+
+    /// <summary>
+    /// Tool constraint (string "none"/"auto"/"required" or a <c>{"type":"function","function":{"name":…}}</c>
+    /// object). Defensive: the native Ollama API does not document <c>tool_choice</c>, but tolerant
+    /// parsing carries it canonically when present (task #213).
+    /// </summary>
+    [JsonPropertyName("tool_choice")]
+    public JsonElement? ToolChoice { get; set; }
+
+    /// <summary>Top-level thinking switch: bool or "low"/"medium"/"high" string (task #213).</summary>
+    [JsonPropertyName("think")]
+    public JsonElement? Think { get; set; }
 }
 
 public sealed class OllamaChatMessageDto
@@ -121,6 +137,33 @@ public sealed class OpenAiChatRequestDto
 
     [JsonPropertyName("response_format")]
     public OpenAiResponseFormatDto? ResponseFormat { get; set; }
+
+    /// <summary>Tool definitions (task #213).</summary>
+    [JsonPropertyName("tools")]
+    public List<OpenAiToolDefinitionDto>? Tools { get; set; }
+
+    /// <summary>
+    /// Tolerant of BOTH shapes — the string forms ("none"/"auto"/"required") and the named-function
+    /// object form <c>{"type":"function","function":{"name":…}}</c> — so a type mismatch can never
+    /// fail deserialization (task #213).
+    /// </summary>
+    [JsonPropertyName("tool_choice")]
+    public JsonElement? ToolChoice { get; set; }
+
+    /// <summary>
+    /// OpenAI reasoning effort ("minimal"/"low"/"medium"/"high"/"xhigh"/"none"); JsonElement so a
+    /// non-string kind can never fail deserialization (task #213).
+    /// </summary>
+    [JsonPropertyName("reasoning_effort")]
+    public JsonElement? ReasoningEffort { get; set; }
+
+    /// <summary>
+    /// Generation options object. The router injects <c>options.num_ctx</c> into /v1/* bodies too
+    /// (dynamic context sizing / overflow clamping); the parser extracts ONLY <c>num_ctx</c> from
+    /// this dictionary (task #213).
+    /// </summary>
+    [JsonPropertyName("options")]
+    public Dictionary<string, JsonElement>? Options { get; set; }
 }
 
 public sealed class OpenAiChatMessageDto
@@ -173,6 +216,38 @@ public sealed class OpenAiResponseFormatDto
     /// <summary>"text" or "json_object".</summary>
     [JsonPropertyName("type")]
     public string? Type { get; set; }
+}
+
+/// <summary>
+/// A tool DEFINITION entry (the <c>tools</c> array), not a tool CALL. The OpenAI and Ollama
+/// wire shapes are identical (<c>{"type":"function","function":{"name","description","parameters"}}</c>),
+/// so one shared DTO pair serves both inbound parsers (task #213).
+/// </summary>
+public sealed class OpenAiToolDefinitionDto
+{
+    /// <summary>"function" in both APIs (case-sensitive); other kinds are skipped by the mapper.</summary>
+    [JsonPropertyName("type")]
+    public string? Type { get; set; }
+
+    [JsonPropertyName("function")]
+    public OpenAiToolDefinitionFunctionDto? Function { get; set; }
+}
+
+public sealed class OpenAiToolDefinitionFunctionDto
+{
+    [JsonPropertyName("name")]
+    public string? Name { get; set; }
+
+    [JsonPropertyName("description")]
+    public string? Description { get; set; }
+
+    /// <summary>
+    /// JSON Schema object (OpenAI and Ollama are identical here — an object, unlike OpenAI's
+    /// tool-CALL arguments which are a JSON-encoded string). Non-object kinds are ignored by the
+    /// mapper, which then falls back to the MEAI default <c>{}</c> schema (task #213).
+    /// </summary>
+    [JsonPropertyName("parameters")]
+    public JsonElement? Parameters { get; set; }
 }
 
 // ------------------------------------------------------------------

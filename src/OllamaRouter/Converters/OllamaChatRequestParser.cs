@@ -74,7 +74,7 @@ public sealed class OllamaChatRequestParser : IChatRequestConverter
             }
         }
 
-        return (messages, BuildOptions(request.Options), modelName);
+        return (messages, BuildOptions(request), modelName);
     }
 
     private static ChatMessage MapChatMessage(OllamaChatMessageDto dto)
@@ -146,9 +146,18 @@ public sealed class OllamaChatRequestParser : IChatRequestConverter
         };
     }
 
-    private static ChatOptions BuildOptions(Dictionary<string, JsonElement>? options)
+    private static ChatOptions BuildOptions(OllamaRequestDto request)
     {
         var chatOptions = new ChatOptions();
+
+        // Task #213: tool calling + thinking. 'think' is a TOP-LEVEL Ollama field — it is
+        // deliberately kept OUT of AdditionalProperties (OllamaSharp 5.5.2's whitelist would
+        // UNCONDITIONALLY overwrite its canonical Reasoning→think mapping via Convert.ToString).
+        chatOptions.Tools = ConverterOptionMappers.MapTools(request.Tools);
+        chatOptions.ToolMode = ConverterOptionMappers.MapToolMode(request.ToolChoice);
+        chatOptions.Reasoning = ConverterOptionMappers.MapOllamaThink(request.Think);
+
+        var options = request.Options;
         if (options is null)
         {
             return chatOptions;

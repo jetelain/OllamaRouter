@@ -415,6 +415,82 @@ public class OllamaChatClientTests
     }
 
     [Fact]
+    public async Task GetStreamingResponse_BoxedIntNumCtx_ReachesTheWireAsOptionsNumCtx()
+    {
+        // Task #213 (the num_ctx sibling of the #184 use_mmap seam): BuildNarrowedOptions copies
+        // num_ctx through ONLY when the incoming value is a BOXED int — OllamaSharp 5.5.2's
+        // Convert.ToInt32 whitelist entry then emits options.num_ctx on the outgoing /api/chat
+        // body (the router's dynamic sizing / overflow clamping injects it into the request body).
+        var handler = new FakeOllamaHandler(Ndjson(
+            """{"model":"m","message":{"role":"assistant","content":"ok"},"done":true,"done_reason":"stop"}"""));
+
+        using var client = CreateClient(handler);
+        var options = new ChatOptions
+        {
+            ModelId = "m",
+        };
+        options.AdditionalProperties = new AdditionalPropertiesDictionary
+        {
+            ["num_ctx"] = 32768, // BOXED int (the parser's value shape)
+        };
+        await client.GetStreamingResponseAsync([new ChatMessage(ChatRole.User, "hi")], options).ToListAsync();
+
+        var body = await ParseBodyAsync(handler);
+        Assert.Equal(32768, body.GetProperty("options").GetProperty("num_ctx").GetInt32());
+    }
+
+    [Fact]
+    public async Task GetStreamingResponse_BoxedIntNumCtx_WithJsonElementUseMmap_OnlyNumCtxReachesWire()
+    {
+        // The two single-key exceptions compose: a boxed-int num_ctx survives while a
+        // client-sent JsonElement use_mmap stays dropped (the (bool?)v cast would reject it).
+        var handler = new FakeOllamaHandler(Ndjson(
+            """{"model":"m","message":{"role":"assistant","content":"ok"},"done":true,"done_reason":"stop"}"""));
+
+        using var client = CreateClient(handler);
+        var options = new ChatOptions
+        {
+            ModelId = "m",
+        };
+        options.AdditionalProperties = new AdditionalPropertiesDictionary
+        {
+            ["use_mmap"] = JsonSerializer.SerializeToElement(true), // JsonElement — stays dropped
+            ["num_ctx"] = 4096,
+        };
+        await client.GetStreamingResponseAsync([new ChatMessage(ChatRole.User, "hi")], options).ToListAsync();
+
+        var raw = handler.RequestBodies.Single();
+        var body = JsonDocument.Parse(raw).RootElement;
+        Assert.Equal(4096, body.GetProperty("options").GetProperty("num_ctx").GetInt32());
+        Assert.DoesNotContain("use_mmap", raw, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public async Task GetStreamingResponse_JsonElementNumCtx_StaysDropped_NoCrash()
+    {
+        // The value-shape trap (same as use_mmap): the native Convert.ToInt32 whitelist entry
+        // rejects a JsonElement, so a client-sent JsonElement num_ctx must stay dropped.
+        var handler = new FakeOllamaHandler(Ndjson(
+            """{"model":"m","message":{"role":"assistant","content":"ok"},"done":true,"done_reason":"stop"}"""));
+
+        using var client = CreateClient(handler);
+        var options = new ChatOptions
+        {
+            ModelId = "m",
+        };
+        options.AdditionalProperties = new AdditionalPropertiesDictionary
+        {
+            ["num_ctx"] = JsonSerializer.SerializeToElement(8192), // JsonElement — NOT a boxed int
+            ["repeat_penalty"] = 1.2,                              // boxed double — stays dropped
+        };
+        await client.GetStreamingResponseAsync([new ChatMessage(ChatRole.User, "hi")], options).ToListAsync();
+
+        var raw = handler.RequestBodies.Single();
+        Assert.DoesNotContain("num_ctx", raw, StringComparison.Ordinal);
+        Assert.DoesNotContain("repeat_penalty", raw, StringComparison.Ordinal);
+    }
+
+    [Fact]
     public async Task GetStreamingResponse_FunctionToolsSerialized_WithoutToolChoice()
     {
         var handler = new FakeOllamaHandler(Ndjson(

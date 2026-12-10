@@ -90,6 +90,40 @@ internal static class ProtocolConverterJsonHelpers
     }
 
     /// <summary>
+    /// Extracts the concatenated <see cref="TextReasoningContent"/> texts of the LAST assistant
+    /// message ("" when absent — task #213: reasoning wire rendering).
+    /// </summary>
+    public static string ExtractAssistantReasoning(ChatResponse completion)
+    {
+        var lastAssistant = completion.Messages.LastOrDefault(m => m.Role == ChatRole.Assistant);
+        if (lastAssistant is null)
+        {
+            return string.Empty;
+        }
+
+        var builder = new System.Text.StringBuilder();
+        foreach (var content in lastAssistant.Contents)
+        {
+            if (content is TextReasoningContent reasoning)
+            {
+                builder.Append(reasoning.Text);
+            }
+        }
+
+        return builder.ToString();
+    }
+
+    /// <summary>
+    /// Extracts the <see cref="FunctionCallContent"/> calls of the LAST assistant message
+    /// (empty when absent — task #213: tool_calls wire rendering). Both native client bindings
+    /// deliver each call as ONE complete content (streaming fragments are accumulated internally),
+    /// so every call is treated as a complete invocation.
+    /// </summary>
+    public static IList<FunctionCallContent> ExtractAssistantToolCalls(ChatResponse completion)
+        => completion.Messages.LastOrDefault(m => m.Role == ChatRole.Assistant)?.Contents.OfType<FunctionCallContent>().ToList()
+           ?? [];
+
+    /// <summary>
     /// Explicit, allocation-conscious JSON value walker supporting the value shapes the canonical
     /// layer can actually carry (the <see cref="JsonToValue(JsonElement)"/> output rules):
     /// string / long / int / double / bool / JsonElement / Dictionary / list / null.

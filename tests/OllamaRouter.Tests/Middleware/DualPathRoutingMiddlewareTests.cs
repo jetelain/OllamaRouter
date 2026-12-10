@@ -1163,6 +1163,269 @@ public class DualPathRoutingMiddlewareTests
     }
 
     // ------------------------------------------------------------------
+    //  Task #213: converter dispatch — tools, reasoning, dynamic num_ctx, /api/generate
+    // ------------------------------------------------------------------
+
+    [Fact]
+    public async Task OpenAiChat_ToOllamaTarget_ToolsReasoningNumCtx_ConverterPath_PreservesEverything()
+    {
+        // AC1: tools + tool_choice + reasoning_effort + options.num_ctx reach the Ollama target's
+        // canonical IChatClient (num_ctx as a BOXED int — the #184/#213 narrowing seam shape), and
+        // the SSE output carries tool_calls + reasoning_content + the finish_reason upgrade.
+        var context = BuildContext("/v1/chat/completions", """
+            {
+              "model": "llama3",
+              "stream": true,
+              "messages": [ { "role": "user", "content": "weather?" } ],
+              "tools": [
+                { "type": "function", "function": {
+                  "name": "get_weather", "description": "weather lookup",
+                  "parameters": { "type": "object", "properties": { "city": { "type": "string" } } }
+                } }
+              ],
+              "tool_choice": "required",
+              "reasoning_effort": "high",
+              "options": { "num_ctx": 32768, "repeat_penalty": 1.2 }
+            }
+            """);
+        var client = new FakeChatClient(new List<ChatResponseUpdate>
+        {
+            new(ChatRole.Assistant, [new TextReasoningContent("pondering")]),
+            new(ChatRole.Assistant,
+            [
+                new TextContent("sure "),
+                new FunctionCallContent("call_1", "get_weather", new Dictionary<string, object?> { ["city"] = "Tokyo" }),
+            ]),
+            new(null, [new UsageContent(new UsageDetails { InputTokenCount = 5, OutputTokenCount = 2, TotalTokenCount = 7 })])
+        });
+
+        var forwarder = new Mock<IHttpForwarder>();
+        var streak = new Mock<ITargetFailureStreakService>();
+        var sut = BuildSut(_ => Task.CompletedTask, HeterogeneousFleetOptions(), new RoutingTarget(Local),
+            new FakeTargetChatClientProvider(new Dictionary<string, IChatClient> { [Local] = client }),
+            forwarder, streak, out _);
+
+        await sut.InvokeAsync(context);
+
+        Assert.Equal(200, context.Response.StatusCode);
+        Assert.Equal("converter", context.Response.Headers["X-OllamaRouter-Dispatch-Mode"].ToString());
+
+        // Canonical mapping on the target's IChatClient.
+        var (_, options) = client.LastRequest!.Value;
+        Assert.NotNull(options);
+        Assert.NotNull(options!.Tools);
+        Assert.Single(options.Tools!);
+        var mode = Assert.IsType<RequiredChatToolMode>(options.ToolMode);
+        Assert.Null(mode.RequiredFunctionName); // "required" → RequireAny
+        Assert.Equal(ReasoningEffort.High, options.Reasoning!.Effort);
+        Assert.NotNull(options.AdditionalProperties);
+        Assert.Equal(32768, Assert.IsType<int>(options.AdditionalProperties!["num_ctx"])); // BOXED int
+        Assert.Equal(1, options.AdditionalProperties!.Count); // repeat_penalty NOT extracted
+
+        // SSE output: reasoning_content + tool_calls + finish_reason upgrade.
+        var body = ReadBody(context);
+        Assert.Contains("\"reasoning_content\":\"pondering\"", body, StringComparison.Ordinal);
+        Assert.Contains("\"tool_calls\"", body, StringComparison.Ordinal);
+        Assert.Contains("\"name\":\"get_weather\"", body, StringComparison.Ordinal);
+        Assert.Contains("\"finish_reason\":\"tool_calls\"", body, StringComparison.Ordinal);
+        Assert.Contains("data: [DONE]", body, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public async Task OpenAiChat_ToOllamaTarget_ToolsReasoningNumCtx_NonStreaming_EmitsAllOnTheMessage()
+    {
+        // AC1 (non-streaming): the single chat.completion object carries reasoning_content +
+        // tool_calls + the finish upgrade, and num_ctx survives the parse as a boxed int.
+        var context = BuildContext("/v1/chat/completions", """
+            {
+              "model": "llama3",
+              "stream": false,
+              "messages": [ { "role": "user", "content": "weather?" } ],
+              "tools": [ { "type": "function", "function": { "name": "get_weather" } } ],
+              "reasoning_effort": "low",
+              "options": { "num_ctx": 8192 }
+            }
+            """);
+        var client = new FakeChatClient(new ChatResponse
+        {
+            ModelId = "llama3",
+            FinishReason = ChatFinishReason.Stop,
+            Messages =
+            [
+                new ChatMessage(ChatRole.Assistant,
+                [
+                    new TextReasoningContent("pondering"),
+                    new TextContent("sure"),
+                    new FunctionCallContent("call_1", "get_weather", new Dictionary<string, object?> { ["city"] = "Rome" }),
+                ]),
+            ],
+        });
+
+        var forwarder = new Mock<IHttpForwarder>();
+        var streak = new Mock<ITargetFailureStreakService>();
+        var sut = BuildSut(_ => Task.CompletedTask, HeterogeneousFleetOptions(), new RoutingTarget(Local),
+            new FakeTargetChatClientProvider(new Dictionary<string, IChatClient> { [Local] = client }),
+            forwarder, streak, out _);
+
+        await sut.InvokeAsync(context);
+
+        Assert.Equal(200, context.Response.StatusCode);
+        var (_, options) = client.LastRequest!.Value;
+        Assert.Equal(ReasoningEffort.Low, options!.Reasoning!.Effort);
+        Assert.Equal(8192, Assert.IsType<int>(options.AdditionalProperties!["num_ctx"]));
+
+        var body = ReadBody(context);
+        Assert.Contains("\"object\":\"chat.completion\"", body, StringComparison.Ordinal);
+        Assert.Contains("\"reasoning_content\":\"pondering\"", body, StringComparison.Ordinal);
+        Assert.Contains("\"tool_calls\"", body, StringComparison.Ordinal);
+        Assert.Contains("\"finish_reason\":\"tool_calls\"", body, StringComparison.Ordinal);
+        Assert.DoesNotContain("data: [DONE]", body, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public async Task OllamaChat_ToOpenAiTarget_ToolsAndThink_ConverterPath_EmitsToolCallsAndThinking()
+    {
+        // AC2: inbound tools + tool_choice + think reach the OpenAI target's canonical client;
+        // the NDJSON output carries message.tool_calls (object arguments) + message.thinking.
+        var context = BuildContext("/api/chat", """
+            {
+              "model": "openai/gpt-4o",
+              "stream": true,
+              "messages": [ { "role": "user", "content": "weather?" } ],
+              "tools": [
+                { "type": "function", "function": {
+                  "name": "get_weather", "description": "weather lookup",
+                  "parameters": { "type": "object", "properties": { "city": { "type": "string" } } }
+                } }
+              ],
+              "tool_choice": { "type": "function", "function": { "name": "get_weather" } },
+              "think": "low"
+            }
+            """);
+        var client = new FakeChatClient(new List<ChatResponseUpdate>
+        {
+            new(ChatRole.Assistant,
+            [
+                new TextReasoningContent("pondering"),
+                new TextContent("sure"),
+                new FunctionCallContent("call_1", "get_weather", new Dictionary<string, object?> { ["city"] = "Tokyo", ["days"] = 3 }),
+            ]),
+            new(null, [new UsageContent(new UsageDetails { InputTokenCount = 5, OutputTokenCount = 2, TotalTokenCount = 7 })])
+        });
+
+        var forwarder = new Mock<IHttpForwarder>();
+        var streak = new Mock<ITargetFailureStreakService>();
+        var sut = BuildSut(_ => Task.CompletedTask, HeterogeneousFleetOptions(), new RoutingTarget(OpenRouter),
+            new FakeTargetChatClientProvider(new Dictionary<string, IChatClient> { [OpenRouter] = client }),
+            forwarder, streak, out _);
+
+        await sut.InvokeAsync(context);
+
+        Assert.Equal(200, context.Response.StatusCode);
+        Assert.Equal("converter", context.Response.Headers["X-OllamaRouter-Dispatch-Mode"].ToString());
+
+        var (_, options) = client.LastRequest!.Value;
+        Assert.NotNull(options);
+        Assert.Single(options!.Tools!);
+        var mode = Assert.IsType<RequiredChatToolMode>(options.ToolMode);
+        Assert.Equal("get_weather", mode.RequiredFunctionName);
+        Assert.Equal(ReasoningEffort.Low, options.Reasoning!.Effort);
+
+        var body = ReadBody(context);
+        Assert.Contains("\"thinking\":\"pondering\"", body, StringComparison.Ordinal);
+        Assert.Contains("\"tool_calls\"", body, StringComparison.Ordinal);
+        Assert.Contains("\"name\":\"get_weather\"", body, StringComparison.Ordinal);
+        // Ollama arguments are a JSON OBJECT (not a string): round-trips through JsonDocument.
+        using (var doc = System.Text.Json.JsonDocument.Parse(FirstLineWith(body, "tool_calls")))
+        {
+            var arguments = doc.RootElement.GetProperty("message").GetProperty("tool_calls")[0]
+                .GetProperty("function").GetProperty("arguments");
+            Assert.Equal(System.Text.Json.JsonValueKind.Object, arguments.ValueKind);
+            Assert.Equal("Tokyo", arguments.GetProperty("city").GetString());
+        }
+
+        Assert.Contains("\"done\":true", body, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public async Task ApiGenerate_ToOpenAiTarget_EmitsGenerateResponseShapeFrames()
+    {
+        // AC3: /api/generate → OpenAI target emits {"response":…,"done":…} NDJSON frames (no
+        // message wrapper), "thinking" when reasoning is present, done frame with counts.
+        var context = BuildContext("/api/generate", """
+            { "model": "openai/gpt-4o", "prompt": "hi" }
+            """);
+        var client = new FakeChatClient(new List<ChatResponseUpdate>
+        {
+            new(ChatRole.Assistant, [new TextReasoningContent("hmm"), new TextContent("Hel")]),
+            new(null, [new TextContent("lo")]),
+            new(null, [new UsageContent(new UsageDetails { InputTokenCount = 4, OutputTokenCount = 2, TotalTokenCount = 6 })])
+        });
+
+        var forwarder = new Mock<IHttpForwarder>();
+        var streak = new Mock<ITargetFailureStreakService>();
+        var sut = BuildSut(_ => Task.CompletedTask, HeterogeneousFleetOptions(), new RoutingTarget(OpenRouter),
+            new FakeTargetChatClientProvider(new Dictionary<string, IChatClient> { [OpenRouter] = client }),
+            forwarder, streak, out _);
+
+        await sut.InvokeAsync(context);
+
+        Assert.Equal(200, context.Response.StatusCode);
+        Assert.Equal("application/x-ndjson", context.Response.ContentType);
+        Assert.Equal("converter", context.Response.Headers["X-OllamaRouter-Dispatch-Mode"].ToString());
+
+        var body = ReadBody(context);
+        var lines = body.TrimEnd('\n').Split('\n');
+        Assert.True(lines.Length >= 3);
+
+        using var first = System.Text.Json.JsonDocument.Parse(lines[0]);
+        Assert.Equal("Hel", first.RootElement.GetProperty("response").GetString());
+        Assert.Equal("hmm", first.RootElement.GetProperty("thinking").GetString());
+        Assert.False(first.RootElement.TryGetProperty("message", out _));
+        Assert.False(first.RootElement.GetProperty("done").GetBoolean());
+
+        var terminal = System.Text.Json.JsonDocument.Parse(lines[^1]).RootElement;
+        Assert.Equal("", terminal.GetProperty("response").GetString());
+        Assert.True(terminal.GetProperty("done").GetBoolean());
+        Assert.Equal(4, terminal.GetProperty("prompt_eval_count").GetInt32());
+        Assert.Equal(2, terminal.GetProperty("eval_count").GetInt32());
+        Assert.DoesNotContain("\"message\"", body, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public async Task ApiGenerate_ToOllamaTarget_StaysYarpFastPath()
+    {
+        // AC3 (negative): /api/generate → Ollama target is SAME protocol — the converter is
+        // never taken (byte-identical YARP forward).
+        var context = BuildContext("/api/generate", """
+            { "model": "llama3", "prompt": "hi" }
+            """);
+        var client = new FakeChatClient(new List<ChatResponseUpdate>());
+
+        var forwarder = new Mock<IHttpForwarder>();
+        SetupForwarderServing(forwarder, async (c, _, _) =>
+        {
+            c.Response.ContentType = "application/x-ndjson";
+            await c.Response.WriteAsync("{\"model\":\"llama3\",\"response\":\"ok\",\"done\":true}\n");
+        });
+        var streak = new Mock<ITargetFailureStreakService>();
+        var sut = BuildSut(_ => Task.CompletedTask, HeterogeneousFleetOptions(), new RoutingTarget(Local),
+            new FakeTargetChatClientProvider(new Dictionary<string, IChatClient> { [Local] = client }),
+            forwarder, streak, out _);
+
+        await sut.InvokeAsync(context);
+
+        Assert.Equal(200, context.Response.StatusCode);
+        Assert.Contains("\"response\":\"ok\"", ReadBody(context), StringComparison.Ordinal);
+        Assert.Equal("yarp", context.Response.Headers["X-OllamaRouter-Dispatch-Mode"].ToString());
+        Assert.False(client.WasInvoked);
+    }
+
+    // The first NDJSON line containing the given marker (for frame-level assertions).
+    private static string FirstLineWith(string body, string marker)
+        => body.Split('\n').First(line => line.Contains(marker, StringComparison.Ordinal));
+
+    // ------------------------------------------------------------------
     //  Helpers
     // ------------------------------------------------------------------
 

@@ -276,6 +276,37 @@ public sealed class OpenAIChatRequestParser : IChatRequestConverter
                 break;
         }
 
+        // Task #213: tool calling + reasoning + router-injected num_ctx.
+        chatOptions.Tools = ConverterOptionMappers.MapTools(request.Tools);
+        chatOptions.ToolMode = ConverterOptionMappers.MapToolMode(request.ToolChoice);
+        chatOptions.Reasoning = ConverterOptionMappers.MapOpenAiReasoningEffort(request.ReasoningEffort);
+        ExtractNumCtx(request.Options, chatOptions);
+
         return chatOptions;
+    }
+
+    /// <summary>
+    /// Extracts ONLY <c>options.num_ctx</c> (a positive int) into
+    /// <see cref="ChatOptions.AdditionalProperties"/> as a BOXED <see cref="int"/> (task #213):
+    /// OllamaSharp 5.5.2's native option mapper casts the raw AdditionalProperties value with
+    /// <c>Convert.ToInt32</c>, so a <see cref="JsonElement"/> would throw — the router's dynamic
+    /// sizing / overflow clamping injects <c>options.num_ctx</c> into /v1/* request BODIES, and
+    /// <c>OllamaChatClient.BuildNarrowedOptions</c> copies exactly this boxed-int key through the
+    /// narrowing so the sized context window reaches the Ollama daemon. NO other options keys are
+    /// extracted (the narrowing drops them on the wire anyway).
+    /// </summary>
+    private static void ExtractNumCtx(Dictionary<string, JsonElement>? options, ChatOptions chatOptions)
+    {
+        if (options is null ||
+            !options.TryGetValue("num_ctx", out var numCtx) ||
+            numCtx.ValueKind != JsonValueKind.Number ||
+            !numCtx.TryGetInt32(out var value) ||
+            value <= 0)
+        {
+            return;
         }
-        }
+
+        chatOptions.AdditionalProperties ??= new AdditionalPropertiesDictionary();
+        chatOptions.AdditionalProperties["num_ctx"] = value; // BOXED int — the only shape the native mapper accepts.
+    }
+}

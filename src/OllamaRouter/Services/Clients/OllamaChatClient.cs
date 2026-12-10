@@ -24,9 +24,11 @@ namespace OllamaRouter.Services.Clients;
 /// upstream error (different classification);</item>
 /// <item><b>Options narrowing</b> (maintainer decision): standard <see cref="ChatOptions"/>
 /// properties are copied into a fresh options object; <see cref="ChatOptions.AdditionalProperties"/>
-/// is DROPPED (which also neutralizes the native mapper's ~35-name Ollama option whitelist —
-/// <c>num_ctx</c>, <c>repeat_penalty</c>, <c>keep_alive</c>, ... never reach the wire) and
-/// <see cref="ChatOptions.Instructions"/> is dropped (the old client never mapped it either).
+/// is DROPPED wholesale (which also neutralizes the native mapper's ~35-name Ollama option
+/// whitelist — <c>repeat_penalty</c>, <c>keep_alive</c>, ... never reach the wire) EXCEPT the two
+/// boxed-value exceptions below (<c>use_mmap</c> as boxed-bool-true, task #184; <c>num_ctx</c> as
+/// boxed-int, task #213) and <see cref="ChatOptions.Instructions"/> which is dropped (the old
+/// client never mapped it either).
 /// <see cref="ChatOptions.ToolMode"/> is copied through but IGNORED by the native mapper —
 /// OllamaSharp 5.5.2 has no <c>tool_choice</c> member, so tool CONSTRAINTS are dropped by design
 /// (tools themselves round-trip: function schemas out, <c>tool_calls</c> in);</item>
@@ -58,10 +60,10 @@ namespace OllamaRouter.Services.Clients;
 /// <para>
 /// v1 limitations (documented in the README "Converter dispatch limitations" note):
 /// <c>tool_choice</c>/<see cref="ChatOptions.ToolMode"/> dropped; Ollama-specific request options
-/// dropped (no <c>AdditionalProperties</c> pass-through); <c>CachedInputTokenCount</c> no longer
-/// surfaced (the 5.5.2 done-frame DTO has no <c>prompt_eval_cached_count</c>); <c>Usage</c> is
-/// always present (0/0 when the daemon omits counts); response WIRE rendering of reasoning in
-/// converted streams remains an encoder limitation (neither encoder emits reasoning on the wire).
+/// dropped (no <c>AdditionalProperties</c> pass-through except the boxed <c>use_mmap</c> /
+/// <c>num_ctx</c> exceptions); <c>CachedInputTokenCount</c> no longer surfaced (the 5.5.2 done-frame
+/// DTO has no <c>prompt_eval_cached_count</c>); <c>Usage</c> is always present (0/0 when the daemon
+/// omits counts).
 /// </para>
 /// <para>
 /// <b>Non-owning disposal by construction:</b> this adapter never owns the daemon transport —
@@ -238,15 +240,23 @@ public sealed class OllamaChatClient : IChatClient, IDisposable
     /// native 5.5.2 mapping (no <c>tool_choice</c> member) — tool constraints are dropped by
     /// design (maintainer-approved).
     /// <para>
-    /// <b>Single-key exception (task #184, SSD engram offloading):</b> exactly one
-    /// <see cref="ChatOptions.AdditionalProperties"/> key — <c>use_mmap</c> — is copied
-    /// through when (and only when) the incoming value is a BOXED <c>bool</c> <c>true</c>
+    /// <b>Single-key exceptions (tasks #184 / #213):</b> exactly TWO
+    /// <see cref="ChatOptions.AdditionalProperties"/> keys are copied through the narrowing:
+    /// <list type="bullet">
+    /// <item><c>use_mmap</c> — only when the incoming value is a BOXED <c>bool</c> <c>true</c>
     /// (<c>v is true</c>): the routing middleware's converter seam sets it per candidate to
     /// force the mmap-offload option, and OllamaSharp 5.5.2's native mapper then emits
-    /// <c>options.use_mmap</c> on the outgoing wire body. Every OTHER key (including a
-    /// client-sent <c>use_mmap</c> carrying a <see cref="System.Text.Json.JsonElement"/>,
-    /// which the native <c>(bool?)v</c> cast would reject) stays dropped exactly as before —
-    /// the task #111 narrowing invariant and the never-reach-the-wire test stay green.
+    /// <c>options.use_mmap</c> on the outgoing wire body;</item>
+    /// <item><c>num_ctx</c> — only when the incoming value is a BOXED <c>int</c> (<c>v is int</c>):
+    /// the converter request parsers extract the router-computed / client-sent context window
+    /// (injected by dynamic sizing or overflow clamping into the request BODY, or sent by the
+    /// client) as a boxed int, and OllamaSharp's <c>Convert.ToInt32</c> whitelist entry then emits
+    /// <c>options.num_ctx</c> — so the sized context window reaches the Ollama daemon.</item>
+    /// </list>
+    /// Every OTHER key (and a client-sent <c>use_mmap</c>/<c>num_ctx</c> carrying a
+    /// <see cref="System.Text.Json.JsonElement"/> or any other non-boxed shape, which the native
+    /// casts would reject) stays dropped exactly as before — the task #111 narrowing invariant and
+    /// the never-reach-the-wire test stay green.
     /// </para>
     /// </summary>
     private static ChatOptions BuildNarrowedOptions(ChatOptions options)
@@ -266,17 +276,34 @@ public sealed class OllamaChatClient : IChatClient, IDisposable
             ToolMode = options.ToolMode, // copied through but NOT mapped natively (no tool_choice in 5.5.2)
             ResponseFormat = options.ResponseFormat,
             Reasoning = options.Reasoning,
-            // DELIBERATELY NOT copied (functional narrowing): AdditionalProperties (Ollama-specific
-            // request options — num_ctx, repeat_penalty, keep_alive, ... — never reach the wire)
-            // and Instructions (the deleted client never mapped it either).
+            // DELIBERATELY NOT copied (functional narrowing): AdditionalProperties wholesale
+            // (Ollama-specific request options — repeat_penalty, keep_alive, ... — never reach the
+            // wire; only the boxed-bool use_mmap / boxed-int num_ctx exceptions below are
+            // restored) and Instructions (the deleted client never mapped it either).
         };
 
         // Task #184 single-key exception: copy ONLY a boxed-bool-true use_mmap through.
-        if (options.AdditionalProperties is { } incoming &&
-            incoming.TryGetValue("use_mmap", out var useMmapValue) &&
-            useMmapValue is true)
+        // Task #213 sibling exception: copy ONLY a boxed-int num_ctx through (the only shape
+        // OllamaSharp 5.5.2's Convert.ToInt32 whitelist entry accepts).
+        AdditionalPropertiesDictionary? passed = null;
+        if (options.AdditionalProperties is { } incoming)
         {
-            narrowed.AdditionalProperties = new AdditionalPropertiesDictionary { ["use_mmap"] = true };
+            if (incoming.TryGetValue("use_mmap", out var useMmapValue) &&
+                useMmapValue is true)
+            {
+                (passed ??= new AdditionalPropertiesDictionary())["use_mmap"] = true;
+            }
+
+            if (incoming.TryGetValue("num_ctx", out var numCtxValue) &&
+                numCtxValue is int numCtx)
+            {
+                (passed ??= new AdditionalPropertiesDictionary())["num_ctx"] = numCtx;
+            }
+        }
+
+        if (passed is not null)
+        {
+            narrowed.AdditionalProperties = passed;
         }
 
         return narrowed;
