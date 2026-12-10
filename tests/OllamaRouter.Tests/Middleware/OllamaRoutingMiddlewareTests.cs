@@ -2188,7 +2188,12 @@ public class OllamaRoutingMiddlewareTests
         var options = new OllamaRouterOptions { LocalUrl = "http://localhost:11435" };
 
         var captured = new string[1];
-        var cache = DigestCache("digest-1");
+        // Task #214: a LOOSE (digest-null) catalog cache — the dispatch loop's new secondary
+        // candidate gate (model presence, two-tier pin-gate parity) probes it PERMISSIVELY, so
+        // the fleet candidate is never skipped and the body reaches the forwarder unmodified.
+        // (A KNOWN digest here would make the gate skip the only candidate — correct failover
+        // hardening, but it would defeat this test's "never rewritten" intent.)
+        var cache = new Mock<IModelCatalogCacheService>();
         var sut = CreateSizingSut(
             CaptureBodyDelegate(captured),
             tokenEstimator,
@@ -2201,8 +2206,12 @@ public class OllamaRoutingMiddlewareTests
 
         Assert.Equal(body, captured[0]);
         Assert.False(context.Response.Headers.ContainsKey("X-OllamaRouter-Context-Size"));
+        // The sizing/capability pipeline never runs for these endpoints (no body rewrite, no
+        // context telemetry). The dispatch loop's permissive secondary gate (task #214) probes
+        // the catalog CACHE directly, so the "pipeline never touched the catalog" guarantee is
+        // asserted on the capability engine's catalog client instead.
         catalogClient.Verify(c => c.GetTagsWithDigestAsync(It.IsAny<string?>(), It.IsAny<CancellationToken>()), Times.Never);
-        cache.Verify(c => c.GetCurrentDigestAsync(It.IsAny<string?>(), It.IsAny<CancellationToken>()), Times.Never);
+        catalogClient.Verify(c => c.GetShowAsync(It.IsAny<string?>(), It.IsAny<string>(), It.IsAny<CancellationToken>()), Times.Never);
     }
 
     [Fact]
@@ -2362,19 +2371,21 @@ public class OllamaRoutingMiddlewareTests
         Mock<IHttpForwarder> forwarder,
         ITargetFailureStreakService streak,
         Mock<IActivityMonitorService>? activityMonitor = null,
-        IRecommendationStore? recommendations = null)
+        IRecommendationStore? recommendations = null,
+        Mock<IModelCatalogCacheService>? modelCatalogCache = null,
+        ModelCapabilityEngine? capabilityEngine = null)
     {
         return new OllamaRoutingMiddleware(
             _ => Task.CompletedTask,
             tokenEstimator.Object,
             decision.Object,
-            new Mock<IModelCatalogCacheService>().Object,
+            (modelCatalogCache ?? new Mock<IModelCatalogCacheService>()).Object,
             (activityMonitor ?? new Mock<IActivityMonitorService>()).Object,
             new Mock<IActivityStatisticsService>().Object,
             new Mock<IInferenceRequestRecorder>().Object,
             availability.Object,
             liveness.Object,
-            new ModelCapabilityEngine(new Mock<IOllamaModelCatalogClient>().Object, new MemoryCache(new MemoryCacheOptions()), NullLogger<ModelCapabilityEngine>.Instance),
+            capabilityEngine ?? new ModelCapabilityEngine(new Mock<IOllamaModelCatalogClient>().Object, new MemoryCache(new MemoryCacheOptions()), NullLogger<ModelCapabilityEngine>.Instance),
             new TestOptionsMonitor<OllamaRouterOptions>(options),
             NullLogger<OllamaRoutingMiddleware>.Instance,
             forwarder.Object,
@@ -5352,5 +5363,715 @@ public class OllamaRoutingMiddlewareTests
             var root = doc.RootElement;
             Assert.False(root.TryGetProperty("options", out var options) && options.TryGetProperty("use_mmap", out _));
         }
+    }
+
+    // ================================================================================
+    //  Task #214 — routing failover hardening: half-open trial release (AC1),
+    //  config-disabled target gating (AC2), secondary candidate filtering +
+    //  per-candidate num_ctx clamp (AC3/AC4), Cloud num_ctx strip (AC5) and the
+    //  exact-pin fallback liveness refresh (AC6).
+    // ================================================================================
+
+    private static OllamaRouterOptions OptionsWithTargets(params OllamaTargetOptions[] targets) =>
+        new() { Targets = targets.ToList() };
+
+    private static OllamaTargetOptions TargetSpec(string name, string url, bool enabled = true, int? maxVramMB = null) =>
+        new() { Name = name, Url = url, Enabled = enabled, MaxVramMB = maxVramMB };
+
+    // Catalog cache with explicit two-tier-gate inputs: the model-presence answer and the
+    // digest (non-empty ⇒ KNOWN catalog; empty/null ⇒ degraded/permissive).
+    private static Mock<IModelCatalogCacheService> CatalogWithModel(bool modelExists, string? digest)
+    {
+        var cache = new Mock<IModelCatalogCacheService>();
+        cache.Setup(c => c.ModelExistsAsync(It.IsAny<string?>(), It.IsAny<string>(), It.IsAny<CancellationToken>()))
+            .ReturnsAsync(modelExists);
+        cache.Setup(c => c.GetCurrentDigestAsync(It.IsAny<string?>(), It.IsAny<CancellationToken>()))
+            .ReturnsAsync(digest!);
+        return cache;
+    }
+
+    // Capability-engine catalog client serving a FIXED /api/show payload for every model
+    // (degraded empty show ⇒ unknown parameter count ⇒ LargeDense under a Dense pin).
+    private static ModelCapabilityEngine EngineWithShow(JsonObject show)
+    {
+        var catalogClient = new Mock<IOllamaModelCatalogClient>();
+        catalogClient
+            .Setup(c => c.GetTagsWithDigestAsync(It.IsAny<string?>(), It.IsAny<CancellationToken>()))
+            .ReturnsAsync((new JsonArray(), "digest-1"));
+        catalogClient
+            .Setup(c => c.GetShowAsync(It.IsAny<string?>(), It.IsAny<string>(), It.IsAny<CancellationToken>()))
+            .ReturnsAsync(show);
+        return new ModelCapabilityEngine(catalogClient.Object, new MemoryCache(new MemoryCacheOptions()), NullLogger<ModelCapabilityEngine>.Instance);
+    }
+
+    // Small-dense show with an explicit native GGUF context length (drives CMax through
+    // ResolveContextCeiling: ModelfileNumCtx ?? native ?? 128k).
+    private static JsonObject DenseShowWithContext(long contextLength) => new()
+    {
+        ["model_info"] = new JsonObject
+        {
+            ["general.parameter_count"] = (JsonNode)8_000_000_000L,
+            ["llama.context_length"] = (JsonNode)contextLength
+        },
+        ["details"] = new JsonObject { ["family"] = "llama" }
+    };
+
+    // A forwarder whose SendAsync THROWS (the YARP unexpected-exception escape that used to
+    // leak the HalfOpen trial lease): records every attempted URL, then throws.
+    private static Mock<IHttpForwarder> ThrowingForwarder(List<string> sentUrls, Exception error)
+    {
+        var forwarder = new Mock<IHttpForwarder>();
+        forwarder
+            .Setup(f => f.SendAsync(
+                It.IsAny<HttpContext>(), It.IsAny<string>(), It.IsAny<HttpMessageInvoker>(),
+                It.IsAny<ForwarderRequestConfig>(), It.IsAny<HttpTransformer>(), It.IsAny<CancellationToken>()))
+            .Returns<HttpContext, string, HttpMessageInvoker, ForwarderRequestConfig, HttpTransformer, CancellationToken>(
+                (ctx, url, _, _, _, _) =>
+                {
+                    sentUrls.Add(url);
+                    throw error;
+                });
+        return forwarder;
+    }
+
+    // ---- AC1: the HalfOpen trial lease is released on EVERY dispatch path ----
+
+    [Fact]
+    public async Task Dispatch_HalfOpenTrial_DispatchThrows_LeaseReleased_MockVerify()
+    {
+        var (availability, liveness) = OnlineMocks();
+        var context = BuildContext("/api/chat", FailoverBody);
+        context.Response.Body = new MemoryStream();
+
+        var options = TwoTargetOptions();
+        options.MaxConsecutiveFailures = 1;
+        options.FailureStreakCooldownSeconds = 0;
+
+        var streak = new Mock<ITargetFailureStreakService>();
+        streak.Setup(s => s.GetStreak(RoutingTarget.Local)).Returns(2); // tripped: 2 > 1
+        streak.Setup(s => s.TryReserveTrial(RoutingTarget.Local, 1, It.IsAny<TimeSpan>())).Returns(true);
+
+        var sentUrls = new List<string>();
+        var forwarder = ThrowingForwarder(sentUrls, new InvalidOperationException("simulated dispatch failure"));
+
+        var sut = BuildFailoverSut(Estimator(), DecisionFor(RoutingTarget.Local), availability, liveness,
+            options, forwarder, streak.Object);
+
+        // The exception propagates exactly as before the fix (the outer handler only catches
+        // request-aborted cancellations) — but the trial slot must have been released in finally.
+        await Assert.ThrowsAsync<InvalidOperationException>(() => sut.InvokeAsync(context));
+
+        Assert.Equal(new[] { FailoverLocalUrl }, sentUrls);
+        streak.Verify(s => s.ReleaseTrial(RoutingTarget.Local), Times.Once); // task #214 AC1
+    }
+
+    [Fact]
+    public async Task Dispatch_HalfOpenTrial_DispatchThrows_RealStreak_NextRequestReReservesTheTrial()
+    {
+        // RED-PRE-FIX regression lock: with the sequential release the first escaping exception
+        // leaked the single trial slot, so the SECOND request could no longer probe the tripped
+        // target (TryReserveTrial ⇒ false ⇒ skipped ⇒ the relay/next candidate got forwarded).
+        // With the try/finally release the trial is reservable again on the next request.
+        var (availability, liveness) = OnlineMocks();
+        var options = TwoTargetOptions();
+        options.MaxConsecutiveFailures = 1;
+        options.FailureStreakCooldownSeconds = 0;
+
+        var streak = new TargetFailureStreakService();
+        streak.RecordFailure(RoutingTarget.Local); // trip Local: streak 2 > max 1 → HalfOpen
+        streak.RecordFailure(RoutingTarget.Local);
+        Assert.Equal(2, streak.GetStreak(RoutingTarget.Local));
+
+        var sentUrls = new List<string>();
+        var forwarder = ThrowingForwarder(sentUrls, new InvalidOperationException("simulated dispatch failure"));
+
+        var sut = BuildFailoverSut(Estimator(), DecisionFor(RoutingTarget.Local), availability, liveness,
+            options, forwarder, streak);
+
+        var context1 = BuildContext("/api/chat", FailoverBody);
+        context1.Response.Body = new MemoryStream();
+        await Assert.ThrowsAsync<InvalidOperationException>(() => sut.InvokeAsync(context1));
+
+        var context2 = BuildContext("/api/chat", FailoverBody);
+        context2.Response.Body = new MemoryStream();
+        await Assert.ThrowsAsync<InvalidOperationException>(() => sut.InvokeAsync(context2));
+
+        // Local was ATTEMPTED on BOTH requests (the lease never leaked).
+        Assert.Equal(new[] { FailoverLocalUrl, FailoverLocalUrl }, sentUrls);
+    }
+
+    // ---- AC2: config-disabled targets are invisible to request routing ----
+
+    [Fact]
+    public async Task Failover_ConfigDisabledSecondary_IsNeverAttempted_Terminal503()
+    {
+        var (availability, liveness) = OnlineMocks();
+        var context = BuildContext("/api/chat", FailoverBody);
+        context.Response.Body = new MemoryStream();
+
+        var options = OptionsWithTargets(
+            TargetSpec("Local", FailoverLocalUrl),
+            TargetSpec("Remote", FailoverRemoteUrl, enabled: false));
+
+        var sentUrls = new List<string>();
+        var forwarder = new Mock<IHttpForwarder>();
+        WireForwarder(forwarder, new List<Func<HttpContext, string, ForwarderError>>
+        {
+            (ctx, url) => Uncommitted(ctx, url) // Local dies uncommitted
+        }, sentUrls);
+
+        var sut = BuildFailoverSut(Estimator(), DecisionFor(RoutingTarget.Local), availability, liveness,
+            options, forwarder, new TargetFailureStreakService());
+        await sut.InvokeAsync(context);
+
+        Assert.Equal(new[] { FailoverLocalUrl }, sentUrls); // Remote NEVER forwarded
+        Assert.Equal(503, context.Response.StatusCode);     // terminal 503 (no cloud model configured)
+    }
+
+    [Fact]
+    public async Task CloudRelay_ConfigDisabledOnlyRelay_NoRelayCandidates_Terminal503()
+    {
+        var (availability, liveness) = OnlineMocks();
+        var context = BuildContext("/api/chat", FailoverBody);
+        context.Response.Body = new MemoryStream();
+
+        // Cloud decision with the ONLY relay target config-disabled: AddCloudRelayCandidates
+        // must produce NO relay candidate (the fallback loop inherits the gate via IsRoutableNow).
+        var options = OptionsWithTargets(TargetSpec("Remote", FailoverRemoteUrl, enabled: false));
+        options.CloudOverflow = new CloudOverflowOptions { Enabled = true, DefaultModel = "cloud-llama3" };
+
+        var sentUrls = new List<string>();
+        var forwarder = new Mock<IHttpForwarder>();
+        WireForwarder(forwarder, new List<Func<HttpContext, string, ForwarderError>>
+        {
+            (ctx, url) => Ok(ctx, url)
+        }, sentUrls);
+
+        var sut = BuildFailoverSut(Estimator(), DecisionFor(RoutingTarget.Cloud), availability, liveness,
+            options, forwarder, new TargetFailureStreakService());
+        await sut.InvokeAsync(context);
+
+        Assert.Empty(sentUrls); // no relay candidate ⇒ nothing forwarded
+        Assert.Equal(503, context.Response.StatusCode);
+        context.Response.Body.Seek(0, SeekOrigin.Begin);
+        var body = new StreamReader(context.Response.Body).ReadToEnd();
+        Assert.Contains("All fleet targets are offline", body);
+        // Cloud WAS available — the relay was config-disabled (parsed, not substring-matched:
+        // the diagnostics context serializes WriteIndented = true).
+        using var doc = JsonDocument.Parse(body);
+        Assert.True(doc.RootElement.GetProperty("cloud_enabled").GetBoolean());
+    }
+
+    [Fact]
+    public async Task CloudRelay_PreferredRelayConfigDisabled_FallsBackToEnabledNode()
+    {
+        var (availability, liveness) = OnlineMocks();
+        var context = BuildContext("/api/chat", FailoverBody);
+        context.Response.Body = new MemoryStream();
+
+        // PreferredRelayTarget defaults to "Local" — config-disabled here, so the relay must
+        // fall back to the enabled in-fleet node (Remote).
+        var options = OptionsWithTargets(
+            TargetSpec("Local", FailoverLocalUrl, enabled: false),
+            TargetSpec("Remote", FailoverRemoteUrl, enabled: true));
+        options.CloudOverflow = new CloudOverflowOptions { Enabled = true, DefaultModel = "cloud-llama3" };
+
+        var sentUrls = new List<string>();
+        var relayBodies = new List<string>();
+        var forwarder = new Mock<IHttpForwarder>();
+        WireForwarder(forwarder, new List<Func<HttpContext, string, ForwarderError>>
+        {
+            (ctx, url) => CloudRead(ctx, url, relayBodies)
+        }, sentUrls);
+
+        var sut = BuildFailoverSut(Estimator(), DecisionFor(RoutingTarget.Cloud), availability, liveness,
+            options, forwarder, new TargetFailureStreakService());
+        await sut.InvokeAsync(context);
+
+        Assert.Equal(new[] { FailoverRemoteUrl }, sentUrls); // the ENABLED node relays
+        Assert.Contains("cloud-llama3", relayBodies[0]);     // the cloud model swap still applied
+        Assert.Equal(200, context.Response.StatusCode);
+    }
+
+    [Fact]
+    public async Task PinnedManagementRequest_ConfigDisabledPin_FallsBackToPrimaryLocal()
+    {
+        var context = BuildContext("/api/pull", """{ "model": "llama3" }""");
+        context.Request.Headers["X-OllamaRouter-Target"] = "Remote";
+
+        var (availability, liveness) = OnlineMocks();
+        var options = OptionsWithTargets(
+            TargetSpec("Local", FailoverLocalUrl),
+            TargetSpec("Remote", FailoverRemoteUrl, enabled: false));
+
+        var sut = BuildFailoverSut(Estimator(), new Mock<IRoutingDecisionService>(), availability, liveness,
+            options, new Mock<IHttpForwarder>(), new TargetFailureStreakService());
+
+        await sut.InvokeAsync(context);
+
+        // The config-disabled pin is rejected (mirroring the completion exact-pin gate):
+        // the request and the telemetry echo fall back to the primary (Local).
+        Assert.Equal("Local", context.Request.Headers["X-Ollama-Target"]);
+        Assert.Equal("Local", context.Response.Headers["X-OllamaRouter-Target"]);
+    }
+
+    [Fact]
+    public async Task PinnedManagementRequest_LocationScope_SkipsConfigDisabledTarget()
+    {
+        var context = BuildContext("/api/pull", """{ "model": "llama3" }""");
+        context.Request.Headers["X-OllamaRouter-Target"] = "local,remote";
+
+        var (availability, liveness) = OnlineMocks();
+        // Remote FIRST in declaration order and config-disabled: the scope loop must skip it
+        // and serve the enabled in-scope Local (pre-fix Remote would win: it is "online").
+        var options = OptionsWithTargets(
+            TargetSpec("Remote", FailoverRemoteUrl, enabled: false),
+            TargetSpec("Local", FailoverLocalUrl, enabled: true));
+
+        var sut = BuildFailoverSut(Estimator(), new Mock<IRoutingDecisionService>(), availability, liveness,
+            options, new Mock<IHttpForwarder>(), new TargetFailureStreakService());
+
+        await sut.InvokeAsync(context);
+
+        Assert.Equal("Local", context.Request.Headers["X-Ollama-Target"]);
+    }
+
+    [Fact]
+    public async Task AllOffline_BothTargetsConfigDisabled_RichDiagnostics503()
+    {
+        var context = BuildContext("/api/chat", FailoverBody);
+        context.Response.Body = new MemoryStream();
+
+        // The decision service disqualifies config-disabled targets → throws. Liveness says
+        // BOTH targets are Online: only the config gate can make the fleet "all offline".
+        var decision = new Mock<IRoutingDecisionService>();
+        decision
+            .Setup(r => r.DecideAsync(It.IsAny<int>(), It.IsAny<string>(), It.IsAny<int?>(), It.IsAny<CancellationToken>()))
+            .ThrowsAsync(new NoAvailableTargetException("No enabled routing target is available."));
+
+        var (availability, liveness) = OnlineMocks();
+        var options = OptionsWithTargets(
+            TargetSpec("Local", FailoverLocalUrl, enabled: false),
+            TargetSpec("Remote", FailoverRemoteUrl, enabled: false));
+
+        var sut = BuildFailoverSut(Estimator(), decision, availability, liveness,
+            options, new Mock<IHttpForwarder>(), new TargetFailureStreakService());
+        await sut.InvokeAsync(context);
+
+        Assert.Equal(503, context.Response.StatusCode);
+        context.Response.Body.Seek(0, SeekOrigin.Begin);
+        var body = new StreamReader(context.Response.Body).ReadToEnd();
+        // RICH diagnostics (not the bare OllamaErrorResponse): IsFleetAllOffline now counts a
+        // config-disabled target as non-routable (defense-in-depth over the service filter).
+        Assert.Contains("All fleet targets are offline", body);
+    }
+
+    [Fact]
+    public async Task DefaultHeader_ConfigDisabledLocal_PrefersEnabledRemote()
+    {
+        var context = new DefaultHttpContext();
+        context.Request.Method = HttpMethods.Get;
+        context.Request.Path = "/api/tags";
+
+        var (availability, liveness) = OnlineMocks();
+        var options = OptionsWithTargets(
+            TargetSpec("Local", FailoverLocalUrl, enabled: false),
+            TargetSpec("Remote", FailoverRemoteUrl, enabled: true));
+
+        var sut = BuildFailoverSut(Estimator(), new Mock<IRoutingDecisionService>(), availability, liveness,
+            options, new Mock<IHttpForwarder>(), new TargetFailureStreakService());
+
+        await sut.InvokeAsync(context);
+
+        // The non-inspected default header never PREFERs a config-disabled target.
+        Assert.Equal("Remote", context.Request.Headers["X-Ollama-Target"]);
+    }
+
+    [Fact]
+    public async Task InspectionFailure_AllTargetsConfigDisabled_Returns503_NoEnabledTarget()
+    {
+        var context = BuildContext("/api/chat", FailoverBody);
+        context.Response.Body = new MemoryStream();
+
+        var tokenEstimator = new Mock<ITokenEstimator>();
+        tokenEstimator.Setup(t => t.EstimateTokens(It.IsAny<IReadOnlyList<string>>())).Throws(new InvalidOperationException("boom"));
+
+        var (availability, liveness) = OnlineMocks(); // targets.json says ENABLED — the CONFIG says no
+        var options = OptionsWithTargets(
+            TargetSpec("Local", FailoverLocalUrl, enabled: false),
+            TargetSpec("Remote", FailoverRemoteUrl, enabled: false));
+
+        var sut = BuildFailoverSut(tokenEstimator, new Mock<IRoutingDecisionService>(), availability, liveness,
+            options, new Mock<IHttpForwarder>(), new TargetFailureStreakService());
+        await sut.InvokeAsync(context);
+
+        // GetFallbackHeaderValue gates on the config Enabled flag → null → the 503 path.
+        Assert.Equal(503, context.Response.StatusCode);
+        context.Response.Body.Seek(0, SeekOrigin.Begin);
+        var body = new StreamReader(context.Response.Body).ReadToEnd();
+        Assert.Contains("No enabled routing target is available.", body);
+    }
+
+    // ---- AC3: secondary model-presence + hardware-suitability filtering ----
+
+    [Fact]
+    public async Task Failover_SecondaryModelMissingFromKnownCatalog_IsSkipped_Terminal503()
+    {
+        var (availability, liveness) = OnlineMocks();
+        var context = BuildContext("/api/chat", FailoverBody); // model llama3
+        context.Response.Body = new MemoryStream();
+
+        // KNOWN catalog (non-empty digest) that genuinely lacks the model ⇒ skip the secondary
+        // (two-tier pin-gate parity: the degraded tier stays permissive — see the companion test).
+        var catalog = CatalogWithModel(modelExists: false, digest: "digest-1");
+
+        var options = OptionsWithTargets(
+            TargetSpec("Local", FailoverLocalUrl),
+            TargetSpec("Remote", FailoverRemoteUrl));
+
+        var sentUrls = new List<string>();
+        var forwarder = new Mock<IHttpForwarder>();
+        WireForwarder(forwarder, new List<Func<HttpContext, string, ForwarderError>>
+        {
+            (ctx, url) => Uncommitted(ctx, url) // Local dies uncommitted
+        }, sentUrls);
+
+        var sut = BuildFailoverSut(Estimator(), DecisionFor(RoutingTarget.Local), availability, liveness,
+            options, forwarder, new TargetFailureStreakService(), modelCatalogCache: catalog);
+        await sut.InvokeAsync(context);
+
+        Assert.Equal(new[] { FailoverLocalUrl }, sentUrls); // Remote skipped — no terminal 404 failover
+        Assert.Equal(503, context.Response.StatusCode);
+    }
+
+    [Fact]
+    public async Task Failover_SecondaryModelMissing_DegradedDigest_IsPermissive_Attempted()
+    {
+        var (availability, liveness) = OnlineMocks();
+        var context = BuildContext("/api/chat", FailoverBody);
+        context.Response.Body = new MemoryStream();
+
+        // DEGRADED catalog (empty digest): the lookup is not trustworthy ⇒ PERMISSIVE attempt
+        // (best-effort failover beats a terminal 503 during a catalog-discovery outage).
+        var catalog = CatalogWithModel(modelExists: false, digest: "");
+
+        var options = OptionsWithTargets(
+            TargetSpec("Local", FailoverLocalUrl),
+            TargetSpec("Remote", FailoverRemoteUrl));
+
+        var sentUrls = new List<string>();
+        var forwarder = new Mock<IHttpForwarder>();
+        WireForwarder(forwarder, new List<Func<HttpContext, string, ForwarderError>>
+        {
+            (ctx, url) => Uncommitted(ctx, url), // Local dies
+            (ctx, url) => Ok(ctx, url)           // Remote attempted (permissive)
+        }, sentUrls);
+
+        var sut = BuildFailoverSut(Estimator(), DecisionFor(RoutingTarget.Local), availability, liveness,
+            options, forwarder, new TargetFailureStreakService(), modelCatalogCache: catalog);
+        await sut.InvokeAsync(context);
+
+        Assert.Equal(new[] { FailoverLocalUrl, FailoverRemoteUrl }, sentUrls);
+        Assert.Equal(200, context.Response.StatusCode);
+    }
+
+    [Fact]
+    public async Task Failover_SecondaryHardwareUnsuitable_IsSkipped()
+    {
+        var (availability, liveness) = OnlineMocks();
+        var context = BuildContext("/api/chat", FailoverBody); // llama3 pinned Dense
+        context.Response.Body = new MemoryStream();
+
+        // Dense pin + degraded metadata (empty show ⇒ unknown parameter count ⇒ LargeDense) on
+        // an 8 GB secondary ⇒ the hardware veto skips the candidate (no streak, no liveness).
+        var catalog = CatalogWithModel(modelExists: true, digest: "digest-1");
+        var engine = EngineWithShow(new JsonObject());
+
+        var options = OptionsWithTargets(
+            TargetSpec("Local", FailoverLocalUrl, maxVramMB: 16_000),
+            TargetSpec("Remote", FailoverRemoteUrl, maxVramMB: 8_000));
+        options.Models["llama3"] = new ModelThresholds { Architecture = "Dense" };
+
+        var sentUrls = new List<string>();
+        var forwarder = new Mock<IHttpForwarder>();
+        WireForwarder(forwarder, new List<Func<HttpContext, string, ForwarderError>>
+        {
+            (ctx, url) => Uncommitted(ctx, url) // Local dies
+        }, sentUrls);
+
+        var sut = BuildFailoverSut(Estimator(), DecisionFor(RoutingTarget.Local), availability, liveness,
+            options, forwarder, new TargetFailureStreakService(),
+            modelCatalogCache: catalog, capabilityEngine: engine);
+        await sut.InvokeAsync(context);
+
+        Assert.Equal(new[] { FailoverLocalUrl }, sentUrls); // the 8 GB secondary was skipped
+        Assert.Equal(503, context.Response.StatusCode);
+    }
+
+    [Fact]
+    public async Task Failover_SecondaryHardwareSuitable_IsAttempted()
+    {
+        var (availability, liveness) = OnlineMocks();
+        var context = BuildContext("/api/chat", FailoverBody);
+        context.Response.Body = new MemoryStream();
+
+        // Companion: the SAME LargeDense-on-8GB capability is attempted on a 16 GB secondary.
+        var catalog = CatalogWithModel(modelExists: true, digest: "digest-1");
+        var engine = EngineWithShow(new JsonObject());
+
+        var options = OptionsWithTargets(
+            TargetSpec("Local", FailoverLocalUrl, maxVramMB: 16_000),
+            TargetSpec("Remote", FailoverRemoteUrl, maxVramMB: 16_000));
+        options.Models["llama3"] = new ModelThresholds { Architecture = "Dense" };
+
+        var sentUrls = new List<string>();
+        var forwarder = new Mock<IHttpForwarder>();
+        WireForwarder(forwarder, new List<Func<HttpContext, string, ForwarderError>>
+        {
+            (ctx, url) => Uncommitted(ctx, url), // Local dies
+            (ctx, url) => Ok(ctx, url)           // Remote attempted
+        }, sentUrls);
+
+        var sut = BuildFailoverSut(Estimator(), DecisionFor(RoutingTarget.Local), availability, liveness,
+            options, forwarder, new TargetFailureStreakService(),
+            modelCatalogCache: catalog, capabilityEngine: engine);
+        await sut.InvokeAsync(context);
+
+        Assert.Equal(new[] { FailoverLocalUrl, FailoverRemoteUrl }, sentUrls);
+        Assert.Equal(200, context.Response.StatusCode);
+    }
+
+    // ---- AC4: per-candidate num_ctx clamp (clamp-only, never expand) ----
+
+    [Fact]
+    public async Task Failover_SecondaryClampsOversizedNumCtx_ToCandidateCMax()
+    {
+        var (availability, liveness) = OnlineMocks();
+        var context = BuildContext("/api/chat", """{ "model": "llama3", "prompt": "hi", "options": { "num_ctx": 131072 } }""");
+        context.Response.Body = new MemoryStream();
+
+        var catalog = CatalogWithModel(modelExists: true, digest: "digest-1");
+        var engine = EngineWithShow(DenseShowWithContext(49_152)); // secondary CMax = 49152
+
+        var options = OptionsWithTargets(
+            TargetSpec("Local", FailoverLocalUrl),
+            TargetSpec("Remote", FailoverRemoteUrl));
+
+        var remoteBodies = new List<string>();
+        var sentUrls = new List<string>();
+        var forwarder = new Mock<IHttpForwarder>();
+        WireForwarder(forwarder, new List<Func<HttpContext, string, ForwarderError>>
+        {
+            (ctx, url) => Uncommitted(ctx, url),                  // Local dies uncommitted
+            (ctx, url) => CloudRead(ctx, url, remoteBodies)       // Remote: capture + 200
+        }, sentUrls);
+
+        var sut = BuildFailoverSut(Estimator(), DecisionFor(RoutingTarget.Local), availability, liveness,
+            options, forwarder, new TargetFailureStreakService(),
+            modelCatalogCache: catalog, capabilityEngine: engine);
+        await sut.InvokeAsync(context);
+
+        Assert.Equal(new[] { FailoverLocalUrl, FailoverRemoteUrl }, sentUrls);
+        // The carried 131072 was clamped DOWN to the secondary's CMax (49152) — KV-cache OOM guard.
+        Assert.Contains("\"num_ctx\":49152", remoteBodies[0]);
+        Assert.DoesNotContain("131072", remoteBodies[0]);
+        Assert.Contains("\"model\":\"llama3\"", remoteBodies[0]); // sibling properties intact
+        Assert.Equal(200, context.Response.StatusCode);
+    }
+
+    [Fact]
+    public async Task Failover_SecondaryNumCtxWithinCMax_ForwardsBodyUnchanged()
+    {
+        var (availability, liveness) = OnlineMocks();
+        const string body = """{ "model": "llama3", "prompt": "hi", "options": { "num_ctx": 8192 } }""";
+        var context = BuildContext("/api/chat", body);
+        context.Response.Body = new MemoryStream();
+
+        var catalog = CatalogWithModel(modelExists: true, digest: "digest-1");
+        var engine = EngineWithShow(DenseShowWithContext(49_152)); // CMax 49152 ≥ client 8192
+
+        var options = OptionsWithTargets(
+            TargetSpec("Local", FailoverLocalUrl),
+            TargetSpec("Remote", FailoverRemoteUrl));
+
+        var remoteBodies = new List<string>();
+        var sentUrls = new List<string>();
+        var forwarder = new Mock<IHttpForwarder>();
+        WireForwarder(forwarder, new List<Func<HttpContext, string, ForwarderError>>
+        {
+            (ctx, url) => Uncommitted(ctx, url),
+            (ctx, url) => CloudRead(ctx, url, remoteBodies)
+        }, sentUrls);
+
+        var sut = BuildFailoverSut(Estimator(), DecisionFor(RoutingTarget.Local), availability, liveness,
+            options, forwarder, new TargetFailureStreakService(),
+            modelCatalogCache: catalog, capabilityEngine: engine);
+        await sut.InvokeAsync(context);
+
+        Assert.Equal(new[] { FailoverLocalUrl, FailoverRemoteUrl }, sentUrls);
+        // Byte-identity: no clamp fired ⇒ the shared body stream forwarded the ORIGINAL bytes.
+        Assert.Equal(body, remoteBodies[0]);
+        Assert.Equal(200, context.Response.StatusCode);
+    }
+
+    [Fact]
+    public async Task Failover_SecondaryClampsNumCtx_ToActiveRecommendationCeiling()
+    {
+        var (availability, liveness) = OnlineMocks();
+        var context = BuildContext("/api/chat", """{ "model": "llama3", "prompt": "hi", "options": { "num_ctx": 131072 } }""");
+        context.Response.Body = new MemoryStream();
+
+        // Capability CMax is LARGE (262144) but the ACTIVE recommendation ceiling for
+        // (Remote, llama3) is 32768 → the clamp target is min(CMax, ceiling) = 32768.
+        var catalog = CatalogWithModel(modelExists: true, digest: "digest-1");
+        var engine = EngineWithShow(DenseShowWithContext(262_144));
+        var store = StoreWith(RoleMatrix(("arch", "llama3", "Remote", 32_768, null)));
+
+        var options = OptionsWithTargets(
+            TargetSpec("Local", FailoverLocalUrl),
+            TargetSpec("Remote", FailoverRemoteUrl));
+
+        var remoteBodies = new List<string>();
+        var sentUrls = new List<string>();
+        var forwarder = new Mock<IHttpForwarder>();
+        WireForwarder(forwarder, new List<Func<HttpContext, string, ForwarderError>>
+        {
+            (ctx, url) => Uncommitted(ctx, url),
+            (ctx, url) => CloudRead(ctx, url, remoteBodies)
+        }, sentUrls);
+
+        var sut = BuildFailoverSut(Estimator(), DecisionFor(RoutingTarget.Local), availability, liveness,
+            options, forwarder, new TargetFailureStreakService(),
+            modelCatalogCache: catalog, capabilityEngine: engine, recommendations: store);
+        await sut.InvokeAsync(context);
+
+        Assert.Equal(new[] { FailoverLocalUrl, FailoverRemoteUrl }, sentUrls);
+        Assert.Contains("\"num_ctx\":32768", remoteBodies[0]);
+        Assert.DoesNotContain("131072", remoteBodies[0]);
+        Assert.Equal(200, context.Response.StatusCode);
+    }
+
+    // ---- AC5: every Cloud dispatch strips options.num_ctx ----
+
+    [Fact]
+    public async Task CloudRelay_FailoverTail_StripsNumCtx_FromRelayedBody()
+    {
+        var (availability, liveness) = OnlineMocks();
+        var context = BuildContext("/api/chat", """{ "model": "llama3", "prompt": "hi", "options": { "num_ctx": 65536 } }""");
+        context.Response.Body = new MemoryStream();
+
+        var options = OptionsWithTargets(TargetSpec("Local", FailoverLocalUrl));
+        options.CloudOverflow = new CloudOverflowOptions { Enabled = true, DefaultModel = "cloud-llama3" };
+
+        var relayBodies = new List<string>();
+        var sentUrls = new List<string>();
+        var forwarder = new Mock<IHttpForwarder>();
+        WireForwarder(forwarder, new List<Func<HttpContext, string, ForwarderError>>
+        {
+            (ctx, url) => Uncommitted(ctx, url),               // the fleet primary dies
+            (ctx, url) => CloudRead(ctx, url, relayBodies)     // the Cloud relay (through Local)
+        }, sentUrls);
+
+        var sut = BuildFailoverSut(Estimator(), DecisionFor(RoutingTarget.Local), availability, liveness,
+            options, forwarder, new TargetFailureStreakService());
+        await sut.InvokeAsync(context);
+
+        Assert.Equal(new[] { FailoverLocalUrl, FailoverLocalUrl }, sentUrls); // relay node IS Local
+        // relayBodies captures ONLY the relay attempt (the fleet attempt used Uncommitted):
+        Assert.Contains("cloud-llama3", relayBodies[0]);       // cloud model swap applied
+        Assert.DoesNotContain("num_ctx", relayBodies[0]);      // fleet/client num_ctx STRIPPED
+        Assert.Equal(200, context.Response.StatusCode);
+    }
+
+    [Fact]
+    public async Task CloudRelay_CloudDecision_StripsClientNumCtx()
+    {
+        var (availability, liveness) = OnlineMocks();
+        var context = BuildContext("/api/chat", """{ "model": "llama3", "prompt": "hi", "options": { "num_ctx": 65536 } }""");
+        context.Response.Body = new MemoryStream();
+
+        var options = OptionsWithTargets(TargetSpec("Local", FailoverLocalUrl));
+        options.CloudOverflow = new CloudOverflowOptions { Enabled = true, DefaultModel = "cloud-llama3" };
+
+        var relayBodies = new List<string>();
+        var sentUrls = new List<string>();
+        var forwarder = new Mock<IHttpForwarder>();
+        WireForwarder(forwarder, new List<Func<HttpContext, string, ForwarderError>>
+        {
+            (ctx, url) => CloudRead(ctx, url, relayBodies)
+        }, sentUrls);
+
+        var sut = BuildFailoverSut(Estimator(), DecisionFor(RoutingTarget.Cloud), availability, liveness,
+            options, forwarder, new TargetFailureStreakService());
+        await sut.InvokeAsync(context);
+
+        Assert.Equal(new[] { FailoverLocalUrl }, sentUrls);
+        Assert.Contains("cloud-llama3", relayBodies[0]);
+        Assert.DoesNotContain("num_ctx", relayBodies[0]); // the CLIENT's num_ctx is stripped too
+        Assert.Equal(200, context.Response.StatusCode);
+    }
+
+    // ---- AC6: exact-pin fallback refreshes fleet liveness before the decision ----
+
+    [Fact]
+    public async Task ExactPin_Offline_Fallback_RefreshesFleetLivenessBeforeDecision()
+    {
+        var context = BuildContext("/api/chat", FailoverBody);
+        context.Request.Headers["X-OllamaRouter-Target"] = "Remote";
+        context.Response.Body = new MemoryStream();
+
+        var calls = new List<string>();
+        var localOnline = false;
+        var liveness = new Mock<ITargetLivenessService>();
+        liveness.Setup(t => t.IsOnline(It.IsAny<RoutingTarget>())).Returns(false);
+        liveness.Setup(t => t.IsOnline(RoutingTarget.Local)).Returns(() => localOnline);
+        liveness.SetupGet(t => t.ServiceStartTimeUtc).Returns(DateTimeOffset.UtcNow.AddHours(1));
+        liveness.Setup(t => t.GetFleetTargets()).Returns(new[] { RoutingTarget.Local, RoutingTarget.Remote });
+        liveness.Setup(t => t.GetEntries()).Returns(new Dictionary<RoutingTarget, TargetLivenessEntry>());
+        liveness.Setup(t => t.EnsureKnownAsync(It.IsAny<RoutingTarget>(), It.IsAny<CancellationToken>()))
+            .Returns<RoutingTarget, CancellationToken>((t, _) =>
+            {
+                calls.Add($"probe:{t}");
+                if (t == RoutingTarget.Local)
+                {
+                    localOnline = true; // the refresh probe resurrects Local
+                    return Task.FromResult(TargetLivenessState.Online);
+                }
+                return Task.FromResult(TargetLivenessState.Offline); // the pin stays dead
+            });
+
+        var availability = new Mock<ITargetAvailabilityService>();
+        availability.Setup(t => t.IsEnabled(It.IsAny<RoutingTarget>())).Returns(true);
+
+        var decision = new Mock<IRoutingDecisionService>();
+        decision
+            .Setup(r => r.DecideDetailedAsync(It.IsAny<int>(), It.IsAny<string>(), It.IsAny<int?>(), It.IsAny<string?>(), It.IsAny<CancellationToken>()))
+            .Returns(() =>
+            {
+                calls.Add("decide");
+                return Task.FromResult(new RoutingDecisionResult(RoutingTarget.Local));
+            });
+
+        var options = OptionsWithTargets(
+            TargetSpec("Local", FailoverLocalUrl),
+            TargetSpec("Remote", FailoverRemoteUrl));
+        var sentUrls = new List<string>();
+        var forwarder = new Mock<IHttpForwarder>();
+        WireForwarder(forwarder, new List<Func<HttpContext, string, ForwarderError>>
+        {
+            (ctx, url) => Ok(ctx, url)
+        }, sentUrls);
+
+        var sut = BuildFailoverSut(Estimator(), decision, availability, liveness,
+            options, forwarder, new TargetFailureStreakService());
+        await sut.InvokeAsync(context);
+
+        // The pin failed (Remote offline) → the fallback path must refresh fleet liveness
+        // (probing Local) BEFORE the fallback decision — matching every dynamic path (AC6).
+        Assert.Contains("probe:Local", calls);
+        Assert.True(calls.IndexOf("decide") > calls.IndexOf("probe:Local"),
+            $"RefreshFleetLivenessAsync must probe the fleet before the fallback decision. calls=[{string.Join(", ", calls)}]");
+        Assert.Equal(new[] { FailoverLocalUrl }, sentUrls);
+        Assert.Equal(200, context.Response.StatusCode);
     }
 }

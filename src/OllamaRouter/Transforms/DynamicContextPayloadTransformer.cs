@@ -168,6 +168,46 @@ public static class DynamicContextPayloadTransformer
     }
 
     /// <summary>
+    /// Task #214 (cloud hygiene): removes <c>options.num_ctx</c> from the request body.
+    /// Cloud dispatch carries NO context semantics (ollama.com has no local KV window — the
+    /// OnStarting closure already strips the Cloud context telemetry headers), so a fleet/client
+    /// sized <c>num_ctx</c> must never ride to the cloud endpoint. Same tolerance contract as
+    /// <see cref="ApplyExplicitNumCtx"/>: an unparseable body, a non-object root, a missing or
+    /// non-object <c>options</c>, or an absent <c>num_ctx</c> returns the body UNCHANGED with
+    /// <c>Removed == false</c> and never throws. Sibling <c>options</c> properties are kept
+    /// (an emptied <c>options</c> object is left in place — harmless to Ollama's API layer).
+    /// </summary>
+    /// <returns>The (possibly rewritten) JSON body and whether a <c>num_ctx</c> was removed.</returns>
+    public static (string NewBody, bool Removed) RemoveNumCtx(string body)
+    {
+        if (string.IsNullOrWhiteSpace(body))
+        {
+            return (body, false);
+        }
+
+        try
+        {
+            if (JsonNode.Parse(body) is not JsonObject root)
+            {
+                return (body, false);
+            }
+
+            if (root["options"] is JsonObject options && options.ContainsKey("num_ctx"))
+            {
+                options.Remove("num_ctx");
+                return (root.ToJsonString(), true);
+            }
+
+            return (body, false);
+        }
+        catch (JsonException)
+        {
+            // Never break unparseable payloads: forward them untouched.
+            return (body, false);
+        }
+    }
+
+    /// <summary>
     /// Tolerant reader of the client's static <c>options.num_ctx</c> for the four inference
     /// endpoint shapes (<c>/api/chat</c>, <c>/api/generate</c>, <c>/v1/chat/completions</c>,
     /// <c>/v1/completions</c>). Returns null when the body is unparseable, the

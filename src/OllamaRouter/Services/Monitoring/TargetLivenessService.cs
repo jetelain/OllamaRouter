@@ -167,8 +167,14 @@ public sealed class TargetLivenessService(
     {
         // Cloud is never part of GetEffectiveTargets(); the defensive filter keeps
         // the guarantee explicit (Cloud is a relay and is never probed).
+        // Task #214: config-disabled targets (OllamaTargetOptions.Enabled == false) are
+        // invisible to liveness probing — a disabled daemon receives no boot/re-prober probe
+        // traffic and never materializes an entry that would keep the middleware's
+        // IsFleetAllOffline() false (masking the all-offline 503 path). GetEffectiveTargets()
+        // itself stays UNFILTERED (the Setup API, YARP cluster building and the management
+        // fallbacks resolve disabled targets by design); the gate is per-consumer.
         return options.CurrentValue.GetEffectiveTargets(logger)
-            .Where(t => !string.IsNullOrWhiteSpace(t.Name) && !string.IsNullOrWhiteSpace(t.Url))
+            .Where(t => t.Enabled && !string.IsNullOrWhiteSpace(t.Name) && !string.IsNullOrWhiteSpace(t.Url))
             .Select(t => (RoutingTarget)t.Name!)
             .DistinctBy(t => t.Value ?? "")
             .Where(t => t != RoutingTarget.Cloud)

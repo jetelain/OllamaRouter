@@ -86,16 +86,44 @@ public static class DynamicContextSizingEngine
     public const int ServerClassVramThresholdMB = 32_768;
 
     /// <summary>
-    /// The node's pre-configured Modelfile <c>num_ctx</c> from a derived capability: presence
-    /// is detected through the CDefault vs CMax distinction (task #25's
-    /// <c>DeriveCapability</c> sets <c>CDefault = ModelfileNumCtx ?? 4096</c> while
-    /// <c>CMax = ModelfileNumCtx ?? native ?? 128k</c>, so a pre-configured num_ctx is the
-    /// only case where CDefault is not the Ollama 4096 default). Returns null when the
-    /// Modelfile sets no explicit num_ctx.
+    /// The node's pre-configured Modelfile <c>num_ctx</c> from a derived capability, with the
+    /// task #214 disambiguation of the <c>CDefault == 4096</c> sentinel-vs-pin collision:
+    /// <list type="bullet">
+    /// <item>An explicit pin ABOVE the Ollama 4096 default: <c>CDefault</c> carries it
+    /// (<c>DeriveCapability</c> sets <c>CDefault = ModelfileNumCtx ?? 4096</c>).</item>
+    /// <item>An explicit pin BELOW the Ollama default (e.g. <c>num_ctx 2048</c>):
+    /// <c>DeriveCapability</c> can only produce <c>CDefault &lt; 4096</c> from an explicit
+    /// Modelfile pin (the no-pin sentinel IS 4096), so the pin is unambiguous — preserved
+    /// (task #214; previously lost, falling through to the native context).</item>
+    /// <item><c>CDefault == 4096</c> is AMBIGUOUS (the no-pin sentinel vs an explicit
+    /// <c>num_ctx 4096</c> pin). Disambiguated via <c>CMax</c>: unpinned, <c>CMax</c> is the
+    /// unconstrained capacity (<c>native ?? 128k fallback</c>), so a <c>CMax</c> strictly below
+    /// that proves an explicit pin (whose <c>CMax == CDefault == 4096</c>).</item>
+    /// </list>
+    /// Returns null when the Modelfile sets no explicit num_ctx (every unpinned capability
+    /// computes identically to the previous rule).
     /// </summary>
     internal static int? ModelfileNumCtx(TargetModelCapability capability)
     {
-        return capability.CDefault > ModelCapabilityEngine.OllamaDefaultContext ? capability.CDefault : null;
+        // Explicit pin ABOVE the Ollama 4096 default: CDefault carries it.
+        if (capability.CDefault > ModelCapabilityEngine.OllamaDefaultContext)
+        {
+            return capability.CDefault;
+        }
+
+        // Explicit pin BELOW the Ollama default (e.g. `num_ctx 2048`): DeriveCapability can
+        // only produce CDefault < 4096 from an explicit Modelfile pin (the no-pin sentinel IS
+        // 4096), so the pin is unambiguous — preserve it (task #214; previously lost).
+        if (capability.CDefault > 0 && capability.CDefault < ModelCapabilityEngine.OllamaDefaultContext)
+        {
+            return capability.CDefault;
+        }
+
+        // CDefault == 4096 is AMBIGUOUS (no-pin sentinel vs explicit `num_ctx 4096` pin).
+        // Disambiguate via CMax: unpinned, CMax == native ?? 128k fallback, so a CMax strictly
+        // below that unconstrained capacity can only be an explicit pin (whose CMax == CDefault).
+        var unconstrained = capability.NativeContextLimit ?? ModelCapabilityEngine.FallbackContextWindow;
+        return capability.CMax > 0 && capability.CMax < unconstrained ? capability.CMax : null;
     }
 
     /// <summary>

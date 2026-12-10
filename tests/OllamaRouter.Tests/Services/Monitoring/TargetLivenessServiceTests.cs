@@ -475,6 +475,59 @@ public class TargetLivenessServiceTests : IDisposable
     }
 
     [Fact]
+    public async Task GetFleetTargets_ExcludesConfigDisabledTargets()
+    {
+        // Task #214: a target with OllamaTargetOptions.Enabled == false is invisible to
+        // liveness probing — no boot/re-prober probe traffic and no materialized entry
+        // that would keep the middleware's IsFleetAllOffline() false. GetEffectiveTargets()
+        // itself stays unfiltered (the gate is per-consumer); this test pins the service-side
+        // consumer. The boot probe is AWAITED inside StartAsync, so the recorded-URL
+        // assertion is deterministic (no background race).
+        var probedUrls = new List<string>();
+        var handler = new CountingFakeHttpMessageHandler(request =>
+        {
+            probedUrls.Add(request.RequestUri?.ToString() ?? string.Empty);
+            return Ok();
+        });
+        var client = new HttpClient(handler) { Timeout = TimeSpan.FromSeconds(2) };
+        _clients.Add(client);
+        var options = new TestOptionsMonitor<OllamaRouterOptions>(new OllamaRouterOptions
+        {
+            Targets =
+            [
+                new OllamaTargetOptions { Name = "Local", Url = LocalUrl, Enabled = true },
+                new OllamaTargetOptions { Name = "Remote", Url = RemoteUrl, Enabled = false }
+            ]
+        });
+        var catalog = new CountingCatalogCache();
+        var sut = new TargetLivenessService(
+            options, catalog, client, NullLogger<TargetLivenessService>.Instance,
+            reprobeInterval: TimeSpan.FromSeconds(30));
+
+        try
+        {
+            await sut.StartAsync(CancellationToken.None);
+
+            // The fleet list itself excludes the config-disabled target…
+            var fleet = sut.GetFleetTargets();
+            Assert.Contains(RoutingTarget.Local, fleet);
+            Assert.DoesNotContain(RoutingTarget.Remote, fleet);
+
+            // …the boot probe never touched it (only Local was probed)…
+            Assert.DoesNotContain(probedUrls, u => u.StartsWith(RemoteUrl, StringComparison.Ordinal));
+            Assert.Contains(probedUrls, u => u.StartsWith(LocalUrl, StringComparison.Ordinal));
+
+            // …and no liveness entry materializes for the disabled daemon.
+            Assert.False(sut.GetEntries().ContainsKey(RoutingTarget.Remote));
+            Assert.True(sut.IsOnline(RoutingTarget.Local));
+        }
+        finally
+        {
+            await sut.StopAsync(CancellationToken.None);
+        }
+    }
+
+    [Fact]
     public async Task Probe_Success_CapturesLatencyMs_OnEntry()
     {
         var (sut, _, _) = CreateSut(request =>

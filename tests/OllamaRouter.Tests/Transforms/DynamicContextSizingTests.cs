@@ -335,6 +335,102 @@ public class DynamicContextSizingTests
     }
 
     // ================================================================================
+    //  ModelfileNumCtx: explicit pin disambiguation at/below 4096 (task #214)
+    // ================================================================================
+    //
+    //  DeriveCapability sets CDefault = ModelfileNumCtx ?? 4096 and
+    //  CMax = ModelfileNumCtx ?? native ?? 128k. The disambiguation invariants:
+    //    - CDefault < 4096 can ONLY be an explicit pin (the no-pin sentinel IS 4096).
+    //    - CDefault == 4096 is AMBIGUOUS; CMax < (native ?? 128k) proves an explicit pin
+    //      (whose CMax == CDefault == 4096), because unpinned CMax is the unconstrained
+    //      capacity. Task #214: pins at/below 4096 were previously LOST (collapsed to the
+    //      no-pin sentinel), so a Dense model with `num_ctx 4096` fell back to its native
+    //      context instead of clamping an oversized client num_ctx.
+
+    [Theory]
+    [InlineData(4_096, 131_072, 4_096)]   // explicit 4096 pin: CMax < native ⇒ pin (was lost pre-fix)
+    [InlineData(2_048, 131_072, 2_048)]   // explicit pin below 4096: unambiguous (was lost pre-fix)
+    [InlineData(8_192, 131_072, 8_192)]   // explicit pin above 4096: CDefault carries it (unchanged)
+    [InlineData(4_096, null, 4_096)]      // explicit 4096 pin, native unknown: CMax < 128k fallback ⇒ pin
+    [InlineData(4_096, 8_192, 4_096)]     // explicit 4096 pin on an 8k-native model: CMax < native ⇒ pin
+    [InlineData(null, 131_072, null)]     // unpinned: CMax == native ⇒ no pin (unchanged)
+    [InlineData(null, null, null)]        // unpinned, no native: CMax == 128k fallback ⇒ no pin (unchanged)
+    [InlineData(null, 4_096, null)]       // unpinned on a 4k-native model: CMax == unconstrained ⇒ no pin
+    public void ModelfileNumCtx_PreservesExplicitPinsAtOrBelow4096(int? modelfileNumCtx, int? native, int? expected)
+    {
+        var cap = DenseCap(modelfileNumCtx, native);
+        Assert.Equal(expected, DynamicContextSizingEngine.ModelfileNumCtx(cap));
+    }
+
+    [Fact]
+    public void Decide_Dense_Explicit4096Pin_ClampsOversizedClientNumCtx_ToThePin()
+    {
+        // Task #214 core regression: a Dense model whose Modelfile explicitly pins
+        // `num_ctx 4096` (CDefault == CMax == 4096, native 131,072) now clamps an
+        // oversized client num_ctx DOWN to the pin — pre-fix the pin collapsed to the
+        // no-pin sentinel, the baseline fell through to the native context and the
+        // clamp never fired (KV-cache OOM risk on the smaller window).
+        var cap = DenseCap(4_096, 131_072);
+
+        var d = DynamicContextSizingEngine.Decide(DefaultOptions(), cap, 2_000, 32_768, 8_192, null);
+
+        Assert.Equal(ContextSizingMode.Clamped, d.Mode);
+        Assert.Equal(4_096, d.InjectedNumCtx);
+        Assert.Equal(4_096, d.BaselineBucket);
+        Assert.True(d.ClientRequestedClamped);
+    }
+
+    [Fact]
+    public void Decide_Dense_Explicit2048Pin_ClampsOversizedClientNumCtx_ToThePin()
+    {
+        // An explicit pin BELOW the Ollama default (`num_ctx 2048`) is equally preserved.
+        var cap = DenseCap(2_048, 131_072);
+
+        var d = DynamicContextSizingEngine.Decide(DefaultOptions(), cap, 2_000, 8_192, 8_192, null);
+
+        Assert.Equal(ContextSizingMode.Clamped, d.Mode);
+        Assert.Equal(2_048, d.InjectedNumCtx);
+        Assert.True(d.ClientRequestedClamped);
+    }
+
+    [Fact]
+    public void Decide_Dense_Unpinned_BaselineStaysNative_NoClampWithinNativeWindow()
+    {
+        // Byte-identity guard: the unpinned capability (CDefault == 4096 sentinel, CMax ==
+        // native) keeps the legacy baseline — no clamp fires for a client value within the
+        // native window (pre-fix and post-fix compute identically).
+        var cap = DenseCap(null, 131_072);
+        Assert.Equal(131_072, DynamicContextSizingEngine.BaselineBucket(cap));
+
+        var d = DynamicContextSizingEngine.Decide(DefaultOptions(), cap, 2_000, 100_000, 8_192, null);
+        Assert.Equal(ContextSizingMode.PassThrough, d.Mode);
+        Assert.Equal(0, d.InjectedNumCtx);
+    }
+
+    [Fact]
+    public void Decide_Moe_ExplicitPinAtOrBelow4096_LowersBaselineBucket_ExtensibleUnchanged()
+    {
+        // MoE with an explicit 2048 pin: the two-bucket baseline (and the Auto-Shrink
+        // shrink target that inherits it) is the pin, while the extensible capacity stays
+        // native-dominated (GetMoeExtensibleCapacity = max(CMax, baseline, native) — the
+        // CMax/native floor dominates for small pins, value unchanged by the fix).
+        var cap = MoeCap(2_048, 131_072);
+        Assert.Equal(2_048, DynamicContextSizingEngine.BaselineBucket(cap));
+
+        // Small prompt (margin 0 ⇒ requirement 1000 ≤ baseline 2048): Baseline bucket.
+        var d = DynamicContextSizingEngine.Decide(DefaultOptions(), cap, 1_000, null, 0, null);
+        Assert.Equal(ContextSizingMode.Baseline, d.Mode);
+        Assert.Equal(2_048, d.InjectedNumCtx);       // min(baseline, extensible) = the pin
+        Assert.Equal(2_048, d.BaselineBucket);
+        Assert.Equal(131_072, d.EffectiveCeiling);   // extensible = native (unchanged)
+
+        // A large prompt still expands to the extensible bucket (never below the pin).
+        var expanded = DynamicContextSizingEngine.Decide(DefaultOptions(), cap, 200_000, null, 8_192, null);
+        Assert.Equal(ContextSizingMode.Expanded, expanded.Mode);
+        Assert.Equal(131_072, expanded.InjectedNumCtx);
+    }
+
+    // ================================================================================
     //  IsHardwareSuitable: Stage-1 hard filter
     // ================================================================================
 
@@ -541,6 +637,44 @@ public class DynamicContextSizingTests
         var (newBody, injected) = DynamicContextPayloadTransformer.ApplyExplicitNumCtx(body, invalidVal);
         Assert.Same(body, newBody);
         Assert.Null(injected);
+    }
+
+    // ================================================================================
+    //  RemoveNumCtx (task #214 — cloud hygiene: the fleet/client num_ctx never rides to Cloud)
+    // ================================================================================
+
+    [Fact]
+    public void RemoveNumCtx_RemovesNumCtx_PreservesSiblingOptions()
+    {
+        const string body = """{"model":"m","prompt":"hi","options":{"num_ctx":65536,"temperature":0.7}}""";
+
+        var (newBody, removed) = DynamicContextPayloadTransformer.RemoveNumCtx(body);
+
+        Assert.True(removed);
+        using var doc = JsonDocument.Parse(newBody);
+        Assert.Equal("m", doc.RootElement.GetProperty("model").GetString());
+        Assert.Equal("hi", doc.RootElement.GetProperty("prompt").GetString());
+        var options = doc.RootElement.GetProperty("options");
+        Assert.False(options.TryGetProperty("num_ctx", out _));
+        Assert.Equal(0.7, options.GetProperty("temperature").GetDouble());
+    }
+
+    [Theory]
+    [InlineData("this is not json")]                          // unparseable
+    [InlineData("[1,2,3]")]                                   // non-object root
+    [InlineData("""{"model":"m"}""")]                          // no options at all
+    [InlineData("""{"model":"m","options":{}}""")]             // options without num_ctx
+    [InlineData("""{"model":"m","options":{"temperature":0.7}}""")] // siblings only
+    [InlineData("""{"model":"m","options":"oops"}""")]        // non-object options
+    [InlineData("")]
+    [InlineData("   ")]
+    public void RemoveNumCtx_NoNumCtxOrUnparseable_ReturnsBodyUnchanged(string body)
+    {
+        // Tolerance (same contract as ApplyExplicitNumCtx): the strip NEVER breaks a request.
+        var (newBody, removed) = DynamicContextPayloadTransformer.RemoveNumCtx(body);
+
+        Assert.False(removed);
+        Assert.Same(body, newBody);
     }
 
     // ================================================================================

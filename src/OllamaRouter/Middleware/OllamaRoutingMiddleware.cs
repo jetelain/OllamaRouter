@@ -244,6 +244,13 @@ public sealed class OllamaRoutingMiddleware(
     // The header value for non-inspected requests: the name of the target named "Local"
     // (case-insensitive) when enabled, otherwise the first other enabled effective target
     // (Remote in the legacy configuration, preserving the previous behavior exactly).
+    // Task #214: the LIVE config Enabled flag (OllamaTargetOptions.Enabled) gates BOTH
+    // preference steps alongside the targets.json administrative toggle — a config-disabled
+    // target is never PREFERRED. The degenerate ALL-disabled fleet keeps the legacy
+    // last-resort (first effective target name; the disabled daemon 502/504s via YARP):
+    // YARP clusters are built from all effective targets regardless of Enabled, so an
+    // unresolvable cluster name would degrade the 502 into a route-not-matched failure
+    // (maintainer decision, task #214 review Q&A — Option A).
     private string GetDefaultHeaderValue()
     {
         var effectiveTargets = options.CurrentValue.GetEffectiveTargets(logger);
@@ -252,27 +259,29 @@ public sealed class OllamaRoutingMiddleware(
             return OllamaReverseProxyConfig.LocalTarget;
         }
 
-        var local = effectiveTargets.FirstOrDefault(t => string.Equals(t.Name, OllamaReverseProxyConfig.LocalTarget, StringComparison.OrdinalIgnoreCase));
+        var local = effectiveTargets.FirstOrDefault(t => t.Enabled && string.Equals(t.Name, OllamaReverseProxyConfig.LocalTarget, StringComparison.OrdinalIgnoreCase));
         if (local is not null && targetAvailability.IsEnabled(local.Name))
         {
             return local.Name!;
         }
 
-        var fallback = effectiveTargets.FirstOrDefault(t => t.Name is not null && targetAvailability.IsEnabled(t.Name));
+        var fallback = effectiveTargets.FirstOrDefault(t => t.Enabled && t.Name is not null && targetAvailability.IsEnabled(t.Name));
         return fallback?.Name ?? effectiveTargets[0].Name!;
     }
 
     // Last-resort fallback when request inspection fails: prefer the "Remote" named target,
     // then the "Local" named target, then any other enabled effective target — mirroring
-    // the legacy Remote-then-Local preference. Returns null when no target is enabled.
+    // the legacy Remote-then-Local preference. Task #214: the config Enabled flag gates all
+    // three preference steps; returns null when nothing is enabled (the caller maps null to
+    // the 503 "No enabled routing target is available." path).
     private string? GetFallbackHeaderValue()
     {
         var effectiveTargets = options.CurrentValue.GetEffectiveTargets(logger);
-        return effectiveTargets.FirstOrDefault(t => string.Equals(t.Name, OllamaReverseProxyConfig.RemoteTarget, StringComparison.OrdinalIgnoreCase)
+        return effectiveTargets.FirstOrDefault(t => t.Enabled && string.Equals(t.Name, OllamaReverseProxyConfig.RemoteTarget, StringComparison.OrdinalIgnoreCase)
                 && targetAvailability.IsEnabled(t.Name))?.Name
-            ?? effectiveTargets.FirstOrDefault(t => string.Equals(t.Name, OllamaReverseProxyConfig.LocalTarget, StringComparison.OrdinalIgnoreCase)
+            ?? effectiveTargets.FirstOrDefault(t => t.Enabled && string.Equals(t.Name, OllamaReverseProxyConfig.LocalTarget, StringComparison.OrdinalIgnoreCase)
                 && targetAvailability.IsEnabled(t.Name))?.Name
-            ?? effectiveTargets.FirstOrDefault(t => t.Name is not null && targetAvailability.IsEnabled(t.Name))?.Name;
+            ?? effectiveTargets.FirstOrDefault(t => t.Enabled && t.Name is not null && targetAvailability.IsEnabled(t.Name))?.Name;
     }
 
     // Cloud traffic is relayed through the "local" instance (signed in to ollama.com); the
@@ -377,6 +386,10 @@ public sealed class OllamaRoutingMiddleware(
     // raw state is still Unknown (the boot probe has not definitively resolved it yet, so we
     // do not bounce a request to 503 merely because probing is slow). A TTL-expired stale
     // Online entry is NOT routable (so the 10 s re-prober keeps trying to bring it back).
+    // Task #214: the LIVE config Enabled flag is part of the routability conjunct
+    // (defense-in-depth over the TargetLivenessService.GetFleetTargets filter — the middleware
+    // stays independently testable with a mocked ITargetLivenessService): a config-disabled
+    // target never keeps IsFleetAllOffline() false.
     private bool IsFleetAllOffline()
     {
         var fleetTargets = targetLiveness.GetFleetTargets();
@@ -388,6 +401,7 @@ public sealed class OllamaRoutingMiddleware(
         var withinGrace = IsWithinStartupGrace();
         var entries = targetLiveness.GetEntries();
         return !fleetTargets.Any(t =>
+            IsTargetConfigEnabled(t) &&
             targetAvailability.IsEnabled(t) &&
             (targetLiveness.IsOnline(t) ||
              (withinGrace && entries.TryGetValue(t, out var entry) && entry.State == TargetLivenessState.Unknown)));
@@ -411,13 +425,21 @@ public sealed class OllamaRoutingMiddleware(
         return CloudRelayResolver.IsCloudOverflowAvailable(targetAvailability, options.CurrentValue, modelName);
     }
 
-    // Whether the given fleet target can receive a request right now: enabled in
-    // targets.json AND (online, or still Unknown within the 10 s startup grace window).
+    // Whether the given fleet target can receive a request right now: enabled in targets.json,
+    // enabled in the live config (task #214: OllamaTargetOptions.Enabled — a config-disabled
+    // target is invisible to EVERY request-routing consumer; this is the single choke point
+    // inherited by the failover loop and AddCloudRelayCandidates), AND (online, or still
+    // Unknown within the 10 s startup grace window).
     // Mirrors IsPinnedTargetRoutable / IsFleetAllOffline; does NOT force a new probe (the
     // dispatch loop itself is the probe).
     private bool IsRoutableNow(RoutingTarget target)
     {
         if (!targetAvailability.IsEnabled(target))
+        {
+            return false;
+        }
+
+        if (!IsTargetConfigEnabled(target))
         {
             return false;
         }
@@ -449,8 +471,11 @@ public sealed class OllamaRoutingMiddleware(
     /// </summary>
     private async Task RefreshFleetLivenessAsync(CancellationToken cancellationToken)
     {
+        // Task #214: never probe a config-disabled daemon (defense-in-depth over the
+        // GetFleetTargets filter — the middleware stays independently testable with a mocked
+        // ITargetLivenessService).
         var targetsToProbe = targetLiveness.GetFleetTargets()
-            .Where(t => targetAvailability.IsEnabled(t) && !targetLiveness.IsOnline(t))
+            .Where(t => IsTargetConfigEnabled(t) && targetAvailability.IsEnabled(t) && !targetLiveness.IsOnline(t))
             .ToList();
 
         if (targetsToProbe.Count == 0)
@@ -782,7 +807,11 @@ public sealed class OllamaRoutingMiddleware(
         {
             if (pin.ExactTarget is { } requestedTarget)
             {
-                if (targetAvailability.IsEnabled(requestedTarget))
+                // Task #214: BOTH enablement gates apply to a pinned management request — the
+                // targets.json administrative toggle AND the live config Enabled flag (mirrors
+                // the completion exact-pin gate): a config-disabled daemon never receives a
+                // pinned lifecycle request (it falls through to the primary target below).
+                if (targetAvailability.IsEnabled(requestedTarget) && IsTargetConfigEnabled(requestedTarget))
                 {
                     var pinnedState = requestedTarget == RoutingTarget.Cloud
                         ? TargetLivenessState.Online
@@ -820,7 +849,10 @@ public sealed class OllamaRoutingMiddleware(
                     }
 
                     var candidate = (RoutingTarget)t.Name!;
-                    if (!targetAvailability.IsEnabled(candidate))
+                    // Task #214: a config-disabled in-scope target is skipped alongside the
+                    // targets.json-disabled ones (the "disabled or not routable" warning below
+                    // covers both cases for the liveness-unroutable ones).
+                    if (!t.Enabled || !targetAvailability.IsEnabled(candidate))
                     {
                         continue;
                     }
@@ -859,14 +891,25 @@ public sealed class OllamaRoutingMiddleware(
         });
     }
 
-    // Pin capability gate (completion pipeline only): the requested model must exist in the
-    // pinned target's catalog. A KNOWN catalog (non-empty digest) that genuinely lacks the
-    // model disqualifies the pin (the caller falls back to scoring). A degraded lookup
-    // (empty/unknown digest, or the probe throwing) is PERMISSIVE: the pin is honored, so a
-    // capability-discovery outage never blocks a valid pin (task #7 Q4 permissive-unknown
-    // policy). Cloud is a relay and never probed, so it is exempt.
-    private async Task<bool> IsPinnedTargetCapableAsync(RoutingTarget pinned, string modelName, HttpContext context)
+    // Target capability gate (two call sites, task #214): the requested model must exist in
+    // the target's catalog. A KNOWN catalog (non-empty digest) that genuinely lacks the
+    // model disqualifies the target — for the completion pipeline that falls the pin back to
+    // scoring; for the dispatch loop's SECONDARY failover candidates it skips the candidate
+    // (no streak, no liveness effect — the same skip semantics as the protocol-eligibility
+    // gate). A degraded lookup (empty/unknown digest, or the probe throwing) is PERMISSIVE:
+    // the target is honored, so a capability-discovery outage never blocks a valid pin nor a
+    // best-effort failover (task #7 Q4 permissive-unknown policy, maintainer-confirmed for
+    // the failover gate in task #214 review Q&A — two-tier pin-gate parity). Cloud is a relay
+    // and never probed, so it is exempt; a BLANK model name (unparseable body reaching the
+    // failover loop) is permissive — nothing to check against (the pin path never passes
+    // blank, so the pin behavior is byte-identical).
+    private async Task<bool> IsTargetCapableForModelAsync(RoutingTarget pinned, string modelName, HttpContext context)
     {
+        if (string.IsNullOrWhiteSpace(modelName))
+        {
+            return true; // nothing to check against: permissive.
+        }
+
         if (pinned == RoutingTarget.Cloud)
         {
             return true;
@@ -913,8 +956,54 @@ public sealed class OllamaRoutingMiddleware(
         }
         catch (Exception ex)
         {
-            logger.LogDebug(ex, "Pin capability probe failed for {Model} on {Target}; honoring the pin (permissive).", modelName, pinned.Value);
+            logger.LogDebug(ex, "Capability probe failed for {Model} on {Target}; honoring the target (permissive).", modelName, pinned.Value);
             return true;
+        }
+    }
+
+    // Task #214 (secondary-candidate hardware gate): best-effort capability resolution for a
+    // failover candidate — the same discovery chain as TryApplyDynamicContextSizingAsync
+    // (catalog digest → /api/show metadata → thresholds → DeriveCapability over the CANDIDATE's
+    // own options). Returns null (PERMISSIVE — failover is never blocked on capability
+    // discovery) when the model name or the candidate URL is blank, the catalog digest is
+    // unknown, or ANY lookup throws; mirrors the decision service's permissive
+    // unknown-capability path and the dynamic-sizing skip. A request-aborted cancellation
+    // propagates (the outer handler classifies it) — the gate runs BEFORE the trial
+    // reservation, so no HalfOpen lease can leak from it.
+    private async Task<TargetModelCapability?> TryResolveCandidateCapabilityAsync(
+        OllamaTargetOptions targetOptions,
+        RoutingTarget candidate,
+        string? modelName,
+        HttpContext context)
+    {
+        if (string.IsNullOrWhiteSpace(modelName) || string.IsNullOrWhiteSpace(targetOptions.Url))
+        {
+            return null;
+        }
+
+        try
+        {
+            var digest = await modelCatalogCache.GetCurrentDigestAsync(targetOptions.Url, context.RequestAborted);
+            if (string.IsNullOrEmpty(digest))
+            {
+                return null; // catalog unknown ⇒ permissive.
+            }
+
+            var metadata = await capabilityEngine.GetMetadataAsync(targetOptions.Url, modelName, digest, context.RequestAborted);
+
+            ModelThresholds? thresholds = null;
+            options.CurrentValue.Models.TryGetValue(RoutingDecisionService.NormalizeModelName(modelName), out thresholds);
+
+            return capabilityEngine.DeriveCapability(metadata, candidate.Value, targetOptions, thresholds?.Architecture);
+        }
+        catch (OperationCanceledException) when (context.RequestAborted.IsCancellationRequested)
+        {
+            throw;
+        }
+        catch (Exception ex)
+        {
+            logger.LogDebug(ex, "Candidate capability probe failed for {Model} on {Target}; failover proceeds permissively.", modelName, candidate.Value);
+            return null;
         }
     }
 
@@ -1064,7 +1153,7 @@ public sealed class OllamaRoutingMiddleware(
                             // Pinned-target capability gate: the model must exist on the target.
                             // A known catalog lacking the model falls back to scoring; a degraded
                             // lookup (empty digest / probe failure) is permissive (honored).
-                            if (await IsPinnedTargetCapableAsync(requestedTarget, modelName, context))
+                            if (await IsTargetCapableForModelAsync(requestedTarget, modelName, context))
                             {
                                 target = requestedTarget;
                                 detailedDecision = new RoutingDecisionResult(target);
@@ -1081,6 +1170,10 @@ public sealed class OllamaRoutingMiddleware(
                             else
                             {
                                 logger.LogWarning("Pinned target {Target} does not host model {Model}; falling back to dynamic routing.", requestedTarget, modelName);
+                                // Task #214: refresh fleet liveness before the fallback decision
+                                // (mirrors every other dynamic path) so a healthy target whose
+                                // 15 s Online TTL merely lapsed is not disqualified as offline.
+                                await RefreshFleetLivenessAsync(context.RequestAborted);
                                 detailedDecision = await DecideDetailedWithSessionAsync(tokenCount, modelName, clientNumCtx, sessionId, context);
                                 target = detailedDecision.Target;
                             }
@@ -1088,6 +1181,10 @@ public sealed class OllamaRoutingMiddleware(
                         else
                         {
                             logger.LogWarning("Requested target {Target} is offline (liveness {State}). Falling back to dynamic routing.", requestedTarget, pinnedState);
+                            // Task #214: refresh fleet liveness before the fallback decision
+                            // (mirrors every other dynamic path) so a healthy target whose
+                            // 15 s Online TTL merely lapsed is not disqualified as offline.
+                            await RefreshFleetLivenessAsync(context.RequestAborted);
                             detailedDecision = await DecideDetailedWithSessionAsync(tokenCount, modelName, clientNumCtx, sessionId, context);
                             target = detailedDecision.Target;
                         }
@@ -1095,6 +1192,10 @@ public sealed class OllamaRoutingMiddleware(
                     else
                     {
                         logger.LogWarning("Requested target {Target} is disabled. Falling back to dynamic routing.", requestedTarget);
+                        // Task #214: refresh fleet liveness before the fallback decision
+                        // (mirrors every other dynamic path) so a healthy target whose
+                        // 15 s Online TTL merely lapsed is not disqualified as offline.
+                        await RefreshFleetLivenessAsync(context.RequestAborted);
                         detailedDecision = await DecideDetailedWithSessionAsync(tokenCount, modelName, clientNumCtx, sessionId, context);
                         target = detailedDecision.Target;
                     }
@@ -1696,11 +1797,30 @@ public sealed class OllamaRoutingMiddleware(
             {
                 // Cloud terminal step: swap in the cloud-rewritten body (per-model CloudModel
                 // precedence over CloudOverflow.DefaultModel) and never restore it afterwards.
+                // Task #214 (AC5): EVERY cloud dispatch ALSO strips the fleet/client
+                // options.num_ctx — ollama.com has no local KV window (the OnStarting closure
+                // already removes the cloud context telemetry headers). RemoveNumCtx is
+                // tolerant (an unparseable payload is never broken); the request body is
+                // rebuilt ONLY when the model swap OR the strip changed it (byte-identical
+                // when neither fires).
                 var requestedModel = loopModelName ?? string.Empty;
                 var cloudModel = CloudRelayResolver.ResolveCloudModel(options.CurrentValue, requestedModel);
+                var cloudBodyChanged = false;
                 if (!string.IsNullOrEmpty(cloudModel))
                 {
                     body = OllamaRequestParser.ReplaceModelName(body, cloudModel);
+                    cloudBodyChanged = true;
+                }
+
+                var stripped = DynamicContextPayloadTransformer.RemoveNumCtx(body);
+                if (stripped.Removed)
+                {
+                    body = stripped.NewBody;
+                    cloudBodyChanged = true;
+                }
+
+                if (cloudBodyChanged)
+                {
                     bodyBytes = Encoding.UTF8.GetBytes(body);
                     bodyStream = new MemoryStream(bodyBytes);
                     context.Request.Body = bodyStream;
@@ -1768,6 +1888,88 @@ public sealed class OllamaRoutingMiddleware(
                 continue;
             }
 
+            // ---- Task #214: secondary-candidate hardening (fleet SECONDARIES only) ----
+            // A failover candidate is filtered by model presence (two-tier pin-gate parity:
+            // skip only on a KNOWN-catalog miss — degraded/throwing lookups stay permissive)
+            // and by hardware suitability (best-effort, permissive when the capability is
+            // undiscoverable) — skip semantics identical to the protocol gate above (NO
+            // streak, NO liveness side effects). When the candidate's capability IS
+            // resolvable and the target speaks Ollama, an oversized carried options.num_ctx
+            // (the primary's dynamically-sized value or the client's own) is clamped DOWN to
+            // min(capability.CMax, active recommendation ceiling) — failover protects against
+            // KV-cache OOM on smaller secondaries; it NEVER expands or injects a context
+            // window. The decided primary and the Cloud relay entries are exempt (relay nodes
+            // are transport for the cloud-rewritten body; the primary was already sized and
+            // qualified by the decision pipeline).
+            string? clampedBody = null;
+            if (candidate != target && candidate != RoutingTarget.Cloud)
+            {
+                if (!string.IsNullOrWhiteSpace(loopModelName) &&
+                    !await IsTargetCapableForModelAsync(candidate, loopModelName, context))
+                {
+                    logger.LogWarning(
+                        "Candidate {Target} does not host model {Model} (known catalog); skipping failover (no streak, no liveness effect).",
+                        candidate.ToString(), loopModelName);
+                    continue;
+                }
+
+                var candidateCapability = await TryResolveCandidateCapabilityAsync(targetOptions, candidate, loopModelName, context);
+                if (candidateCapability is not null && !DynamicContextSizingEngine.IsHardwareSuitable(candidateCapability))
+                {
+                    logger.LogWarning(
+                        "Candidate {Target} is not hardware-suitable for {Model}; skipping failover (no streak, no liveness effect).",
+                        candidate.ToString(), loopModelName ?? "(unknown)");
+                    continue;
+                }
+
+                if (candidateCapability is not null && targetOptions.Type == TargetType.Ollama)
+                {
+                    // Clamp-only (never expand): the carried value exceeds the candidate's
+                    // effective ceiling — min(capability.CMax, the active per-node
+                    // recommendation ceiling) — so rewrite it down. ApplyExplicitNumCtx
+                    // ignores DynamicContext.Enabled (the established emergency-clamp
+                    // precedent); an unparseable body is returned unchanged (permissive), and
+                    // a body carrying NO num_ctx is never rewritten (no injection).
+                    var carriedNumCtx = DynamicContextPayloadTransformer.ExtractClientNumCtx(body);
+                    int? recommendationCeiling = null;
+                    if (_recommendations is not null &&
+                        _recommendations.TryGetNodeContextCeiling(candidate.Value, loopModelName ?? string.Empty, out var nodeCeiling))
+                    {
+                        recommendationCeiling = nodeCeiling;
+                    }
+
+                    var effectiveCeiling = Math.Min(candidateCapability.CMax, recommendationCeiling ?? int.MaxValue);
+                    if (carriedNumCtx is { } carried && carried > effectiveCeiling && effectiveCeiling > 0)
+                    {
+                        var clampResult = DynamicContextPayloadTransformer.ApplyExplicitNumCtx(body, effectiveCeiling);
+                        if (clampResult.InjectedNumCtx is not null)
+                        {
+                            clampedBody = clampResult.NewBody;
+                        }
+                    }
+                }
+            }
+
+            // Task #214 (§3(d)): the attempt payload for THIS iteration. Without a clamp the
+            // shared bodyStream / lazily-computed mmapBodyStream and bodyBytes above stand
+            // (byte-identical invariant for every unclamped attempt, including the decided
+            // primary). With a clamp the clamped body is the base: the YARP stream is a fresh
+            // per-attempt stream (the mmap variant when THIS candidate requires it — the clamp
+            // rewrite happens at most once per clamped candidate; failover is rare, so no
+            // cross-candidate caching), and the converter receives the clamped bytes (mmap
+            // rides through requestOptions, never through the converter body bytes).
+            var attemptBodyBytes = bodyBytes;
+            if (clampedBody is not null)
+            {
+                attemptBodyBytes = Encoding.UTF8.GetBytes(clampedBody);
+                attemptStream = candidateRequiresMmap
+                    ? new MemoryStream(Encoding.UTF8.GetBytes(
+                        DynamicContextPayloadTransformer.ApplyOptionFlags(clampedBody, injectedNumCtx: null, useMmap: true).NewBody))
+                    : new MemoryStream(attemptBodyBytes);
+                context.Request.Body = attemptStream;
+                context.Request.ContentLength = attemptStream.Length;
+            }
+
             // ---- Half-open trial reservation (task #94): the single in-flight trial slot is
             // owned by the DISPATCH attempt (not the decision — a decision may name a
             // half-open target the loop never reaches). A tripped candidate that passed the
@@ -1789,56 +1991,66 @@ public sealed class OllamaRoutingMiddleware(
             }
 
             lastAttempted = candidate;
-            // Publish the candidate AND the dispatch path being attempted so a successful
-            // fallback's committed response (headers flushed mid-attempt → OnStarting) reports
-            // THIS target and THIS path (yarp | converter).
-            context.Items[CurrentServedTargetKey] = candidate;
-            var useConverter = ShouldUseConverterPath(protocol, targetOptions.Type) && ConverterAvailable(protocol);
-            if (!useConverter && ShouldUseConverterPath(protocol, targetOptions.Type) &&
-                System.Threading.Interlocked.Exchange(ref _converterDegradationWarned, 1) == 0)
+            ConverterOutcome outcome;
+            try
             {
-                // The dispatch matrix wants the converter path but its dependencies are not wired
-                // (test hosts / degraded configuration): one warning, then the byte-identical
-                // YARP fast path for every such request (spec §6 constructor note).
-                logger.LogWarning(
-                    "The converter dispatch path is not configured; cross-protocol requests ({Protocol} to a {Type} target) fall back to the YARP fast path.",
-                    protocol, targetOptions.Type);
-            }
-            context.Items[CurrentServedDispatchModeKey] = useConverter ? "converter" : "yarp";
-            if (!context.Response.HasStarted)
-            {
-                context.Response.Headers[OllamaReverseProxyConfig.DispatchModeHeader] = (string)context.Items[CurrentServedDispatchModeKey]!;
-            }
-
-            var outcome = useConverter
-                ? await TryConverterDispatchAsync(context, bodyBytes, protocol, targetOptions, context.RequestAborted, candidateRequiresMmap)
-                : await TryYarpDispatchAsync(context, targetOptions);
-
-            if (outcome == ConverterOutcome.FallbackToYarp)
-            {
-                // Defensive degradation (dependency vanished mid-flight, client not resolvable,
-                // or body unparseable) BEFORE any byte was committed: retry this same candidate
-                // through the YARP fast path — and re-assert the served-path telemetry so the
-                // flushed Dispatch-Mode header reports the path ACTUALLY taken (yarp).
-                logger.LogWarning(
-                    "Converter dispatch to {Target} ({Protocol}) could not be applied; degrading to the YARP fast path for this candidate.",
-                    targetOptions.Name, protocol);
-                context.Items[CurrentServedDispatchModeKey] = "yarp";
+                // Publish the candidate AND the dispatch path being attempted so a successful
+                // fallback's committed response (headers flushed mid-attempt → OnStarting) reports
+                // THIS target and THIS path (yarp | converter).
+                context.Items[CurrentServedTargetKey] = candidate;
+                var useConverter = ShouldUseConverterPath(protocol, targetOptions.Type) && ConverterAvailable(protocol);
+                if (!useConverter && ShouldUseConverterPath(protocol, targetOptions.Type) &&
+                    System.Threading.Interlocked.Exchange(ref _converterDegradationWarned, 1) == 0)
+                {
+                    // The dispatch matrix wants the converter path but its dependencies are not wired
+                    // (test hosts / degraded configuration): one warning, then the byte-identical
+                    // YARP fast path for every such request (spec §6 constructor note).
+                    logger.LogWarning(
+                        "The converter dispatch path is not configured; cross-protocol requests ({Protocol} to a {Type} target) fall back to the YARP fast path.",
+                        protocol, targetOptions.Type);
+                }
+                context.Items[CurrentServedDispatchModeKey] = useConverter ? "converter" : "yarp";
                 if (!context.Response.HasStarted)
                 {
-                    context.Response.Headers[OllamaReverseProxyConfig.DispatchModeHeader] = "yarp";
+                    context.Response.Headers[OllamaReverseProxyConfig.DispatchModeHeader] = (string)context.Items[CurrentServedDispatchModeKey]!;
                 }
-                outcome = await TryYarpDispatchAsync(context, targetOptions);
-            }
 
-            // The dispatch outcome for this attempt is determined (terminal return or the
-            // uncommitted fail-over below): release the single-trial slot so the circuit can
-            // be re-reserved. Idempotent — the RecordFailure/RecordSuccess safety nets
-            // double-release harmlessly (task #94).
-            if (trialLeased)
+                outcome = useConverter
+                    ? await TryConverterDispatchAsync(context, attemptBodyBytes, protocol, targetOptions, context.RequestAborted, candidateRequiresMmap)
+                    : await TryYarpDispatchAsync(context, targetOptions);
+
+                if (outcome == ConverterOutcome.FallbackToYarp)
+                {
+                    // Defensive degradation (dependency vanished mid-flight, client not resolvable,
+                    // or body unparseable) BEFORE any byte was committed: retry this same candidate
+                    // through the YARP fast path — and re-assert the served-path telemetry so the
+                    // flushed Dispatch-Mode header reports the path ACTUALLY taken (yarp).
+                    logger.LogWarning(
+                        "Converter dispatch to {Target} ({Protocol}) could not be applied; degrading to the YARP fast path for this candidate.",
+                        targetOptions.Name, protocol);
+                    context.Items[CurrentServedDispatchModeKey] = "yarp";
+                    if (!context.Response.HasStarted)
+                    {
+                        context.Response.Headers[OllamaReverseProxyConfig.DispatchModeHeader] = "yarp";
+                    }
+                    outcome = await TryYarpDispatchAsync(context, targetOptions);
+                }
+            }
+            finally
             {
-                streakTracker.ReleaseTrial(candidate);
-                trialLeased = false;
+                // Task #214: the dispatch outcome for this attempt is determined — OR an
+                // exception/cancellation is in flight (TryConverterDispatchAsync RETHROWS a
+                // body-parse OperationCanceledException; TryYarpDispatchAsync has no catch, so
+                // an unexpected YARP exception escapes) — so the single-trial slot is released
+                // on EVERY path: a failed trial must never leak the HalfOpen lease and strand
+                // the target until a liveness transition resets its streak. Idempotent — the
+                // RecordFailure/RecordSuccess safety nets double-release harmlessly (task #94).
+                // Exceptions keep propagating exactly as before; only the release is guaranteed.
+                if (trialLeased)
+                {
+                    streakTracker.ReleaseTrial(candidate);
+                    trialLeased = false;
+                }
             }
 
             switch (outcome)
@@ -1853,14 +2065,16 @@ public sealed class OllamaRoutingMiddleware(
                     {
                         streakTracker.RecordSuccess(candidate);
                     }
-                    return (candidate, body);
+                    // Task #214: post-dispatch recording reflects the payload ACTUALLY sent
+                    // (the clamped body when this attempt's secondary clamp fired).
+                    return (candidate, clampedBody ?? body);
 
                 case ConverterOutcome.ClientAborted:
                     // Client abort (client disconnected / request canceled): terminal, never
                     // retry, never strike the streak, never feed liveness (§7).
                     logger.LogWarning(
                         "Target {Target} aborted by the client; not failing over.", candidate.ToString());
-                    return (candidate, body);
+                    return (candidate, clampedBody ?? body);
 
                 case ConverterOutcome.UpstreamHttpError:
                 case ConverterOutcome.MidStreamFailure:
@@ -1868,7 +2082,7 @@ public sealed class OllamaRoutingMiddleware(
                     // the YARP "complete HTTP error from an alive daemon" rule (never a
                     // streak); a mid-stream drop carries IForwarderErrorFeature so the
                     // post-dispatch mid-stream streak classification fires uniformly.
-                    return (candidate, body);
+                    return (candidate, clampedBody ?? body);
             }
 
             // Uncommitted failure (TransportFailure) — identical semantics for both dispatch
@@ -1903,10 +2117,13 @@ public sealed class OllamaRoutingMiddleware(
         }
 
         // Appends the Cloud relay candidates (§6): the preferred relay (when it names an existing,
-        // enabled effective target — tried first even when offline, per the Q3 regression lock), then
-        // the remaining enabled + routable fleet nodes in configuration order. All candidates carry
-        // the logical Cloud routing target (telemetry and in-flight accounting treat them as the
-        // relay); the options carry the relay NODE's identity (Url/Type/ApiKey), so a
+        // enabled effective target — task #214: the LIVE config Enabled flag gates it alongside
+        // the targets.json toggle, so a config-disabled node is never THE cloud relay — tried
+        // first even when offline, per the Q3 regression lock), then the remaining enabled +
+        // routable fleet nodes in configuration order (the fallback loop inherits the task
+        // #214 config gate through IsRoutableNow). All candidates carry the logical Cloud
+        // routing target (telemetry and in-flight accounting treat them as the relay); the
+        // options carry the relay NODE's identity (Url/Type/ApiKey), so a
         // cross-protocol request reaching the terminal Cloud step takes the converter branch
         // against the relay daemon (e.g. OpenAI client → OllamaChatClient → SSE) with no
         // special-casing (task #61).
@@ -1919,6 +2136,7 @@ public sealed class OllamaRoutingMiddleware(
                 .FirstOrDefault(t => !string.IsNullOrWhiteSpace(t.Name) &&
                                       string.Equals(t.Name, preferred, StringComparison.OrdinalIgnoreCase));
             var preferredName = preferredEntry is not null
+                && preferredEntry.Enabled
                 && targetAvailability.IsEnabled((RoutingTarget)preferredEntry.Name!)
                 ? preferredEntry.Name!
                 : null;
