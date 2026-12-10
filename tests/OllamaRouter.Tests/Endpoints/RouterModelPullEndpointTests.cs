@@ -677,6 +677,65 @@ public class RouterModelPullEndpointTests
         Assert.Null(harness.Daemon.CreateRequestBody);
     }
 
+    // ------------------------------------------------------------------
+    //  Task #211: the alias step ALWAYS runs POST /api/create (even when the
+    //  alias already exists) so a re-pull REPLACES the alias Modelfile params
+    // ------------------------------------------------------------------
+
+    [Fact]
+    public async Task Pull_AliasAlreadyPresent_StillCallsCreate_WithUseMmap()
+    {
+        // The model + alias are both present in the catalog probe (modelPresent: true):
+        // the BASE-model short-circuit emits 'present' and skips /api/pull, but the alias
+        // step MUST still POST /api/create carrying parameters.use_mmap = true (task #211 —
+        // a re-pull with useMmap over an existing alias replaces the alias Modelfile).
+        await using var harness = await CreateTestAppAsync(OllamaOptions(), modelPresent: true);
+
+        var response = await harness.Client.PostAsync(
+            "/api/router/models/pull", PullBody(Model, target: "Local", aliasContext: 131_072, useMmap: true));
+
+        Assert.Equal(HttpStatusCode.OK, response.StatusCode);
+        var lines = await ReadNdjsonAsync(response);
+
+        // started → present (base short-circuit) → alias_started → alias_created → success.
+        var events = lines.Select(line => line["event"]!.GetValue<string>()).ToList();
+        Assert.Equal(["started", "present", "alias_started", "alias_created", "success"], events);
+
+        Assert.Null(harness.Daemon.PullRequestBody); // the base presence short-circuit stays
+        Assert.NotNull(harness.Daemon.CreateRequestBody); // the alias create ALWAYS runs
+        var createRequest = (JsonObject)JsonNode.Parse(harness.Daemon.CreateRequestBody!)!;
+        Assert.Equal("llama3.2:13b-q4_K_M-128k", createRequest["name"]!.GetValue<string>());
+        Assert.Equal(Model, createRequest["from"]!.GetValue<string>());
+        var parameters = (JsonObject)createRequest["parameters"]!;
+        Assert.Equal(131_072, parameters["num_ctx"]!.GetValue<int>());
+        Assert.True(parameters["use_mmap"]!.GetValue<bool>());
+        Assert.False((bool)createRequest["stream"]!);
+    }
+
+    [Fact]
+    public async Task Pull_AliasAlreadyPresent_UseMmapAbsent_CreateOmitsUseMmap_ClearsTheFlag()
+    {
+        // Re-pulling useMmap: null over an alias previously created with use_mmap: true →
+        // /api/create STILL runs and the body OMITS use_mmap (WhenWritingNull) — the daemon
+        // replaces the Modelfile and the flag is CLEARED (task #211).
+        await using var harness = await CreateTestAppAsync(OllamaOptions(), modelPresent: true);
+
+        var response = await harness.Client.PostAsync(
+            "/api/router/models/pull", PullBody(Model, target: "Local", aliasContext: 131_072));
+
+        Assert.Equal(HttpStatusCode.OK, response.StatusCode);
+        var lines = await ReadNdjsonAsync(response);
+        var events = lines.Select(line => line["event"]!.GetValue<string>()).ToList();
+        Assert.Equal(["started", "present", "alias_started", "alias_created", "success"], events);
+
+        Assert.NotNull(harness.Daemon.CreateRequestBody);
+        var createRequest = (JsonObject)JsonNode.Parse(harness.Daemon.CreateRequestBody!)!;
+        Assert.Equal("llama3.2:13b-q4_K_M-128k", createRequest["name"]!.GetValue<string>());
+        var parameters = (JsonObject)createRequest["parameters"]!;
+        Assert.Equal(131_072, parameters["num_ctx"]!.GetValue<int>());
+        Assert.False(parameters.ContainsKey("use_mmap")); // omitted → the daemon clears the flag
+    }
+
     [Fact]
     public async Task Pull_DaemonErrorLine_YieldsTerminalErrorEventWithStagePull()
     {

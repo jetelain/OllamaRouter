@@ -233,7 +233,7 @@ public static class RouterContextEndpoints
 
         int? recommendedBaselineTokens = null;
         if (recommendations is not null &&
-            recommendations.TryGetModelProfile(normalizedName, out var recommendationProfile))
+            recommendations.TryGetModelProfile(request.Model, out var recommendationProfile))
         {
             foreach (var node in recommendationProfile.Nodes)
             {

@@ -1085,6 +1085,175 @@ public class RecommendationEngineTests
         Assert.False(inactive.TryGetNodeUseMmap("Desktop", "qwen3.8:27b"));
     }
 
+    // ------------------------------------------------------------------
+    //  Task #211: multi-quant family resolution (the flagship scenario —
+    //  jetelain/Qwen4-35B-A3B:q4 RAM-resident + :q8 SSD-mmap)
+    // ------------------------------------------------------------------
+
+    /// <summary>
+    /// The multi-quant family fixture mirroring the engine's insertion order — <c>:q4</c>
+    /// registered FIRST (the BasicModel role win under the role-tiered comparator):
+    /// <c>:q4</c> Desktop ceiling 131_072 / UseMmap false, alias <c>…:q4-128k</c>;
+    /// <c>:q8</c> Desktop ceiling 65_536 / UseMmap true, alias <c>…:q8-64k</c>.
+    /// </summary>
+    private static FleetRecommendations MultiQuantMatrix() => new(
+        FixedStamp,
+        new Dictionary<string, RoleRecommendation>(StringComparer.OrdinalIgnoreCase),
+        new Dictionary<string, ModelNodeProfile>(StringComparer.OrdinalIgnoreCase)
+        {
+            ["jetelain/Qwen4-35B-A3B:q4"] = new ModelNodeProfile(
+                "jetelain/Qwen4-35B-A3B:q4", "MoE", 131_072, "q4",
+                [
+                    new NodeRoleProfile(Desktop, 131_072, null, 33.0, 16_384, "jetelain/Qwen4-35B-A3B:q4-128k", UseMmap: false)
+                ]),
+            ["jetelain/Qwen4-35B-A3B:q8"] = new ModelNodeProfile(
+                "jetelain/Qwen4-35B-A3B:q8", "MoE", 131_072, "q8",
+                [
+                    new NodeRoleProfile(Desktop, 65_536, null, 22.5, 16_384, "jetelain/Qwen4-35B-A3B:q8-64k", UseMmap: true)
+                ])
+        });
+
+    [Fact]
+    public void Store_MultiQuantFamily_ExactTagLookup_ResolvesCorrectQuantization()
+    {
+        // The core regression (task #211): with BOTH quants in the matrix (:q4 inserted
+        // first), every lookup for :q8 must resolve the :q8 profile — not the :q4 one.
+        using var file = new TempFile();
+        var store = new RecommendationStore(file.Path);
+        store.Activate(MultiQuantMatrix());
+
+        Assert.True(store.TryGetNodeUseMmap("Desktop", "jetelain/Qwen4-35B-A3B:q8"));
+        Assert.True(store.TryGetNodeContextCeiling("Desktop", "jetelain/Qwen4-35B-A3B:q8", out var q8Ceiling));
+        Assert.Equal(65_536, q8Ceiling);
+        Assert.True(store.TryGetModelProfile("jetelain/Qwen4-35B-A3B:q8", out var q8Profile));
+        Assert.Equal("jetelain/Qwen4-35B-A3B:q8", q8Profile!.Model);
+
+        // No cross-contamination in the other direction: :q4 keeps its own profile.
+        Assert.False(store.TryGetNodeUseMmap("Desktop", "jetelain/Qwen4-35B-A3B:q4"));
+        Assert.True(store.TryGetNodeContextCeiling("Desktop", "jetelain/Qwen4-35B-A3B:q4", out var q4Ceiling));
+        Assert.Equal(131_072, q4Ceiling);
+        Assert.True(store.TryGetModelProfile("jetelain/Qwen4-35B-A3B:q4", out var q4Profile));
+        Assert.Equal("jetelain/Qwen4-35B-A3B:q4", q4Profile!.Model);
+
+        // Unknown model / unknown target / blank inputs → fail-open unchanged.
+        Assert.False(store.TryGetModelProfile("gemma4:e4b", out var unknownModel));
+        Assert.Null(unknownModel);
+        Assert.False(store.TryGetNodeContextCeiling("Nope", "jetelain/Qwen4-35B-A3B:q8", out _));
+        Assert.False(store.TryGetNodeUseMmap("", "jetelain/Qwen4-35B-A3B:q8"));
+        Assert.False(store.TryGetModelProfile(" ", out var blankProfile));
+        Assert.Null(blankProfile);
+    }
+
+    [Fact]
+    public void Store_MultiQuantFamily_NodeAliasAndSuffixStrip_ResolveTaggedQuantization()
+    {
+        using var file = new TempFile();
+        var store = new RecommendationStore(file.Path);
+        store.Activate(MultiQuantMatrix());
+
+        // 2a: node context-alias match (:q8-64k is the :q8 node's alias).
+        Assert.True(store.TryGetModelProfile("jetelain/Qwen4-35B-A3B:q8-64k", out var viaAlias));
+        Assert.Equal("jetelain/Qwen4-35B-A3B:q8", viaAlias!.Model);
+        Assert.True(store.TryGetNodeUseMmap("Desktop", "jetelain/Qwen4-35B-A3B:q8-64k"));
+        Assert.True(store.TryGetNodeContextCeiling("Desktop", "jetelain/Qwen4-35B-A3B:q8-64k", out var aliasCeiling));
+        Assert.Equal(65_536, aliasCeiling);
+
+        // 2b: single suffix-strip — :q8-128k matches NO node alias; stripping the -128k
+        //     suffix must land on the :q8 key (the base quant is preserved).
+        Assert.True(store.TryGetModelProfile("jetelain/Qwen4-35B-A3B:q8-128k", out var viaStrip));
+        Assert.Equal("jetelain/Qwen4-35B-A3B:q8", viaStrip!.Model);
+        Assert.True(store.TryGetNodeUseMmap("Desktop", "jetelain/Qwen4-35B-A3B:q8-128k"));
+        Assert.True(store.TryGetNodeContextCeiling("Desktop", "jetelain/Qwen4-35B-A3B:q8-128k", out var stripCeiling));
+        Assert.Equal(65_536, stripCeiling);
+
+        // The :q4 alias stays independent (its own profile, UseMmap false).
+        Assert.True(store.TryGetModelProfile("jetelain/Qwen4-35B-A3B:q4-128k", out var q4Alias));
+        Assert.Equal("jetelain/Qwen4-35B-A3B:q4", q4Alias!.Model);
+        Assert.False(store.TryGetNodeUseMmap("Desktop", "jetelain/Qwen4-35B-A3B:q4-128k"));
+        Assert.True(store.TryGetNodeContextCeiling("Desktop", "jetelain/Qwen4-35B-A3B:q4-128k", out var q4AliasCeiling));
+        Assert.Equal(131_072, q4AliasCeiling);
+
+        // A double-suffix query (no exact key after ONE strip) → fail-open, no recursion.
+        Assert.False(store.TryGetModelProfile("jetelain/Qwen4-35B-A3B:q8-64k-128k", out var doubleStrip));
+        Assert.Null(doubleStrip);
+    }
+
+    [Fact]
+    public void Store_MultiQuantFamily_CaseInsensitiveAndTaglessOptionAFallback()
+    {
+        using var file = new TempFile();
+        var store = new RecommendationStore(file.Path);
+        store.Activate(MultiQuantMatrix());
+
+        // Case variants resolve to the same (OrdinalIgnoreCase) profiles.
+        Assert.True(store.TryGetNodeUseMmap("desktop", "JETELAIN/QWEN4-35B-A3B:Q8"));
+        Assert.True(store.TryGetNodeContextCeiling("DESKTOP", "Jetelain/qwen4-35b-a3b:Q8", out var caseCeiling));
+        Assert.Equal(65_536, caseCeiling);
+        Assert.True(store.TryGetModelProfile("JETELAIN/QWEN4-35B-A3B:Q8", out var caseProfile));
+        Assert.Equal("jetelain/Qwen4-35B-A3B:q8", caseProfile!.Model);
+
+        // Option A (maintainer decision 2026-12-09): a TAGLESS query over an ambiguous
+        // multi-quant family always falls back to the first-inserted family member (:q4).
+        Assert.True(store.TryGetModelProfile("jetelain/Qwen4-35B-A3B", out var taglessProfile));
+        Assert.Equal("jetelain/Qwen4-35B-A3B:q4", taglessProfile!.Model);
+        Assert.True(store.TryGetNodeContextCeiling("Desktop", "jetelain/Qwen4-35B-A3B", out var taglessCeiling));
+        Assert.Equal(131_072, taglessCeiling);
+        Assert.False(store.TryGetNodeUseMmap("Desktop", "jetelain/Qwen4-35B-A3B")); // :q4's UseMmap
+
+        // A TAGGED miss (:q9) over the multi-member family → fail-open (never the wrong quant).
+        Assert.False(store.TryGetModelProfile("jetelain/Qwen4-35B-A3B:q9", out var q9Profile));
+        Assert.Null(q9Profile);
+        Assert.False(store.TryGetNodeContextCeiling("Desktop", "jetelain/Qwen4-35B-A3B:q9", out var q9Ceiling));
+        Assert.Equal(0, q9Ceiling);
+        Assert.False(store.TryGetNodeUseMmap("Desktop", "jetelain/Qwen4-35B-A3B:q9"));
+    }
+
+    [Fact]
+    public void Store_SingleMemberFamily_TaggedMiss_ResolvesViaFallback_StatusQuo()
+    {
+        // A tagged miss over a SINGLE-member family still resolves via the normalize
+        // fallback (status quo — the guard only applies to multi-member families).
+        using var file = new TempFile();
+        var store = new RecommendationStore(file.Path);
+        store.Activate(new FleetRecommendations(
+            FixedStamp,
+            new Dictionary<string, RoleRecommendation>(StringComparer.OrdinalIgnoreCase),
+            new Dictionary<string, ModelNodeProfile>(StringComparer.OrdinalIgnoreCase)
+            {
+                ["qwen3.8:27b"] = new ModelNodeProfile(
+                    "qwen3.8:27b", "Dense", 131_072, "q4",
+                    [
+                        new NodeRoleProfile(Desktop, 49_152, null, 33.0, 16_384, "qwen3.8:27b-48k", UseMmap: true)
+                    ])
+            }));
+
+        Assert.True(store.TryGetModelProfile("qwen3.8:99b", out var profile));
+        Assert.Equal("qwen3.8:27b", profile!.Model);
+        Assert.True(store.TryGetNodeUseMmap("Desktop", "qwen3.8:99b"));
+        Assert.True(store.TryGetNodeContextCeiling("Desktop", "qwen3.8:99b", out var ceiling));
+        Assert.Equal(49_152, ceiling);
+    }
+
+    [Fact]
+    public void Store_MultiQuantFamily_PersistedReload_PreservesPerQuantResolution()
+    {
+        // Determinism: the JSON round-trip (dictionary insertion order) keeps the
+        // :q4-first order, so lookups resolve identically after a file reload.
+        using var file = new TempFile();
+        var store = new RecommendationStore(file.Path);
+        File.WriteAllText(file.Path, JsonSerializer.Serialize(MultiQuantMatrix(), OllamaRouterJsonSerializerContext.Default.FleetRecommendations));
+
+        Assert.True(store.TryActivateFromFile(out _));
+        Assert.True(store.TryGetNodeUseMmap("Desktop", "jetelain/Qwen4-35B-A3B:q8"));
+        Assert.True(store.TryGetNodeContextCeiling("Desktop", "jetelain/Qwen4-35B-A3B:q8", out var q8Ceiling));
+        Assert.Equal(65_536, q8Ceiling);
+        Assert.False(store.TryGetNodeUseMmap("Desktop", "jetelain/Qwen4-35B-A3B:q4"));
+        Assert.True(store.TryGetNodeContextCeiling("Desktop", "jetelain/Qwen4-35B-A3B:q4", out var q4Ceiling));
+        Assert.Equal(131_072, q4Ceiling);
+        Assert.False(store.TryGetModelProfile("jetelain/Qwen4-35B-A3B:q9", out var q9));
+        Assert.Null(q9);
+    }
+
     [Fact]
     public void Store_TryActivateFromFile_ReloadsPersistedMatrix()
     {

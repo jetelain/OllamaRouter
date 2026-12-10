@@ -2718,7 +2718,7 @@ public sealed class OllamaRoutingMiddleware(
 
             int? recommendedBaselineTokens = null;
             if (_recommendations is not null &&
-                _recommendations.TryGetModelProfile(normalizedName, out var recommendationProfile))
+                _recommendations.TryGetModelProfile(modelName, out var recommendationProfile))
             {
                 foreach (var node in recommendationProfile.Nodes)
                 {

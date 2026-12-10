@@ -4976,6 +4976,65 @@ public class OllamaRoutingMiddlewareTests
         }
     }
 
+    [Fact]
+    public async Task Sizing_MultiQuantMatrix_Q8Request_ResolvesTheQ8Profile_EndToEnd()
+    {
+        // Task #211 integration pin: the matrix holds BOTH quants of one family with :q4
+        // inserted FIRST (:q4 baseline 98,304 / ceiling 131,072; :q8 baseline 32,768 /
+        // ceiling 65,536). A :q8 request against the 131,072-pinned Modelfile must size
+        // against the :q8 profile (inject 32,768) — the pre-fix store resolved the
+        // pre-normalized name to the first-inserted :q4 (inject 98,304).
+        var context = BuildContext("/api/chat", """{ "model": "moe-rec:q8", "messages": [ { "role": "user", "content": "small" } ] }""");
+
+        var tokenEstimator = new Mock<ITokenEstimator>();
+        tokenEstimator.Setup(t => t.EstimateTokens(It.IsAny<IReadOnlyList<string>>())).Returns(2_000);
+
+        var routingDecisionService = new Mock<IRoutingDecisionService>();
+        routingDecisionService
+            .Setup(r => r.DecideAsync(2_000, "moe-rec:q8", It.IsAny<int?>(), It.IsAny<CancellationToken>()))
+            .ReturnsAsync(RoutingTarget.Local);
+
+        var (engine, catalogClient) = Dense131kEngine();
+        catalogClient
+            .Setup(c => c.GetShowAsync("http://localhost:11435", "moe-rec:q8", It.IsAny<CancellationToken>()))
+            .ReturnsAsync(new JsonObject
+            {
+                ["parameters"] = "num_ctx 131072",
+                ["model_info"] = new JsonObject
+                {
+                    ["general.parameter_count"] = 35_000_000_000L,
+                    ["general.expert_count"] = 64,
+                    ["general.context_length"] = 131_072
+                }
+            });
+
+        var options = new OllamaRouterOptions { Targets = [new() { Name = "Local", Url = "http://localhost:11435", MaxVramMB = 98304 }] };
+        options.DynamicContext.Enabled = true;
+
+        // :q4 FIRST (the engine's insertion order under the role-tiered comparator).
+        var captured = new string[1];
+        var sut = CreateSizingSut(
+            CaptureBodyDelegate(captured),
+            tokenEstimator,
+            routingDecisionService,
+            options,
+            engine,
+            DigestCache("digest-1"),
+            recommendations: StoreWith(RoleMatrix(
+                ("junior_developer", "moe-rec:q4", "Local", 131_072, 98_304),
+                ("basic", "moe-rec:q8", "Local", 65_536, 32_768))));
+
+        await sut.InvokeAsync(context);
+
+        Assert.NotNull(captured[0]);
+        using (var doc = JsonDocument.Parse(captured[0]!))
+        {
+            // The :q8 baseline (32,768) — NOT the :q4 one (98,304).
+            Assert.Equal(32_768, doc.RootElement.GetProperty("options").GetProperty("num_ctx").GetInt32());
+        }
+        Assert.Equal("Baseline", context.Response.Headers["X-OllamaRouter-Context-Mode"]);
+    }
+
     // ------------------------------------------------------------------
     //  Task #184: SSD engram offloading — per-candidate UseMmap runtime injection
     //  (YARP path; AC 4 / AC 6 / AC 7)

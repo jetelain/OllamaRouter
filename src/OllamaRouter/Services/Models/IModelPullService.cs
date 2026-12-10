@@ -47,8 +47,12 @@ public interface IModelPullService
     /// <c>alias_started</c> → <c>alias_created</c> → terminal <c>success</c> (or a terminal
     /// <c>error</c> event with <c>stage "pull"</c> / <c>"alias"</c> on failure). A model
     /// already present on the target skips the daemon pull entirely (re-runs are fast; a
-    /// stale 30 s cache costs at most one daemon no-op pull). Cancellation ends the stream
-    /// silently (the <c>OperationCanceledException</c> propagates to the caller).
+    /// stale 30 s cache costs at most one daemon no-op pull) — but the ALIAS step ALWAYS
+    /// calls <c>POST /api/create</c> (even when the alias already exists), so a re-pull
+    /// REPLACES the alias Modelfile parameters: <c>use_mmap</c> is applied when
+    /// <paramref name="useMmap"/> is true and CLEARED when it is null/false (task #211).
+    /// Cancellation ends the stream silently (the <c>OperationCanceledException</c>
+    /// propagates to the caller).
     /// </summary>
     /// <param name="model">The validated <c>name[:tag]</c> model reference.</param>
     /// <param name="target">The resolved + validated target (Ollama type, enabled, online).</param>

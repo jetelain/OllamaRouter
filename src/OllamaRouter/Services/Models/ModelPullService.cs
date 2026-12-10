@@ -192,25 +192,19 @@ public sealed class ModelPullService : IModelPullService
         }
 
         // 2. The context alias (maintainer decision: "the goal is to create an alias with the
-        //    context"): a thin Modelfile over the pulled model pinning num_ctx. Idempotent:
-        //    an already-present alias (a re-run right after the install) is adopted without a
-        //    daemon call.
+        //    context"): a thin Modelfile over the pulled model pinning num_ctx. ALWAYS (re)
+        //    created via POST /api/create — even when the alias already exists — so a re-pull
+        //    replaces the alias Modelfile parameters (task #211: use_mmap is set when
+        //    useMmap: true and CLEARED when it is null/false). /api/create is idempotent.
         if (aliasContext is { } context && alias is not null)
         {
             yield return new OllamaRouterModelPullEvent("alias_started", Target: name, Alias: alias, Context: context, UseMmap: useMmap);
-            if (await IsModelPresentAsync(url, alias, cancellationToken).ConfigureAwait(false))
+            var aliasError = await CreateAliasAsync(url, name, model, alias, context, useMmap, cancellationToken).ConfigureAwait(false);
+            if (aliasError is not null)
             {
-                _logger.LogInformation("Alias {Alias} already present on target {Target}; skipping /api/create.", alias, name);
-            }
-            else
-            {
-                var aliasError = await CreateAliasAsync(url, name, model, alias, context, useMmap, cancellationToken).ConfigureAwait(false);
-                if (aliasError is not null)
-                {
-                    yield return new OllamaRouterModelPullEvent(
-                        "error", Target: name, Model: model, Stage: "alias", Error: aliasError, UseMmap: useMmap);
-                    yield break;
-                }
+                yield return new OllamaRouterModelPullEvent(
+                    "error", Target: name, Model: model, Stage: "alias", Error: aliasError, UseMmap: useMmap);
+                yield break;
             }
 
             yield return new OllamaRouterModelPullEvent("alias_created", Target: name, Alias: alias, Context: context, UseMmap: useMmap);
