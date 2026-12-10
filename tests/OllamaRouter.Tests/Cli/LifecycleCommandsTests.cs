@@ -1,3 +1,4 @@
+using System.Diagnostics;
 using System.IO;
 using System.Text.Json;
 using Moq;
@@ -400,14 +401,26 @@ public class LifecycleCommandsTests
 
         var client = new Mock<IOllamaRouterApiClient>();
         var launcher = new Mock<IOllamaRouterDaemonLauncher>();
-        var context = BuildContext(client, launcher, out var output, out _);
+        // Task #216: the follow loop writes output CONCURRENTLY while this test spins on
+        // snapshots — a raw StringWriter (unprotected StringBuilder) is not thread-safe,
+        // so the observation uses the lock-guarded writer.
+        var output = new LockedStringWriter();
+        var error = new StringWriter();
+        var context = CliContext.Create(
+            baseUrl: TestBaseUrl,
+            client: client.Object,
+            launcher: launcher.Object,
+            output: output,
+            error: error);
         var command = new LogsCommand { SearchRoots = () => [temp.Path] };
 
-        // The writer appends a PARTIAL line ("par") before the first 500 ms poll lap and
-        // completes it ("tial\n") before the second. Follow must print "partial" as ONE
-        // complete line: the unterminated tail is re-read once it completes, never printed
-        // early and re-emitted as a fragment (regression: the follow loop used to print the
-        // partial line and advance the file offset past it, splitting the line).
+        // The writer appends a PARTIAL line ("par") before completing it ("tial\n"); the
+        // sequential appends inside this single task guarantee the partial state exists
+        // before the line completes, preserving the invariant's coverage. Follow must
+        // print "partial" as ONE complete line: the unterminated tail is re-read once it
+        // completes, never printed early and re-emitted as a fragment (regression: the
+        // follow loop used to print the partial line and advance the file offset past it,
+        // splitting the line).
         var writer = Task.Run(async () =>
         {
             await Task.Delay(150);
@@ -416,13 +429,87 @@ public class LifecycleCommandsTests
             await File.AppendAllTextAsync(file, "tial\n");
         });
 
-        using var cts = new CancellationTokenSource(TimeSpan.FromMilliseconds(1600));
-        var exitCode = await command.ExecuteAsync(context, ["--follow"], cts.Token);
+        // Task #216: the 15 s CTS is a BACKSTOP bounding a pathological hang only —
+        // pass/fail is decided by the condition-based spin below, never by a wall-clock
+        // race (the old 150/600/1600 ms timing flaked under parallel dotnet test load).
+        using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+        var run = command.ExecuteAsync(context, ["--follow"], cts.Token);
+
         await writer;
 
-        Assert.Equal(0, exitCode);
-        var lines = output.ToString().ReplaceLineEndings("\n").Split('\n', StringSplitOptions.RemoveEmptyEntries);
+        // Spin until a "partial" LINE appears (the follow loop polls every 500 ms, so the
+        // completed line lands one lap after the writer finishes; 10 s is a ~20x margin).
+        // A split-line regression would emit "par"/"tial" fragments and NEVER a single
+        // "partial" line → the spin times out → the test FAILS (bounded).
+        var spin = Stopwatch.StartNew();
+        while (spin.ElapsedMilliseconds < 10_000)
+        {
+            if (HasLine(output.Snapshot(), "partial"))
+            {
+                break;
+            }
+            await Task.Delay(25);
+        }
+
+        cts.Cancel();
+        Assert.Equal(0, await run);
+
+        var lines = output.Snapshot().ReplaceLineEndings("\n").Split('\n', StringSplitOptions.RemoveEmptyEntries);
         Assert.Equal(["complete", "partial"], lines);
+    }
+
+    private static bool HasLine(string text, string line) =>
+        text.ReplaceLineEndings("\n").Split('\n').Any(l => l.TrimEnd('\r') == line);
+
+    /// <summary>
+    /// Task #216: a <see cref="StringWriter"/> whose write paths AND snapshot reads share
+    /// one lock — safe for a test spinning on the output while the code under test writes
+    /// concurrently (the raw StringBuilder underneath is not thread-safe).
+    /// </summary>
+    private sealed class LockedStringWriter : StringWriter
+    {
+        private readonly object _gate = new();
+
+        public override void Write(string? value)
+        {
+            lock (_gate)
+            {
+                base.Write(value);
+            }
+        }
+
+        public override void Write(char[] buffer, int index, int count)
+        {
+            lock (_gate)
+            {
+                base.Write(buffer, index, count);
+            }
+        }
+
+        public override void Write(char value)
+        {
+            lock (_gate)
+            {
+                base.Write(value);
+            }
+        }
+
+        public override void Flush()
+        {
+            lock (_gate)
+            {
+                base.Flush();
+            }
+        }
+
+        /// <summary>Reads the current buffer under the SAME lock guarding the writes.</summary>
+        public string Snapshot()
+        {
+            lock (_gate)
+            {
+                return ToString();
+            }
+        }
     }
 
     // ------------------------------------------------------------------

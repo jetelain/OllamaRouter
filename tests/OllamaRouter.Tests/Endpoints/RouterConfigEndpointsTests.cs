@@ -153,6 +153,22 @@ public class RouterConfigEndpointsTests
         return await ParseBodyAsync(response);
     }
 
+    /// <summary>
+    /// Task #216: status-aware PUT helper — returns the HTTP status alongside the parsed
+    /// body so persistence-failure tests can assert the 500 contract (PutJsonAsync
+    /// discards the status for the body-only call sites).
+    /// </summary>
+    private static async Task<(HttpStatusCode Status, JsonNode? Body)> PutJsonWithStatusAsync(
+        HttpClient client, string path, string body)
+    {
+        var request = new HttpRequestMessage(HttpMethod.Put, path)
+        {
+            Content = new StringContent(body, Encoding.UTF8, "application/json")
+        };
+        var response = await client.SendAsync(request);
+        return ((HttpStatusCode)response.StatusCode, await ParseBodyAsync(response));
+    }
+
     private static async Task<JsonNode?> ParseBodyAsync(HttpResponseMessage response)
     {
         var text = await response.Content.ReadAsStringAsync();
@@ -1413,10 +1429,12 @@ public class RouterConfigEndpointsTests
         // Make the "config" path a FILE so Directory.CreateDirectory("config") fails.
         File.WriteAllText(Path.Combine(harness.ContentRoot, "config"), "not a directory");
 
-        var json = (await PutJsonAsync(
+        var (status, node) = await PutJsonWithStatusAsync(
             harness.Client,
             "/api/router/config",
-            """{"resilience": { "maxConsecutiveFailures": 9, "consecutiveFailuresTokenTolerance": 4000 }}""")) as JsonObject;
+            """{"resilience": { "maxConsecutiveFailures": 9, "consecutiveFailuresTokenTolerance": 4000 }}""");
+        Assert.Equal(HttpStatusCode.InternalServerError, status);
+        var json = node as JsonObject;
         Assert.NotNull(json);
         Assert.False(json!["success"]!.GetValue<bool>());
         Assert.NotNull(json["message"]);
@@ -1435,10 +1453,12 @@ public class RouterConfigEndpointsTests
         Directory.CreateDirectory(Path.Combine(harness.ContentRoot, "config"));
         File.WriteAllText(harness.ConfigPath, Corrupt);
 
-        var json = (await PutJsonAsync(
+        var (status, node) = await PutJsonWithStatusAsync(
             harness.Client,
             "/api/router/config",
-            """{"resilience": { "maxConsecutiveFailures": 9, "consecutiveFailuresTokenTolerance": 4000 }}""")) as JsonObject;
+            """{"resilience": { "maxConsecutiveFailures": 9, "consecutiveFailuresTokenTolerance": 4000 }}""");
+        Assert.Equal(HttpStatusCode.InternalServerError, status);
+        var json = node as JsonObject;
         Assert.NotNull(json);
         Assert.False(json!["success"]!.GetValue<bool>());
 

@@ -70,6 +70,10 @@ public sealed class MicroBenchmarkRunner : IMicroBenchmarkRunner
     private readonly ILogger<MicroBenchmarkRunner> _logger;
     private readonly string _benchmarksFilePath;
     private readonly string _speedSnapshotFilePath;
+    // Task #216: the pull deadline — bounds the ENTIRE streaming pull (send + headers +
+    // body reads), not just SendAsync. Optional constructor override (tests only; the
+    // production default stays 15 minutes).
+    private readonly TimeSpan _pullTimeout;
 
     private readonly SemaphoreSlim _runGate = new(1, 1);
     private readonly object _stateGate = new();
@@ -94,7 +98,8 @@ public sealed class MicroBenchmarkRunner : IMicroBenchmarkRunner
         IHostApplicationLifetime lifetime,
         ILogger<MicroBenchmarkRunner> logger,
         string benchmarksFilePath,
-        string speedSnapshotFilePath)
+        string speedSnapshotFilePath,
+        TimeSpan? pullTimeout = null)
     {
         _catalogOptions = catalogOptions ?? throw new ArgumentNullException(nameof(catalogOptions));
         _fleetHardware = fleetHardware ?? throw new ArgumentNullException(nameof(fleetHardware));
@@ -106,6 +111,7 @@ public sealed class MicroBenchmarkRunner : IMicroBenchmarkRunner
         _logger = logger ?? throw new ArgumentNullException(nameof(logger));
         _benchmarksFilePath = benchmarksFilePath ?? throw new ArgumentNullException(nameof(benchmarksFilePath));
         _speedSnapshotFilePath = speedSnapshotFilePath ?? throw new ArgumentNullException(nameof(speedSnapshotFilePath));
+        _pullTimeout = pullTimeout ?? PullTimeout;
 
         LoadPersistedState();
         _lifetime.ApplicationStopping.Register(CancelRun);
@@ -1074,6 +1080,13 @@ public sealed class MicroBenchmarkRunner : IMicroBenchmarkRunner
     /// A single-line <c>{"status":"success"}</c> response (the pre-#174 daemon behavior and
     /// the test fakes) IS valid one-line NDJSON and terminates the loop as before; a clean
     /// end-of-stream with no error line keeps the fail-open <see cref="PullResult.Pulled"/>.
+    /// <para>
+    /// Task #216: the pull deadline (<see cref="_pullTimeout"/>) bounds the ENTIRE pull —
+    /// the send AND the unbuffered body stream reads (the "Benchmark" HttpClient has an
+    /// infinite timeout, so with <c>ResponseHeadersRead</c> a stalled post-200 stream would
+    /// otherwise hang the single-flight runner forever). A deadline expiry (outer token
+    /// NOT cancelled) surfaces as <see cref="PullResult.Failed"/> via the generic catch.
+    /// </para>
     /// </summary>
     private async Task<PullResult> EnsureModelAsync(string targetName, string? baseUrl, string modelName, CancellationToken ct)
     {
@@ -1109,7 +1122,7 @@ public sealed class MicroBenchmarkRunner : IMicroBenchmarkRunner
                 new OllamaDaemonPullRequest(modelName, true),
                 OllamaRouterJsonSerializerContext.Default.OllamaDaemonPullRequest);
             using var cts = CancellationTokenSource.CreateLinkedTokenSource(ct);
-            cts.CancelAfter(PullTimeout);
+            cts.CancelAfter(_pullTimeout);
 
             using var pullRequest = new HttpRequestMessage(HttpMethod.Post, new Uri(new Uri(baseUrl), PullPath))
             {
@@ -1121,7 +1134,7 @@ public sealed class MicroBenchmarkRunner : IMicroBenchmarkRunner
 
             if (!response.IsSuccessStatusCode)
             {
-                var errorBody = await response.Content.ReadAsStringAsync(ct).ConfigureAwait(false);
+                var errorBody = await response.Content.ReadAsStringAsync(cts.Token).ConfigureAwait(false);
                 _logger.LogWarning("Pull of {Model} failed: {Status} {Body}", modelName, response.StatusCode, errorBody);
                 return PullResult.Failed;
             }
@@ -1131,10 +1144,10 @@ public sealed class MicroBenchmarkRunner : IMicroBenchmarkRunner
             // LATEST per-digest values. A line whose total/completed are absent only refreshes
             // the Detail status text (no byte update for that line).
             var digests = new Dictionary<string, (long Total, long Completed)>(StringComparer.Ordinal);
-            using var stream = await response.Content.ReadAsStreamAsync(ct).ConfigureAwait(false);
+            using var stream = await response.Content.ReadAsStreamAsync(cts.Token).ConfigureAwait(false);
             using var reader = new StreamReader(stream);
             string? line;
-            while ((line = await reader.ReadLineAsync(ct).ConfigureAwait(false)) is not null)
+            while ((line = await reader.ReadLineAsync(cts.Token).ConfigureAwait(false)) is not null)
             {
                 if (string.IsNullOrWhiteSpace(line))
                 {

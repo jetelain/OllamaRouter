@@ -180,7 +180,12 @@ public static class RouterConfigEndpoints
         var result = await persistence.PersistConfigAsync(updateRequest!, cancellationToken).ConfigureAwait(false);
         if (!result.Success)
         {
-            return ConfigFailure($"failed to persist router configuration: {result.Error}");
+            // Task #216: a config.json write failure is a server-side persistence failure,
+            // not a client error — 500 per the endpoint contract (matches the
+            // persistence-unavailable path above and the target CRUD handlers).
+            return ConfigFailure(
+                $"failed to persist router configuration: {result.Error}",
+                StatusCodes.Status500InternalServerError);
         }
 
         return Results.Json(new UpdateRouterConfigResponse(

@@ -454,7 +454,9 @@ public sealed class MicroBenchmarkRunnerTests : IDisposable
     private MicroBenchmarkRunner CreateRunner(
         NodeHardwareProfile? profile,
         CandidateModelCatalogOptions? catalog = null,
-        bool modelPresent = false)
+        bool modelPresent = false,
+        HttpMessageHandler? handler = null,
+        TimeSpan? pullTimeout = null)
     {
         _fleetHardware
             .Setup(f => f.GetProfile(It.IsAny<string>()))
@@ -483,7 +485,7 @@ public sealed class MicroBenchmarkRunnerTests : IDisposable
             BenchmarkContextLadder = [16_384, 32_768]
         };
 
-        var httpClient = new HttpClient(_handler);
+        var httpClient = new HttpClient(handler ?? _handler);
         return new MicroBenchmarkRunner(
             MsOptions.Create(options),
             _fleetHardware.Object,
@@ -494,7 +496,8 @@ public sealed class MicroBenchmarkRunnerTests : IDisposable
             _lifetime.Object,
             NullLogger<MicroBenchmarkRunner>.Instance,
             Path.Combine(_stateDirectory, "benchmarks.json"),
-            Path.Combine(_stateDirectory, "targets-speed.json"));
+            Path.Combine(_stateDirectory, "targets-speed.json"),
+            pullTimeout);
     }
 
     private static NodeHardwareProfile Profile(long fastMB, long systemRamMB = 32_768, bool unified = false) =>
@@ -1814,6 +1817,127 @@ public sealed class MicroBenchmarkRunnerTests : IDisposable
         Assert.False(row.Viable);
         Assert.Equal("error:pull", row.Reason);
         Assert.Null(results.Progress);
+    }
+
+    [Fact]
+    public async Task PullStreamStall_AfterHeaders_IsBoundedByPullTimeout_RecordsPullFailure()
+    {
+        // Task #216: the pull deadline must bound the ENTIRE streaming pull — the "Benchmark"
+        // HttpClient has an infinite timeout and ResponseHeadersRead means a stalled post-200
+        // body stream would otherwise hang the single-flight runner forever. The stall here is
+        // honored ONLY by the READ-side token (deliberately NOT the shared FakeHandler gate,
+        // which holds on the SendAsync token that was already correct pre-fix — a false green).
+        // Pre-fix: the reads observe the outer ct (never cancelled) → the bounded wait below
+        // throws TimeoutException (test FAILS, but never hangs). Post-fix: the 250 ms pull
+        // deadline cancels the read → PullResult.Failed → the error:pull row, run Failed.
+        var runner = CreateRunner(
+            Profile(32_768),
+            modelPresent: false,
+            handler: new StalledPullHandler(),
+            pullTimeout: TimeSpan.FromMilliseconds(250));
+
+        Assert.True(runner.TryStartRun(target: null, roles: null, model: null));
+        await WaitUntilRunCompleteAsync(runner, 5_000);
+
+        var results = runner.GetAllResults().Single();
+        Assert.Equal(BenchmarkRunStatus.Failed, results.Status);
+        var row = results.Results.Single();
+        Assert.False(row.Viable);
+        Assert.Equal("error:pull", row.Reason);
+        Assert.Null(results.Progress);
+    }
+
+    /// <summary>
+    /// Task #216 test fixture: answers every request with 200 OK + a body stream that NEVER
+    /// produces data and is broken ONLY by the cancellation token passed to the READ call.
+    /// </summary>
+    private sealed class StalledPullHandler : HttpMessageHandler
+    {
+        protected override Task<HttpResponseMessage> SendAsync(
+            HttpRequestMessage request, CancellationToken cancellationToken)
+        {
+            return Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK)
+            {
+                Content = new StalledStreamContent()
+            });
+        }
+    }
+
+    private sealed class StalledStreamContent : HttpContent
+    {
+        protected override async Task SerializeToStreamAsync(Stream stream, TransportContext? context)
+        {
+            await new StallStream().CopyToAsync(stream, CancellationToken.None).ConfigureAwait(false);
+        }
+
+        protected override Task<Stream> CreateContentReadStreamAsync()
+        {
+            return Task.FromResult<Stream>(new StallStream());
+        }
+
+        protected override bool TryComputeLength(out long length)
+        {
+            length = 0;
+            return false;
+        }
+
+        protected override void Dispose(bool disposing)
+        {
+            // Nothing to release — the stream faults before ever producing data.
+        }
+    }
+
+    /// <summary>
+    /// A stream whose async reads block forever UNLESS the read-side token is cancelled
+    /// (both ReadAsync overloads are honored so the test is red/green-correct regardless
+    /// of which overload StreamReader invokes on the target runtime).
+    /// </summary>
+    private sealed class StallStream : Stream
+    {
+        public override bool CanRead => true;
+        public override bool CanSeek => false;
+        public override bool CanWrite => false;
+        public override long Length => throw new NotSupportedException();
+        public override long Position
+        {
+            get => throw new NotSupportedException();
+            set => throw new NotSupportedException();
+        }
+
+        public override ValueTask<int> ReadAsync(Memory<byte> buffer, CancellationToken cancellationToken = default)
+        {
+            return new ValueTask<int>(BlockUntilReadCancelledAsync(cancellationToken));
+        }
+
+        public override Task<int> ReadAsync(byte[] buffer, int offset, int count, CancellationToken cancellationToken)
+        {
+            return BlockUntilReadCancelledAsync(cancellationToken);
+        }
+
+        /// <summary>
+        /// Never completes unless the READ-side token fires; awaiting the cancelled delay
+        /// task propagates <see cref="OperationCanceledException"/> (the production catch
+        /// maps it to <c>PullResult.Failed</c> when the caller token is not cancelled).
+        /// </summary>
+        private static async Task<int> BlockUntilReadCancelledAsync(CancellationToken cancellationToken)
+        {
+            await Task.Delay(Timeout.InfiniteTimeSpan, cancellationToken).ConfigureAwait(false);
+            throw new InvalidOperationException("Timeout.InfiniteTimeSpan delay completed unexpectedly.");
+        }
+
+        public override int Read(byte[] buffer, int offset, int count)
+        {
+            // Unreachable from StreamReader's async read path.
+            throw new NotSupportedException();
+        }
+
+        public override void Flush()
+        {
+        }
+
+        public override long Seek(long offset, SeekOrigin origin) => throw new NotSupportedException();
+        public override void SetLength(long value) => throw new NotSupportedException();
+        public override void Write(byte[] buffer, int offset, int count) => throw new NotSupportedException();
     }
 
     [Fact]
