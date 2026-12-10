@@ -400,13 +400,15 @@ public sealed class SetupWizardViewModelsTests
         List<int> ExitCodes,
         FakeRouterApiClient Fake,
         FakeEnvConfigurator EnvConfig,
-        FakeDaemonLauncher? Launcher);
+        FakeDaemonLauncher? Launcher,
+        List<int> ScaffoldCalls);
 
     private static RootFixture BuildRoot(
         FakeRouterApiClient fake,
         FakeDaemonLauncher? launcher = null,
         OllamaDetection? detection = null,
-        Func<TimeSpan, CancellationToken, Task>? delay = null)
+        Func<TimeSpan, CancellationToken, Task>? delay = null,
+        Action? persistCompletionScaffold = null)
     {
         var exit = new List<int>();
         // Task #147 hygiene: the wizard now runs the Step 1 detection at construction, so the
@@ -425,8 +427,13 @@ public sealed class SetupWizardViewModelsTests
         SetupWizardViewModel root = null!;
         // Task #151: the micro-benchmark is now step index 3 (Step 4).
         var rec = new WizardRecommendationsStepViewModel(() => fake, () => _ = root.GoToAsync(3));
-        root = new SetupWizardViewModel(connection, env, targets, cloud, bench, rec, code => exit.Add(code));
-        return new RootFixture(root, env, targets, cloud, bench, rec, exit, fake, envConfig, launcher);
+        // Task #208: ALWAYS route the completion scaffold through a recording seam — unit tests
+        // must never write the real <testbin>/config/config.json (the production default seam
+        // writes at AppContext.BaseDirectory). The optional test seam observes each call.
+        var scaffoldCalls = new List<int>();
+        root = new SetupWizardViewModel(connection, env, targets, cloud, bench, rec, code => exit.Add(code),
+            () => { scaffoldCalls.Add(scaffoldCalls.Count); persistCompletionScaffold?.Invoke(); });
+        return new RootFixture(root, env, targets, cloud, bench, rec, exit, fake, envConfig, launcher, scaffoldCalls);
     }
 
     public SetupWizardViewModelsTests()
@@ -4750,6 +4757,92 @@ public sealed class SetupWizardViewModelsTests
         await File.WriteAllTextAsync(Path.Combine(home, "config", "config.json"), "{}");
         await using var env = new TempHome(home);
         Assert.False(FirstRunDetector.NeedsSetupWizard());
+    }
+
+    // ==================================================================
+    //  Task #208 — first-run completion scaffold (wizard loop fix)
+    // ==================================================================
+
+    /// <summary>T1: the scaffold writer creates parent dirs and the inert <c>{}</c> marker.</summary>
+    [Fact]
+    public async Task TryWriteCompletionScaffold_CreatesJsonScaffold()
+    {
+        await using var dir = new TempDir();
+        var path = Path.Combine(dir.Path, "config", "config.json");
+
+        Assert.True(FirstRunDetector.TryWriteCompletionScaffold(path));
+        Assert.True(File.Exists(path));
+        Assert.Equal("{}", File.ReadAllText(path));
+    }
+
+    /// <summary>T2: create-if-absent — a pre-existing file is NEVER overwritten.</summary>
+    [Fact]
+    public async Task TryWriteCompletionScaffold_Idempotent_NeverOverwrites()
+    {
+        await using var dir = new TempDir();
+        var path = Path.Combine(dir.Path, "config", "config.json");
+        Directory.CreateDirectory(Path.Combine(dir.Path, "config"));
+        await File.WriteAllTextAsync(path, "{\"Existing\":true}");
+
+        Assert.False(FirstRunDetector.TryWriteCompletionScaffold(path));
+        Assert.Equal("{\"Existing\":true}", File.ReadAllText(path)); // byte-identical
+    }
+
+    /// <summary>T3: an unwritable path (parent is a regular file) returns false — never throws.</summary>
+    [Fact]
+    public async Task TryWriteCompletionScaffold_FailurePath_NeverThrows()
+    {
+        await using var dir = new TempDir();
+        var blocker = Path.Combine(dir.Path, "blocker");
+        await File.WriteAllTextAsync(blocker, "not a directory");
+
+        var path = Path.Combine(blocker, "config", "config.json");
+        Assert.False(FirstRunDetector.TryWriteCompletionScaffold(path));
+    }
+
+    /// <summary>
+    /// T4 (AC 1): Finish persists the completion scaffold EXACTLY ONCE (before the exit-0 signal),
+    /// double-Finish stays at one invocation, and Abandon persists NOTHING (the wizard must
+    /// re-open on the next launch — the D2 exit-code contract).
+    /// </summary>
+    [Fact]
+    public async Task Root_Finish_PersistsCompletionScaffold_Once()
+    {
+        var calls = 0;
+        var fx = BuildRoot(new FakeRouterApiClient(), persistCompletionScaffold: () => calls++);
+        await fx.Root.GoToAsync(4);
+        fx.Root.Finish();
+        fx.Root.Finish(); // guarded: double-Finish must not re-persist
+
+        Assert.Equal(1, calls);
+        Assert.Single(fx.ScaffoldCalls);
+        Assert.Equal([0], fx.ExitCodes);
+        Assert.True(fx.Root.Finished);
+
+        // Abandon persists nothing.
+        var fx2 = BuildRoot(new FakeRouterApiClient());
+        fx2.Root.Abandon();
+        Assert.Empty(fx2.ScaffoldCalls);
+        Assert.Equal([1], fx2.ExitCodes);
+
+        await fx.Root.DisposeAsync();
+        await fx2.Root.DisposeAsync();
+    }
+
+    /// <summary>
+    /// T5 (AC 1 at unit level): the scaffold written into a probed root ends the wizard loop —
+    /// a root that needs the wizard no longer does once the scaffold exists.
+    /// </summary>
+    [Fact]
+    public async Task FirstRun_ScaffoldInProbedRoot_EndsWizardLoop()
+    {
+        await using var dir = new TempDir();
+        Assert.True(FirstRunDetector.Probe([dir.Path])); // fresh install
+
+        var scaffold = Path.Combine(dir.Path, "config", "config.json");
+        Assert.True(FirstRunDetector.TryWriteCompletionScaffold(scaffold));
+
+        Assert.False(FirstRunDetector.Probe([dir.Path])); // wizard loop broken
     }
 
     // ==================================================================

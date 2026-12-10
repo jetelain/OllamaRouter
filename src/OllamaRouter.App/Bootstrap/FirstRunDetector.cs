@@ -58,6 +58,67 @@ internal static class FirstRunDetector
         return true; // no config.json in any root — fresh install
     }
 
+    /// <summary>
+    /// The canonical user-config path the Setup Wizard persists its completion scaffold to
+    /// (task #208): <see cref="AppContext.BaseDirectory"/> is probe root #2, so a scaffold here
+    /// makes <see cref="NeedsSetupWizard"/> resolve to <c>false</c> on the next launch
+    /// regardless of the env/platform roots.
+    /// </summary>
+    internal static string DefaultConfigFilePath() => Path.Combine(AppContext.BaseDirectory, ConfigFileRelativePath);
+
+    /// <summary>
+    /// Writes the wizard-completion scaffold (<c>{}</c>) at <paramref name="configFilePath"/>
+    /// ONLY when the file is absent (task #208): atomic temp-file + create-if-absent move, so a
+    /// concurrent daemon write always wins and the daemon stays the sole mutator of later
+    /// config changes. Returns <c>true</c> when the scaffold was written, <c>false</c> when the
+    /// file already existed or any I/O failure occurred. NEVER throws — a scaffold failure must
+    /// not block the wizard's exit signal.
+    /// </summary>
+    internal static bool TryWriteCompletionScaffold(string configFilePath)
+    {
+        try
+        {
+            if (File.Exists(configFilePath))
+            {
+                return false; // already configured — never overwrite a real config
+            }
+
+            var directory = Path.GetDirectoryName(configFilePath);
+            if (!string.IsNullOrEmpty(directory))
+            {
+                Directory.CreateDirectory(directory);
+            }
+
+            var tempPath = configFilePath + ".tmp-" + Guid.NewGuid().ToString("N");
+            try
+            {
+                File.WriteAllText(tempPath, "{}");
+                File.Move(tempPath, configFilePath, overwrite: false);
+                return true;
+            }
+            catch (IOException)
+            {
+                // A concurrent writer (e.g. the daemon) created the destination first: its
+                // content wins. Clean up the temp file on a best-effort basis.
+                try
+                {
+                    File.Delete(tempPath);
+                }
+                catch (Exception)
+                {
+                    // Best-effort temp cleanup only.
+                }
+
+                return false;
+            }
+        }
+        catch (Exception)
+        {
+            // Unwritable path (e.g. the parent is a regular file): never throw.
+            return false;
+        }
+    }
+
     private static IEnumerable<string> DefaultRoots()
     {
         var home = Environment.GetEnvironmentVariable(HomeEnvironmentVariable);

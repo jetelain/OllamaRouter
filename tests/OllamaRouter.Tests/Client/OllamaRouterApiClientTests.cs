@@ -1435,7 +1435,11 @@ public sealed class OllamaRouterApiClientTests : IDisposable
         File.WriteAllText(Path.Combine(_configDir, "default-key.dat"), envelope);
     }
 
-    private IDefaultKeyReader KeyReader() => OllamaRouterDefaultKeyReader.Create(_configDir, new PlainKeyProtector(), _ => null);
+    // Task #208: the base-directory seam points at a NEVER-created temp subdirectory so the
+    // leftover <testbin>/config/default-key.dat (OllamaRouterDaemonLauncherHandleLeakTests creates
+    // it intentionally) can never leak into these keyless-reader assertions.
+    private IDefaultKeyReader KeyReader() => OllamaRouterDefaultKeyReader.Create(
+        _configDir, new PlainKeyProtector(), _ => null, Path.Combine(_configDir, "empty-base"));
 
     /// <summary>Invokes the handler on the reporting thread (deterministic callback order for tests).</summary>
     private sealed class SynchronousProgress<T>(Action<T> handler) : IProgress<T>

@@ -81,7 +81,11 @@ public sealed class DefaultKeyReaderTests : IDisposable
     [Fact]
     public void MissingFile_ReturnsNull()
     {
-        var reader = OllamaRouterDefaultKeyReader.Create(Path.Combine(_tempRoot, "does-not-exist"), new PlainKeyProtector());
+        // Task #208 (hermetic seam): an empty temp base directory keeps the real
+        // <testbin>/config/default-key.dat pollution from HandleLeakTests out of the candidate list.
+        var emptyBase = Path.Combine(_tempRoot, "missing-file-basedir");
+        var reader = OllamaRouterDefaultKeyReader.Create(
+            Path.Combine(_tempRoot, "does-not-exist"), new PlainKeyProtector(), _ => null, emptyBase);
 
         Assert.Null(reader.ReadDefaultKey());
     }
@@ -173,10 +177,16 @@ public sealed class DefaultKeyReaderTests : IDisposable
     [Fact]
     public void NoCandidatesExist_KeyFilePathIsFirstInPriorityOrder()
     {
-        var reader = OllamaRouterDefaultKeyReader.Create(null, new PlainKeyProtector(), _ => null);
+        // Task #208 (hermetic seam): a temp base directory replaces AppContext.BaseDirectory so
+        // the leftover <testbin>/config/default-key.dat (OllamaRouterDaemonLauncherHandleLeakTests
+        // creates it intentionally) can never flip this test.
+        var baseDir = Path.Combine(_tempRoot, "empty-basedir");
+        Directory.CreateDirectory(baseDir);
 
-        // No explicit dir, no env var → the platform default is reported.
-        Assert.EndsWith(Path.Combine("default-key.dat"), reader.KeyFilePath);
+        var reader = OllamaRouterDefaultKeyReader.Create(null, new PlainKeyProtector(), _ => null, baseDir);
+
+        // No explicit dir, no env var → the portable base-dir candidate is first.
+        Assert.Equal(Path.Combine(baseDir, "config", "default-key.dat"), reader.KeyFilePath);
         Assert.Null(reader.ReadDefaultKey());
     }
 
@@ -188,7 +198,11 @@ public sealed class DefaultKeyReaderTests : IDisposable
         WriteEnvelope(Path.Combine(homeDir, ".ollamarouter", "config"), key, new PlainKeyProtector());
 
         // The platform default derives from the user profile (HOME on Unix). Point it at the
-        // temp dir for the duration of the assertion and restore it afterwards.
+        // temp dir for the duration of the assertion and restore it afterwards. Task #208:
+        // the base-directory seam is an EMPTY temp dir so the platform candidate wins without
+        // any <testbin> pollution interference.
+        var baseDir = Path.Combine(_tempRoot, "empty-basedir-platform");
+        Directory.CreateDirectory(baseDir);
         var originalHome = Environment.GetEnvironmentVariable("HOME");
         try
         {
@@ -200,13 +214,100 @@ public sealed class DefaultKeyReaderTests : IDisposable
             }
 
             Environment.SetEnvironmentVariable("HOME", homeDir);
-            var reader = OllamaRouterDefaultKeyReader.Create(null, new PlainKeyProtector(), _ => null);
+            var reader = OllamaRouterDefaultKeyReader.Create(null, new PlainKeyProtector(), _ => null, baseDir);
             Assert.Equal(key, reader.ReadDefaultKey());
         }
         finally
         {
             Environment.SetEnvironmentVariable("HOME", originalHome);
         }
+    }
+
+    // ------------------------------------------------------------------
+    //  Task #208 — portable (side-by-side) base-directory discovery
+    // ------------------------------------------------------------------
+
+    /// <summary>T6 (AC 2): a portable install's <c>&lt;baseDir&gt;/config/default-key.dat</c> is
+    /// discovered when no explicit dir or <c>$OLLAMAROUTER_HOME</c> is set.</summary>
+    [Fact]
+    public void PortableBaseDirectory_KeyDiscovered()
+    {
+        var baseDir = Path.Combine(_tempRoot, "portable");
+        var key = MakeKey("portable-key");
+        WriteEnvelope(Path.Combine(baseDir, "config"), key, new PlainKeyProtector());
+
+        var reader = OllamaRouterDefaultKeyReader.Create(null, new PlainKeyProtector(), _ => null, baseDir);
+
+        Assert.Equal(key, reader.ReadDefaultKey());
+        Assert.Equal(Path.Combine(baseDir, "config", "default-key.dat"), reader.KeyFilePath);
+    }
+
+    /// <summary>T7 (precedence pin): <c>$OLLAMAROUTER_HOME</c> beats the base-directory key.</summary>
+    [Fact]
+    public void EnvHomeBeatsBaseDirectory()
+    {
+        var homeDir = Path.Combine(_tempRoot, "home");
+        var baseDir = Path.Combine(_tempRoot, "portable");
+        var homeKey = MakeKey("home-key");
+        var baseKey = MakeKey("base-key");
+        WriteEnvelope(Path.Combine(homeDir, "config"), homeKey, new PlainKeyProtector());
+        WriteEnvelope(Path.Combine(baseDir, "config"), baseKey, new PlainKeyProtector());
+
+        var reader = OllamaRouterDefaultKeyReader.Create(null, new PlainKeyProtector(),
+            name => name == "OLLAMAROUTER_HOME" ? homeDir : null, baseDir);
+
+        Assert.Equal(homeKey, reader.ReadDefaultKey());
+        Assert.Equal(Path.Combine(homeDir, "config", "default-key.dat"), reader.KeyFilePath);
+    }
+
+    /// <summary>T8 (precedence pin): the base-directory key beats a stale platform-default key
+    /// (the mixed-install scenario that <c>CreateForApp</c>'s trailing additionalCandidates
+    /// would get wrong).</summary>
+    [Fact]
+    public void BaseDirectoryBeatsPlatformDefault_Unix()
+    {
+        if (OperatingSystem.IsWindows())
+        {
+            return; // The Unix profile layout only applies off-Windows (mirrors the test above).
+        }
+
+        var homeDir = Path.Combine(_tempRoot, "platform-home");
+        var baseDir = Path.Combine(_tempRoot, "portable");
+        var platformKey = MakeKey("platform-key");
+        var baseKey = MakeKey("base-key");
+        WriteEnvelope(Path.Combine(homeDir, ".ollamarouter", "config"), platformKey, new PlainKeyProtector());
+        WriteEnvelope(Path.Combine(baseDir, "config"), baseKey, new PlainKeyProtector());
+
+        var originalHome = Environment.GetEnvironmentVariable("HOME");
+        try
+        {
+            Environment.SetEnvironmentVariable("HOME", homeDir);
+            var reader = OllamaRouterDefaultKeyReader.Create(null, new PlainKeyProtector(), _ => null, baseDir);
+            Assert.Equal(baseKey, reader.ReadDefaultKey());
+            Assert.Equal(Path.Combine(baseDir, "config", "default-key.dat"), reader.KeyFilePath);
+        }
+        finally
+        {
+            Environment.SetEnvironmentVariable("HOME", originalHome);
+        }
+    }
+
+    /// <summary>T9 (precedence pin): an explicit config directory still wins over the
+    /// base-directory key (guards the migrated explicit-directory contract).</summary>
+    [Fact]
+    public void ExplicitConfigDirectory_StillWins_OverBaseDirectory()
+    {
+        var explicitDir = Path.Combine(_tempRoot, "explicit");
+        var baseDir = Path.Combine(_tempRoot, "portable");
+        var explicitKey = MakeKey("explicit-key");
+        var baseKey = MakeKey("base-key");
+        WriteEnvelope(explicitDir, explicitKey, new PlainKeyProtector());
+        WriteEnvelope(Path.Combine(baseDir, "config"), baseKey, new PlainKeyProtector());
+
+        var reader = OllamaRouterDefaultKeyReader.Create(explicitDir, new PlainKeyProtector(), _ => null, baseDir);
+
+        Assert.Equal(explicitKey, reader.ReadDefaultKey());
+        Assert.Equal(Path.Combine(explicitDir, "default-key.dat"), reader.KeyFilePath);
     }
 
     [Fact]

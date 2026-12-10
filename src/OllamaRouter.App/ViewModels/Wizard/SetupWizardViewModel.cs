@@ -1,6 +1,7 @@
 using System.ComponentModel;
 using CommunityToolkit.Mvvm.ComponentModel;
 using CommunityToolkit.Mvvm.Input;
+using OllamaRouter.App.Bootstrap;
 using OllamaRouter.App.Connection;
 
 namespace OllamaRouter.App.ViewModels.Wizard;
@@ -27,6 +28,7 @@ public sealed partial class SetupWizardViewModel : ObservableObject, IAsyncDispo
 {
     private readonly IAppConnectionService _connection;
     private readonly IWizardStep[] _steps;
+    private readonly Action _persistCompletionScaffold;
     private string? _bannerError;
     private int _routerProbeInFlight;
     private bool _disposed;
@@ -38,7 +40,8 @@ public sealed partial class SetupWizardViewModel : ObservableObject, IAsyncDispo
         WizardCloudStepViewModel cloudStep,
         WizardBenchmarkStepViewModel benchmarkStep,
         WizardRecommendationsStepViewModel recommendationsStep,
-        Action<int>? exitSignal = null)
+        Action<int>? exitSignal = null,
+        Action? persistCompletionScaffold = null)
     {
         _connection = connection ?? throw new ArgumentNullException(nameof(connection));
         EnvironmentStep = environmentStep ?? throw new ArgumentNullException(nameof(environmentStep));
@@ -48,6 +51,13 @@ public sealed partial class SetupWizardViewModel : ObservableObject, IAsyncDispo
         RecommendationsStep = recommendationsStep ?? throw new ArgumentNullException(nameof(recommendationsStep));
         _steps = [EnvironmentStep, TargetsStep, CloudStep, BenchmarkStep, RecommendationsStep];
         ExitSignal = exitSignal;
+        // Task #208: Finish persists a create-if-absent "{}" completion scaffold at
+        // <AppContext.BaseDirectory>/config/config.json (FirstRunDetector probe root #2), so the
+        // default local-only path (where appsettings.json already defines Local and nothing else
+        // persisted) no longer re-opens the wizard on every relaunch. The seam is injectable for
+        // tests; null ⇒ the real FirstRunDetector scaffold write.
+        _persistCompletionScaffold = persistCompletionScaffold
+            ?? (() => { FirstRunDetector.TryWriteCompletionScaffold(FirstRunDetector.DefaultConfigFilePath()); });
 
         BackCommand = new AsyncRelayCommand(() => GoToAsync(SelectedStep - 1), () => CanGoBack);
         NextCommand = new AsyncRelayCommand(() => GoToAsync(SelectedStep + 1), () => CanGoNext);
@@ -236,7 +246,8 @@ public sealed partial class SetupWizardViewModel : ObservableObject, IAsyncDispo
 
     private bool CanRunBannerAction() => !IsAnyStepBusy;
 
-    /// <summary>Completes the wizard: marks it finished and signals exit code <c>0</c>.</summary>
+    /// <summary>Completes the wizard: persists the completion scaffold (task #208), marks it
+    /// finished and signals exit code <c>0</c>.</summary>
     public void Finish()
     {
         if (Finished)
@@ -245,6 +256,19 @@ public sealed partial class SetupWizardViewModel : ObservableObject, IAsyncDispo
         }
 
         Finished = true;
+
+        // Task #208: persist BEFORE the exit signal — the process may shut down as soon as the
+        // exit code is signalled, and the scaffold write must complete first. Total try/catch:
+        // a scaffold failure is logged but NEVER blocks the exit signal.
+        try
+        {
+            _persistCompletionScaffold();
+        }
+        catch (Exception ex)
+        {
+            Serilog.Log.Warning(ex, "Setup Wizard completion scaffold could not be persisted; the wizard may re-open on next launch.");
+        }
+
         ExitSignal?.Invoke(0);
     }
 

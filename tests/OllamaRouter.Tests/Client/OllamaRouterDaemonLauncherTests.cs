@@ -693,20 +693,36 @@ public sealed class OllamaRouterDaemonLauncherTests : IDisposable
         // NO task faults unobserved — the class the app's #159 FTL hook would surface as
         // "FTL Unobserved task exception" at startup/exit. Forced finalizer pass makes any
         // abandoned faulted task report within the assertion window.
+        // Hermeticity (task #208 gate hardening): the UnobservedTaskException hook is
+        // PROCESS-WIDE, so a faulted task abandoned by any OTHER test running in parallel
+        // during this window would otherwise inflate the counter (documented flake: same
+        // failure observed on a clean main, task #178 baseline). Every faulted exception this
+        // test creates is recorded, and the hook only counts events carrying one of those exact
+        // exception instances — a genuine regression (the launcher abandoning one of its own
+        // probe tasks unobserved) still fails the assert. Recording exception instances (not
+        // tasks) is safe: the runtime reports the finalized task's AggregateException whose
+        // InnerExceptions hold the original exception objects, and the exceptions themselves
+        // never need finalization, so no reference pinning interferes with the gate.
         var installDir = PrepareInstallDir();
         var client = new FakeRouterClient();
         var process = new FakeRouterProcess(4242);
+        var ownFaults = new System.Collections.Concurrent.ConcurrentBag<Exception>();
+        Task<RouterInfoResponse> FaultedProbe(Exception ex)
+        {
+            ownFaults.Add(ex);
+            return Task.FromException<RouterInfoResponse>(ex);
+        }
         client.GetInfo = ct =>
         {
             var count = Interlocked.Increment(ref client.probeCount);
             if (count == 1)
             {
-                return Task.FromException<RouterInfoResponse>(new System.Net.Sockets.SocketException(995));
+                return FaultedProbe(new System.Net.Sockets.SocketException(995));
             }
 
             if (count == 2)
             {
-                return Task.FromException<RouterInfoResponse>(new OperationCanceledException());
+                return FaultedProbe(new OperationCanceledException());
             }
 
             return Task.FromResult(RunningInfo);
@@ -715,7 +731,7 @@ public sealed class OllamaRouterDaemonLauncherTests : IDisposable
         {
             process.SetExited(true);
             // After the graceful stop: the daemon is gone.
-            client.GetInfo = ct => Task.FromException<RouterInfoResponse>(new HttpRequestException("connection refused"));
+            client.GetInfo = ct => FaultedProbe(new HttpRequestException("connection refused"));
             return Task.FromResult(new RouterShutdownResponse(true, 4242));
         };
         var launcher = new OllamaRouterDaemonLauncher(client, installDir,
@@ -728,7 +744,15 @@ public sealed class OllamaRouterDaemonLauncherTests : IDisposable
         var unobserved = 0;
         EventHandler<UnobservedTaskExceptionEventArgs> onUnobserved = (_, e) =>
         {
-            Interlocked.Increment(ref unobserved);
+            // Only count events carrying one of THIS test's faulted exceptions (identity
+            // check: the runtime reports the finalized task's AggregateException whose
+            // InnerExceptions hold the original exception instances); foreign parallel-test
+            // faulted tasks are ignored.
+            if (e.Exception.InnerExceptions.Any(ex => ownFaults.Any(o => ReferenceEquals(o, ex))))
+            {
+                Interlocked.Increment(ref unobserved);
+            }
+
             e.SetObserved(); // keep the in-test hook from escalating to a crash
         };
         TaskScheduler.UnobservedTaskException += onUnobserved;

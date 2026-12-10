@@ -7,13 +7,15 @@ using Pmad.LocalApi.Security;
 namespace OllamaRouter.Security;
 
 /// <summary>
-/// Background auto-rotation of the default API key (task #50). On start it runs one
-/// <see cref="IApiKeyStore.RotateDefaultKeyIfStaleAsync"/> check (covers "stale across a
-/// process restart"), then ticks every 5 minutes: each tick re-reads the LIVE
+/// Background auto-rotation of the default API key (task #50). <see cref="StartAsync"/> AWAITs
+/// the first <see cref="IApiKeyStore.RotateDefaultKeyIfStaleAsync"/> check before returning
+/// (task #208): the store's lazy load creates <c>default-key.dat</c> on first start, so the key
+/// is on disk BEFORE the web host accepts any request — no fresh-start 401 race. It then starts
+/// a periodic loop ticking every 5 minutes: each tick re-reads the LIVE
 /// <c>ApiSecurity.DefaultKeyRotationHours</c> option and rotates when the stored key's
 /// <c>generatedAt</c> has elapsed that interval (no grace period — the old key stops working
 /// immediately; callers re-read the key after a 401). A failing tick NEVER stops the loop or
-/// the host (every tick is swallowed + logged); <see cref="StopAsync"/> cancels the loop.
+/// the host (every tick is swallowed + logged, fail-open); <see cref="StopAsync"/> cancels the loop.
 /// <para>
 /// Task #115: the store (Pmad.LocalApi.Security) no longer owns the options — this service
 /// re-reads the LIVE <c>ApiSecurity.DefaultKeyRotationHours</c> option on every tick and
@@ -50,10 +52,16 @@ public sealed class DefaultKeyRotationHostedService : IHostedService, IDisposabl
     }
 
     /// <inheritdoc />
-    public Task StartAsync(CancellationToken cancellationToken)
+    public async Task StartAsync(CancellationToken cancellationToken)
     {
+        // Task #208: ensure default-key.dat exists BEFORE StartAsync returns. The awaited
+        // startup tick runs the store's lazy EnsureLoaded (creates default-key.dat on first
+        // start) + the staleness rotation check. TickAsync never throws (fail-open, logged),
+        // so host startup is never blocked by a key-store problem. User-registered hosted
+        // services complete before the web host accepts requests, so the key is on disk
+        // before the first request can be served (kills the fresh-start 401 race).
+        await TickAsync("startup", cancellationToken).ConfigureAwait(false);
         _runTask = Task.Run(() => RunAsync(_stop.Token));
-        return Task.CompletedTask;
     }
 
     /// <inheritdoc />
@@ -72,14 +80,14 @@ public sealed class DefaultKeyRotationHostedService : IHostedService, IDisposabl
     }
 
     /// <summary>
-    /// Startup check + periodic tick loop. The whole loop is guarded: an unexpected failure
-    /// is logged and the host keeps running.
+    /// Periodic-only tick loop (task #208: the startup tick now runs INSIDE
+    /// <see cref="StartAsync"/> so the host never accepts requests before the key exists).
+    /// The whole loop is guarded: an unexpected failure is logged and the host keeps running.
     /// </summary>
     private async Task RunAsync(CancellationToken stoppingToken)
     {
         try
         {
-            await TickAsync("startup", stoppingToken).ConfigureAwait(false);
             while (!stoppingToken.IsCancellationRequested)
             {
                 await Task.Delay(CheckInterval, stoppingToken).ConfigureAwait(false);
