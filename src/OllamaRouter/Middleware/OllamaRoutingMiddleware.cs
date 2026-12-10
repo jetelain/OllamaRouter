@@ -108,6 +108,12 @@ public sealed class OllamaRoutingMiddleware(
     // path of the SERVED candidate, not the decided primary.
     internal const string CurrentServedDispatchModeKey = "OllamaRouter.CurrentServedDispatchMode";
 
+    // Per-attempt context telemetry state for OnStarting + post-dispatch header reconciliation
+    // when secondary failover clamps num_ctx or switches to a non-Ollama / Cloud target.
+    internal const string CurrentContextSizeKey = "OllamaRouter.CurrentContextSize";
+    internal const string CurrentContextModeKey = "OllamaRouter.CurrentContextMode";
+    internal const string ClearContextHeadersKey = "OllamaRouter.ClearContextHeaders";
+
     /// <summary>
     /// The Auto-Shrink Manager (Phase 3, item 2): consulted after the stateless sizing decision
     /// to apply the KV-cache-hysteresis lease (retain an expanded bucket across the cooldown /
@@ -1431,6 +1437,10 @@ public sealed class OllamaRoutingMiddleware(
             context.Response.Headers[OllamaReverseProxyConfig.TelemetryContextSizeHeader] = injectedNumCtx.Value.ToString();
         }
 
+        context.Items[CurrentContextSizeKey] = injectedNumCtx;
+        context.Items[CurrentContextModeKey] = contextModeHeader;
+        context.Items[ClearContextHeadersKey] = target == RoutingTarget.Cloud;
+
         context.Response.OnStarting(() =>
         {
             var effectiveServed = context.Items[CurrentServedTargetKey] as RoutingTarget? ?? telemetryTarget;
@@ -1445,7 +1455,8 @@ public sealed class OllamaRoutingMiddleware(
             {
                 context.Response.Headers[OllamaReverseProxyConfig.PublicSessionIdHeader] = sessionId;
             }
-            if (effectiveServed == RoutingTarget.Cloud)
+            var clearContextHeaders = effectiveServed == RoutingTarget.Cloud || context.Items[ClearContextHeadersKey] is true;
+            if (clearContextHeaders)
             {
                 context.Response.Headers.Remove(OllamaReverseProxyConfig.FallbackHeader);
                 context.Response.Headers.Remove(OllamaReverseProxyConfig.ContextWarningHeader);
@@ -1454,13 +1465,20 @@ public sealed class OllamaRoutingMiddleware(
             }
             else
             {
-                if (injectedNumCtx.HasValue)
+                var effectiveContextSize = context.Items.TryGetValue(CurrentContextSizeKey, out var sizeObj) && sizeObj is int s
+                    ? (int?)s
+                    : injectedNumCtx;
+                var effectiveContextMode = context.Items.TryGetValue(CurrentContextModeKey, out var modeObj) && modeObj is string m
+                    ? m
+                    : contextModeHeader;
+
+                if (effectiveContextSize.HasValue)
                 {
-                    context.Response.Headers[OllamaReverseProxyConfig.TelemetryContextSizeHeader] = injectedNumCtx.Value.ToString();
+                    context.Response.Headers[OllamaReverseProxyConfig.TelemetryContextSizeHeader] = effectiveContextSize.Value.ToString();
                 }
-                if (contextModeHeader is not null)
+                if (effectiveContextMode is not null)
                 {
-                    context.Response.Headers[OllamaReverseProxyConfig.TelemetryContextModeHeader] = contextModeHeader;
+                    context.Response.Headers[OllamaReverseProxyConfig.TelemetryContextModeHeader] = effectiveContextMode;
                 }
                 if (context.Items[OllamaReverseProxyConfig.FallbackHeader] is string fallback)
                 {
@@ -1517,12 +1535,20 @@ public sealed class OllamaRoutingMiddleware(
                 // targets) and the decided-target value stands (already flushed).
                 telemetryTarget = servedTarget.Value;
                 context.Response.Headers[OllamaReverseProxyConfig.PublicTargetHeader] = telemetryTarget.ToString();
-                if (telemetryTarget == RoutingTarget.Cloud)
+                if (telemetryTarget == RoutingTarget.Cloud || context.Items[ClearContextHeadersKey] is true)
                 {
                     context.Response.Headers.Remove(OllamaReverseProxyConfig.FallbackHeader);
                     context.Response.Headers.Remove(OllamaReverseProxyConfig.ContextWarningHeader);
                     context.Response.Headers.Remove(OllamaReverseProxyConfig.TelemetryContextSizeHeader);
                     context.Response.Headers.Remove(OllamaReverseProxyConfig.TelemetryContextModeHeader);
+                }
+                else if (context.Items.TryGetValue(CurrentContextSizeKey, out var servedSizeObj) && servedSizeObj is int servedSize)
+                {
+                    context.Response.Headers[OllamaReverseProxyConfig.TelemetryContextSizeHeader] = servedSize.ToString();
+                    if (context.Items.TryGetValue(CurrentContextModeKey, out var servedModeObj) && servedModeObj is string servedMode)
+                    {
+                        context.Response.Headers[OllamaReverseProxyConfig.TelemetryContextModeHeader] = servedMode;
+                    }
                 }
             }
             if (servedTarget is not null && servedTarget != inFlightTarget)
@@ -1789,10 +1815,18 @@ public sealed class OllamaRoutingMiddleware(
         context.Request.ContentLength = bodyStream.Length;
         bodyStream.Position = 0;
 
+        var initialContextSize = context.Items.TryGetValue(CurrentContextSizeKey, out var initSizeObj) && initSizeObj is int initSize
+            ? (int?)initSize
+            : null;
+        var initialContextMode = context.Items[CurrentContextModeKey] as string;
+
         var lastAttempted = target;
         var cloudBodySwapped = false;
         foreach (var (candidate, targetOptions) in candidates)
         {
+            context.Items[CurrentContextSizeKey] = initialContextSize;
+            context.Items[CurrentContextModeKey] = initialContextMode;
+            context.Items[ClearContextHeadersKey] = isCloud || candidate == RoutingTarget.Cloud || targetOptions.Type != TargetType.Ollama;
             if (candidate == RoutingTarget.Cloud && !cloudBodySwapped)
             {
                 // Cloud terminal step: swap in the cloud-rewritten body (per-model CloudModel
@@ -1945,7 +1979,21 @@ public sealed class OllamaRoutingMiddleware(
                         if (clampResult.InjectedNumCtx is not null)
                         {
                             clampedBody = clampResult.NewBody;
+                            context.Items[CurrentContextSizeKey] = effectiveCeiling;
+                            context.Items[CurrentContextModeKey] = "clamped";
                         }
+                    }
+                }
+                else if (targetOptions.Type != TargetType.Ollama &&
+                    (protocol == RequestProtocol.OpenAIChat || initialContextSize.HasValue))
+                {
+                    // Non-Ollama secondaries (e.g. OpenAI targets reached via /v1/chat/completions
+                    // YARP fast path after an Ollama primary failed) must not receive router-injected
+                    // Ollama `options.num_ctx` (or an empty `options: {}` shell).
+                    var stripped = DynamicContextPayloadTransformer.RemoveNumCtx(body, removeEmptyOptions: true);
+                    if (stripped.Removed)
+                    {
+                        clampedBody = stripped.NewBody;
                     }
                 }
             }
@@ -2035,6 +2083,20 @@ public sealed class OllamaRoutingMiddleware(
                     }
                     outcome = await TryYarpDispatchAsync(context, targetOptions);
                 }
+
+                // Record 2xx/3xx success or uncommitted transport failure inside try so
+                // TrialLeased is cleared atomically with re-arming LastFailureUtc before
+                // finally runs (closing the concurrent half-open trial window).
+                if (outcome == ConverterOutcome.Served && context.Response.StatusCode is >= 200 and < 400)
+                {
+                    streakTracker.RecordSuccess(candidate);
+                    trialLeased = false;
+                }
+                else if (outcome == ConverterOutcome.TransportFailure)
+                {
+                    streakTracker.RecordFailure(candidate);
+                    trialLeased = false;
+                }
             }
             finally
             {
@@ -2057,14 +2119,10 @@ public sealed class OllamaRoutingMiddleware(
             {
                 case ConverterOutcome.Served:
                     // Committed (or error-free): this candidate produced the response. A
-                    // completed success resets the target's failure streak; a complete HTTP
-                    // error response from an ALIVE daemon (4xx — headers flushed, transport
+                    // completed success already reset the target's failure streak above; a complete
+                    // HTTP error response from an ALIVE daemon (4xx — headers flushed, transport
                     // reliable) does NOT, per Q4 (converter parity: upstream HTTP errors never
                     // reach this outcome — they surface as UpstreamHttpError below).
-                    if (context.Response.StatusCode is >= 200 and < 400)
-                    {
-                        streakTracker.RecordSuccess(candidate);
-                    }
                     // Task #214: post-dispatch recording reflects the payload ACTUALLY sent
                     // (the clamped body when this attempt's secondary clamp fired).
                     return (candidate, clampedBody ?? body);
@@ -2086,9 +2144,8 @@ public sealed class OllamaRoutingMiddleware(
             }
 
             // Uncommitted failure (TransportFailure) — identical semantics for both dispatch
-            // paths: rewind (next iteration), strike the failure streak, and apply one
-            // best-effort liveness strike through the existing hysteresis (Q2).
-            streakTracker.RecordFailure(candidate);
+            // paths: rewind (next iteration), streak already recorded atomically above, and apply
+            // one best-effort liveness strike through the existing hysteresis (Q2).
             // Release every session/agent lease pinned to the dying target immediately (the
             // decision service's next turn re-binds those sessions to live targets) rather
             // than waiting for the lease TTL or the liveness prober. Null-guarded, best-effort.

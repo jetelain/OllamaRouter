@@ -1280,6 +1280,59 @@ public partial class ProtocolConverterTests
             Assert.False(message.TryGetProperty("reasoning_content", out _));
             Assert.False(message.TryGetProperty("tool_calls", out _));
         }
+
+        [Fact]
+        public async Task StreamChunk_LargeToolCallsTriggeringBufferResize_PreserveToolCallIndices()
+        {
+            var encoder = new OpenAiSseResponseEncoder();
+            var largePayload = new string('x', 1500);
+            var raw = await CapturePipeAsync(async writer =>
+            {
+                await encoder.WriteStreamChunkAsync(writer, new ChatResponseUpdate(null,
+                    [new FunctionCallContent("call_1", "write_file", new Dictionary<string, object?> { ["content"] = largePayload })]),
+                    "qwen3.8:27b", CancellationToken.None);
+                await encoder.WriteStreamChunkAsync(writer, new ChatResponseUpdate(null,
+                    [new FunctionCallContent("call_2", "read_file", new Dictionary<string, object?> { ["path"] = "src/Program.cs" })]),
+                    "qwen3.8:27b", CancellationToken.None);
+            });
+
+            var frames = raw.Split("\n\n", StringSplitOptions.RemoveEmptyEntries);
+            Assert.Equal(2, frames.Length);
+            var firstIndex = JsonDocument.Parse(frames[0]["data: ".Length..]).RootElement
+                .GetProperty("choices")[0].GetProperty("delta").GetProperty("tool_calls")[0].GetProperty("index").GetInt32();
+            var secondIndex = JsonDocument.Parse(frames[1]["data: ".Length..]).RootElement
+                .GetProperty("choices")[0].GetProperty("delta").GetProperty("tool_calls")[0].GetProperty("index").GetInt32();
+            Assert.Equal(0, firstIndex);
+            Assert.Equal(1, secondIndex);
+        }
+
+        [Fact]
+        public async Task NonStreaming_LargeToolCallsTriggeringBufferResize_PreserveToolCallIndices()
+        {
+            var encoder = new OpenAiSseResponseEncoder();
+            var largePayload = new string('y', 1500);
+            var completion = new ChatResponse
+            {
+                Messages =
+                [
+                    new ChatMessage(ChatRole.Assistant,
+                    [
+                        new FunctionCallContent("call_1", "write_file", new Dictionary<string, object?> { ["content"] = largePayload }),
+                        new FunctionCallContent("call_2", "read_file", new Dictionary<string, object?> { ["path"] = "a.cs" }),
+                    ]),
+                ],
+                FinishReason = ChatFinishReason.Stop,
+            };
+
+            var raw = await CaptureStreamAsync(async (stream, ct) =>
+                await encoder.WriteNonStreamingResponseAsync(stream, completion, "qwen3.8:27b", TimeSpan.Zero, ct));
+
+            using var doc = JsonDocument.Parse(raw);
+            var calls = doc.RootElement.GetProperty("choices")[0].GetProperty("message").GetProperty("tool_calls");
+            Assert.Equal(2, calls.GetArrayLength());
+            Assert.Equal(0, calls[0].GetProperty("index").GetInt32());
+            Assert.Equal(1, calls[1].GetProperty("index").GetInt32());
+        }
     }
 
     public class OllamaNdjsonToolReasoningTests

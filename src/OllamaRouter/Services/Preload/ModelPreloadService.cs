@@ -446,7 +446,9 @@ public sealed class ModelPreloadService : IModelPreloadService
                 entry.ContextCeiling = recommendationCeiling;
             }
 
-            var summaryCapacity = ModelCapabilityEngine.GetRecommendedContextCapacity(capability, thresholds?.MaxContextTokens);
+            var summaryCapacity = Math.Min(
+                ModelCapabilityEngine.GetRecommendedContextCapacity(capability, thresholds?.MaxContextTokens),
+                entry.ContextCeiling);
             recommended = recommended is { } current ? Math.Max(current, summaryCapacity) : summaryCapacity;
         }
 

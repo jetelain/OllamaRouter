@@ -1121,4 +1121,25 @@ public class ModelPreloadServiceTests
         Assert.Equal("Desktop", result!.SelectedTarget);
         Assert.All(result.Candidates, c => Assert.Equal(131_072, c.ContextCeiling));
     }
+
+    [Fact]
+    public async Task PreloadAsync_Parameterless_WithClampedRecommendationCeiling_SucceedsInsteadOf503()
+    {
+        // Regression guard (#215): when recommended.json lowers a node's ceiling (e.g. 131,072 → 49,152),
+        // parameterless preload (contextIntentTokens: null) must clamp summaryCapacity by the node ceiling
+        // so soft intent does not exceed the clamped ContextCeiling and reject all targets with 503.
+        var store = ActiveStore(ceilings: new[] { (Model, "Desktop", 49_152), (Model, "Server", 49_152) });
+        var fleet = DesktopThenServer(recommendations: store);
+
+        var result = await fleet.Sut.PreviewAsync(Model, null, contextIntentTokens: null, null);
+
+        Assert.NotNull(result);
+        Assert.Equal("Desktop", result.SelectedTarget);
+        Assert.Equal(49_152, result.ContextIntentTokens);
+        Assert.All(result.Candidates, c =>
+        {
+            Assert.True(c.Eligible);
+            Assert.Equal(49_152, c.ContextCeiling);
+        });
+    }
 }

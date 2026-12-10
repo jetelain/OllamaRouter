@@ -537,20 +537,35 @@ public class RouterHardwareEndpointsTests
         using var response = await harness.Client.PostAsync("/api/router/fleet/hardware/Local/probe", new StringContent(string.Empty));
         Assert.Equal(System.Net.HttpStatusCode.OK, response.StatusCode);
         var echoed = JsonNode.Parse(await response.Content.ReadAsStringAsync());
-        Assert.Equal("probed-local", echoed!["nodeName"]!.ToString());
-        Assert.Equal("linux", echoed["os"]!.ToString());
 
-        // Stored with the "local" provenance (and persisted to the state file).
-        Assert.Equal("probed-local", fleet.GetProfile("Local")!.NodeName);
-        var raw = await File.ReadAllTextAsync(System.IO.Path.Combine(stateDir.Path, "targets-hardware.json"));
-        Assert.Contains("probed-local", raw, StringComparison.Ordinal);
-        Assert.Contains("\"local\"", raw, StringComparison.Ordinal);
+        if (OperatingSystem.IsLinux())
+        {
+            Assert.Equal("probed-local", echoed!["nodeName"]!.ToString());
+            Assert.Equal("linux", echoed["os"]!.ToString());
 
-        // Exactly ONE bash launch, script over stdin (the local probe path is the single
-        // embedded-script path — no per-tool launches).
-        var invocation = Assert.Single(runner.GetInvocations());
-        Assert.Equal("bash", invocation.FileName);
-        Assert.Equal(LinuxHardwareProbeScript.ScriptText, invocation.StandardInput);
+            // Stored with the "local" provenance (and persisted to the state file).
+            Assert.Equal("probed-local", fleet.GetProfile("Local")!.NodeName);
+            var raw = await File.ReadAllTextAsync(System.IO.Path.Combine(stateDir.Path, "targets-hardware.json"));
+            Assert.Contains("probed-local", raw, StringComparison.Ordinal);
+            Assert.Contains("\"local\"", raw, StringComparison.Ordinal);
+
+            // Exactly ONE bash launch, script over stdin (the local probe path is the single
+            // embedded-script path — no per-tool launches).
+            var invocation = Assert.Single(runner.GetInvocations());
+            Assert.Equal("bash", invocation.FileName);
+            Assert.Equal(LinuxHardwareProbeScript.ScriptText, invocation.StandardInput);
+        }
+        else
+        {
+            // Non-Linux daemon hosts (Windows / macOS) never invoke bash; they serve and store
+            // the native IHardwareProfileProvider profile with "local" provenance (task #212).
+            Assert.Equal("local-node", echoed!["nodeName"]!.ToString());
+            Assert.Equal("local-node", fleet.GetProfile("Local")!.NodeName);
+            var raw = await File.ReadAllTextAsync(System.IO.Path.Combine(stateDir.Path, "targets-hardware.json"));
+            Assert.Contains("local-node", raw, StringComparison.Ordinal);
+            Assert.Contains("\"local\"", raw, StringComparison.Ordinal);
+            Assert.Empty(runner.GetInvocations());
+        }
     }
 
     // ------------------------------------------------------------------
@@ -760,18 +775,35 @@ public class RouterHardwareEndpointsTests
                 runner, Microsoft.Extensions.Logging.Abstractions.NullLogger<LinuxHardwareProbeExecutor>.Instance));
 
         using var response = await harness.Client.PostAsync("/api/router/fleet/hardware/Local/probe", new StringContent(string.Empty));
-        Assert.Equal(System.Net.HttpStatusCode.BadGateway, response.StatusCode);
-        var node = JsonNode.Parse(await response.Content.ReadAsStringAsync());
-        Assert.Contains("failed to launch", node!["error"]!.ToString(), StringComparison.OrdinalIgnoreCase);
-
-        // The store is untouched: no probe profile was persisted for the failed probe (the
-        // state file is written only on successful stores; GetProfile of the Local row would
-        // live-serve the provider profile on a cache miss, so we assert on the store state).
-        var stateFile = System.IO.Path.Combine(stateDir.Path, "targets-hardware.json");
-        if (File.Exists(stateFile))
+        if (OperatingSystem.IsLinux())
         {
-            var raw = await File.ReadAllTextAsync(stateFile);
-            Assert.DoesNotContain("probed-local", raw, StringComparison.Ordinal);
+            Assert.Equal(System.Net.HttpStatusCode.BadGateway, response.StatusCode);
+            var node = JsonNode.Parse(await response.Content.ReadAsStringAsync());
+            Assert.Contains("failed to launch", node!["error"]!.ToString(), StringComparison.OrdinalIgnoreCase);
+
+            // The store is untouched: no probe profile was persisted for the failed probe (the
+            // state file is written only on successful stores; GetProfile of the Local row would
+            // live-serve the provider profile on a cache miss, so we assert on the store state).
+            var stateFile = System.IO.Path.Combine(stateDir.Path, "targets-hardware.json");
+            if (File.Exists(stateFile))
+            {
+                var raw = await File.ReadAllTextAsync(stateFile);
+                Assert.DoesNotContain("probed-local", raw, StringComparison.Ordinal);
+            }
+        }
+        else
+        {
+            // On non-Linux hosts, the live endpoint uses IHardwareProfileProvider and never spawns bash.
+            Assert.Equal(System.Net.HttpStatusCode.OK, response.StatusCode);
+            Assert.Empty(runner.GetInvocations());
+
+            // Verify the Linux bash launch-failure mapping deterministically via the isLinuxHost seam.
+            var executor = new LinuxHardwareProbeExecutor(
+                runner, Microsoft.Extensions.Logging.Abstractions.NullLogger<LinuxHardwareProbeExecutor>.Instance);
+            var linuxResult = await RouterFleetEndpoints.ProbeLocalTargetAsync(
+                executor, localProvider, isLinuxHost: true, CancellationToken.None);
+            Assert.Null(linuxResult.Profile);
+            Assert.Contains("failed to launch", linuxResult.Error!, StringComparison.OrdinalIgnoreCase);
         }
     }
 

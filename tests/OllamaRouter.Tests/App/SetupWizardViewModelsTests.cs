@@ -6031,6 +6031,25 @@ public sealed class SetupWizardViewModelsTests
             "ollama", [string.Empty, "\0malformed", empty.Path], string.Empty));
     }
 
+    [Fact]
+    public void Step210_WindowsRegistryEnvironmentKeys_UseFullHivePrefixesAndReadMachinePath()
+    {
+        Assert.StartsWith("HKEY_CURRENT_USER\\", LocalOllamaConfigurator.WindowsUserEnvironmentRegistryKey, StringComparison.Ordinal);
+        Assert.StartsWith("HKEY_LOCAL_MACHINE\\", LocalOllamaConfigurator.WindowsMachineEnvironmentRegistryKey, StringComparison.Ordinal);
+
+        if (OperatingSystem.IsWindows())
+        {
+            var machinePath = LocalOllamaConfigurator.ExpandRegistryPathValue(
+                LocalOllamaConfigurator.WindowsMachineEnvironmentRegistryKey);
+            Assert.False(string.IsNullOrWhiteSpace(machinePath));
+        }
+        else
+        {
+            Assert.Null(LocalOllamaConfigurator.ExpandRegistryPathValue(
+                LocalOllamaConfigurator.WindowsMachineEnvironmentRegistryKey));
+        }
+    }
+
     /// <summary>A disposable temp-dir fixture for synchronous tests (the async tests use
     /// <see cref="TempDir"/>).</summary>
     private sealed class DisposableTempDir : IDisposable

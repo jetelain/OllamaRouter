@@ -54,7 +54,8 @@ public static class OllamaRouterDefaultKeyReader
         string? configDirectory,
         IKeyProtector? protector,
         Func<string, string?>? environmentVariableAccessor,
-        string baseDirectory)
+        string baseDirectory,
+        Func<string?>? platformDefaultPathProvider = null)
     {
         var accessor = environmentVariableAccessor ?? (name => Environment.GetEnvironmentVariable(name));
         var candidates = new List<string>();
@@ -83,7 +84,7 @@ public static class OllamaRouterDefaultKeyReader
 
         // 4. Platform default (mirrors CreateForApp's GetPlatformDefaultPath semantics —
         //    skipped when the folder path resolves empty).
-        var platformDefault = GetPlatformDefaultPath();
+        var platformDefault = (platformDefaultPathProvider ?? GetPlatformDefaultPath)();
         if (platformDefault is not null)
         {
             candidates.Add(platformDefault);

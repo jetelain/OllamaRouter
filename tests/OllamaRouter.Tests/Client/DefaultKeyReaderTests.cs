@@ -182,8 +182,14 @@ public sealed class DefaultKeyReaderTests : IDisposable
         // creates it intentionally) can never flip this test.
         var baseDir = Path.Combine(_tempRoot, "empty-basedir");
         Directory.CreateDirectory(baseDir);
+        var missingPlatformKey = Path.Combine(_tempRoot, "empty-platform", "config", "default-key.dat");
 
-        var reader = OllamaRouterDefaultKeyReader.Create(null, new PlainKeyProtector(), _ => null, baseDir);
+        var reader = OllamaRouterDefaultKeyReader.Create(
+            null,
+            new PlainKeyProtector(),
+            _ => null,
+            baseDir,
+            () => missingPlatformKey);
 
         // No explicit dir, no env var → the portable base-dir candidate is first.
         Assert.Equal(Path.Combine(baseDir, "config", "default-key.dat"), reader.KeyFilePath);

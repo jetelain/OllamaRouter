@@ -178,7 +178,7 @@ public static class DynamicContextPayloadTransformer
     /// (an emptied <c>options</c> object is left in place — harmless to Ollama's API layer).
     /// </summary>
     /// <returns>The (possibly rewritten) JSON body and whether a <c>num_ctx</c> was removed.</returns>
-    public static (string NewBody, bool Removed) RemoveNumCtx(string body)
+    public static (string NewBody, bool Removed) RemoveNumCtx(string body, bool removeEmptyOptions = false)
     {
         if (string.IsNullOrWhiteSpace(body))
         {
@@ -195,6 +195,10 @@ public static class DynamicContextPayloadTransformer
             if (root["options"] is JsonObject options && options.ContainsKey("num_ctx"))
             {
                 options.Remove("num_ctx");
+                if (removeEmptyOptions && options.Count == 0)
+                {
+                    root.Remove("options");
+                }
                 return (root.ToJsonString(), true);
             }
 

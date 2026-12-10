@@ -5948,6 +5948,8 @@ public class OllamaRoutingMiddlewareTests
         Assert.Equal(new[] { FailoverLocalUrl, FailoverRemoteUrl }, sentUrls);
         Assert.Contains("\"num_ctx\":32768", remoteBodies[0]);
         Assert.DoesNotContain("131072", remoteBodies[0]);
+        Assert.Equal("32768", context.Response.Headers[OllamaReverseProxyConfig.TelemetryContextSizeHeader]);
+        Assert.Equal("clamped", context.Response.Headers[OllamaReverseProxyConfig.TelemetryContextModeHeader]);
         Assert.Equal(200, context.Response.StatusCode);
     }
 
@@ -6072,6 +6074,54 @@ public class OllamaRoutingMiddlewareTests
         Assert.True(calls.IndexOf("decide") > calls.IndexOf("probe:Local"),
             $"RefreshFleetLivenessAsync must probe the fleet before the fallback decision. calls=[{string.Join(", ", calls)}]");
         Assert.Equal(new[] { FailoverLocalUrl }, sentUrls);
+        Assert.Equal(200, context.Response.StatusCode);
+    }
+
+    [Fact]
+    public async Task Failover_OpenAiChat_OllamaPrimaryToOpenAiSecondary_StripsInjectedNumCtxAndClearsTelemetryHeaders()
+    {
+        var (availability, liveness) = OnlineMocks();
+        var context = BuildContext("/v1/chat/completions", """{"model":"llama3","messages":[{"role":"user","content":"hi"}]}""");
+        context.Response.Body = new MemoryStream();
+
+        var catalog = CatalogWithModel(modelExists: true, digest: "digest-1");
+        var engine = EngineWithShow(DenseShowWithContext(32_768));
+
+        var options = OptionsWithTargets(
+            new OllamaTargetOptions { Name = "Local", Url = FailoverLocalUrl, Type = TargetType.Ollama },
+            new OllamaTargetOptions { Name = "OpenAI", Url = FailoverRemoteUrl, Type = TargetType.OpenAI });
+
+        // Primary Local gets LargestCapacityOverflow (injects options.num_ctx = 32768 + fallback/context headers),
+        // then dies uncommitted; secondary OpenAI serves via YARP and must NOT receive Ollama's options.num_ctx.
+        var decision = new Mock<IRoutingDecisionService>();
+        decision
+            .Setup(r => r.DecideDetailedAsync(It.IsAny<int>(), It.IsAny<string>(), It.IsAny<int?>(), It.IsAny<string?>(), It.IsAny<CancellationToken>()))
+            .ReturnsAsync(new RoutingDecisionResult(
+                RoutingTarget.Local,
+                IsFallback: true,
+                TargetCMax: 32_768,
+                FallbackStrategy: "LargestCapacityOverflow"));
+
+        var remoteBodies = new List<string>();
+        var sentUrls = new List<string>();
+        var forwarder = new Mock<IHttpForwarder>();
+        WireForwarder(forwarder, new List<Func<HttpContext, string, ForwarderError>>
+        {
+            (ctx, url) => Uncommitted(ctx, url),
+            (ctx, url) => CloudRead(ctx, url, remoteBodies)
+        }, sentUrls);
+
+        var sut = BuildFailoverSut(Estimator(), decision, availability, liveness,
+            options, forwarder, new TargetFailureStreakService(),
+            modelCatalogCache: catalog, capabilityEngine: engine);
+        await sut.InvokeAsync(context);
+
+        Assert.Equal(new[] { FailoverLocalUrl, FailoverRemoteUrl }, sentUrls);
+        Assert.DoesNotContain("num_ctx", remoteBodies[0]);
+        Assert.DoesNotContain("\"options\"", remoteBodies[0]);
+        Assert.False(context.Response.Headers.ContainsKey(OllamaReverseProxyConfig.TelemetryContextSizeHeader));
+        Assert.False(context.Response.Headers.ContainsKey(OllamaReverseProxyConfig.TelemetryContextModeHeader));
+        Assert.False(context.Response.Headers.ContainsKey(OllamaReverseProxyConfig.FallbackHeader));
         Assert.Equal(200, context.Response.StatusCode);
     }
 }

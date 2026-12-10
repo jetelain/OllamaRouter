@@ -48,8 +48,19 @@ public sealed class OpenAiSseResponseEncoder : IChatResponseEncoder
         var deltaContent = HasText(update) ? update.Text : null;
         var deltaReasoning = ExtractReasoning(update);
         var deltaToolCalls = ExtractToolCalls(update);
+        // Capture and advance _toolCallIndex / _sawToolCalls ONCE outside the retryable
+        // RentedFrameWriter render delegate: a frame larger than the initial rented buffer
+        // throws and re-invokes the delegate on a larger buffer, so mutating instance state
+        // inside the delegate would shift tool_calls[].index on retries.
+        var baseToolCallIndex = _toolCallIndex;
+        if (deltaToolCalls.Count > 0)
+        {
+            _sawToolCalls = true;
+            _toolCallIndex += deltaToolCalls.Count;
+        }
 
-        return RentedFrameWriter.WriteToPipeAsync(writer, EstimateSize(modelName, deltaContent?.Length ?? 0), (frame, json) =>
+        var estimatedPayloadLength = (deltaContent?.Length ?? 0) + deltaReasoning.Length + EstimateToolCallsLength(deltaToolCalls);
+        return RentedFrameWriter.WriteToPipeAsync(writer, EstimateSize(modelName, estimatedPayloadLength), (frame, json) =>
         {
             frame.AppendBytes(SseDataPrefix);
             RenderChunkHeader(json, modelName);
@@ -74,7 +85,7 @@ public sealed class OpenAiSseResponseEncoder : IChatResponseEncoder
 
             if (deltaToolCalls.Count > 0)
             {
-                RenderToolCalls(json, deltaToolCalls);
+                RenderToolCalls(json, deltaToolCalls, baseToolCallIndex);
             }
 
             json.WriteEndObject();
@@ -167,7 +178,8 @@ public sealed class OpenAiSseResponseEncoder : IChatResponseEncoder
         var finishReasonWire = ResolveFinishReasonWire(completion.FinishReason);
         UsageDetails? usage = completion.Usage;
 
-        return RentedFrameWriter.WriteToStreamAsync(responseStream, EstimateSize(modelName, content.Length), (frame, json) =>
+        var estimatedPayloadLength = content.Length + reasoning.Length + EstimateToolCallsLength(toolCalls);
+        return RentedFrameWriter.WriteToStreamAsync(responseStream, EstimateSize(modelName, estimatedPayloadLength), (frame, json) =>
         {
             // Single JSON object — NOT SSE — on a plain stream.
             json.WriteStartObject();
@@ -188,7 +200,7 @@ public sealed class OpenAiSseResponseEncoder : IChatResponseEncoder
 
             if (toolCalls.Count > 0)
             {
-                RenderToolCalls(json, toolCalls);
+                RenderToolCalls(json, toolCalls, 0);
             }
 
             json.WriteEndObject();
@@ -225,14 +237,14 @@ public sealed class OpenAiSseResponseEncoder : IChatResponseEncoder
     /// native client bindings (streaming fragments are accumulated internally); <c>index</c> is a
     /// per-stream running counter and <c>id</c> is omitted when empty.
     /// </summary>
-    private void RenderToolCalls(Utf8JsonWriter json, IList<FunctionCallContent> toolCalls)
+    private static void RenderToolCalls(Utf8JsonWriter json, IList<FunctionCallContent> toolCalls, int baseToolCallIndex)
     {
-        _sawToolCalls = true;
+        var index = baseToolCallIndex;
         json.WriteStartArray("tool_calls");
         foreach (var call in toolCalls)
         {
             json.WriteStartObject();
-            json.WriteNumber("index", _toolCallIndex++);
+            json.WriteNumber("index", index++);
             if (!string.IsNullOrEmpty(call.CallId))
             {
                 json.WriteString("id", call.CallId);
@@ -247,6 +259,17 @@ public sealed class OpenAiSseResponseEncoder : IChatResponseEncoder
         }
 
         json.WriteEndArray();
+    }
+
+    private static int EstimateToolCallsLength(IList<FunctionCallContent> toolCalls)
+    {
+        var total = 0;
+        foreach (var call in toolCalls)
+        {
+            total += 96 + call.Name.Length + (call.CallId?.Length ?? 0) + 64 * (call.Arguments?.Count ?? 0);
+        }
+
+        return total;
     }
 
     private static bool HasText(ChatResponseUpdate update)

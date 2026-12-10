@@ -677,6 +677,18 @@ public class DynamicContextSizingTests
         Assert.Same(body, newBody);
     }
 
+    [Fact]
+    public void RemoveNumCtx_RemoveEmptyOptionsTrue_DropsEmptiedOptionsObject()
+    {
+        const string body = """{"model":"m","messages":[{"role":"user","content":"hi"}],"options":{"num_ctx":32768}}""";
+
+        var (newBody, removed) = DynamicContextPayloadTransformer.RemoveNumCtx(body, removeEmptyOptions: true);
+
+        Assert.True(removed);
+        using var doc = JsonDocument.Parse(newBody);
+        Assert.False(doc.RootElement.TryGetProperty("options", out _));
+    }
+
     // ================================================================================
     //  ApplyOptionFlags (task #184 — SSD engram offloading: the dispatch-loop injector)
     // ================================================================================

@@ -878,6 +878,9 @@ internal sealed class LocalOllamaConfigurator
         return new OllamaDetection(found is not null, found, RunningOllamaProcess());
     }
 
+    internal const string WindowsUserEnvironmentRegistryKey = @"HKEY_CURRENT_USER\Environment";
+    internal const string WindowsMachineEnvironmentRegistryKey = @"HKEY_LOCAL_MACHINE\SYSTEM\CurrentControlSet\Control\Session Manager\Environment";
+
     private static string? FindOnPath(string name)
     {
         var suffix = OperatingSystem.IsWindows() ? ".exe" : string.Empty;
@@ -888,9 +891,10 @@ internal sealed class LocalOllamaConfigurator
             // install (the installer updates the User registry PATH, invisible to the running
             // process) — fall back to the User then the Machine registry PATH, REG_EXPAND_SZ
             // expanded, BEFORE giving up. Windows-only + fail-soft (a non-Windows runtime
-            // throws PlatformNotSupportedException — caught).
-            pathValues.Add(ExpandRegistryPathValue(@"HKCU\Environment") ?? string.Empty);
-            pathValues.Add(ExpandRegistryPathValue(@"HKLM\SYSTEM\CurrentControlSet\Control\Session Manager\Environment") ?? string.Empty);
+            // throws PlatformNotSupportedException — caught). Registry.GetValue requires full
+            // HKEY_CURRENT_USER / HKEY_LOCAL_MACHINE hive prefixes (HKCU/HKLM throw ArgumentException).
+            pathValues.Add(ExpandRegistryPathValue(WindowsUserEnvironmentRegistryKey) ?? string.Empty);
+            pathValues.Add(ExpandRegistryPathValue(WindowsMachineEnvironmentRegistryKey) ?? string.Empty);
         }
 
         return FindOnPathInValues(name, pathValues, suffix);
@@ -938,7 +942,7 @@ internal sealed class LocalOllamaConfigurator
     /// (missing key/value, non-Windows runtime, access denied) — the search simply falls
     /// through to the next PATH source.
     /// </summary>
-    private static string? ExpandRegistryPathValue(string keyName)
+    internal static string? ExpandRegistryPathValue(string keyName)
     {
         if (!OperatingSystem.IsWindows())
         {
