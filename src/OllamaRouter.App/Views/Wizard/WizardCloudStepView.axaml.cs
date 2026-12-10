@@ -52,7 +52,9 @@ public partial class WizardCloudStepView : UserControl
                 var request = await WizardDialogLauncher.ShowExternalProviderAddAsync(owner);
                 if (request is not null)
                 {
-                    viewModel.AddTargetCommand.Execute(request);
+                    // Task #210 D9: await the AsyncRelayCommand — a command fault routes into
+                    // this handler's SafeRun surfaceError instead of an unobserved task.
+                    await viewModel.AddTargetCommand.ExecuteAsync(request);
                 }
             },
             surfaceError: message => viewModel.Error = message);

@@ -168,6 +168,24 @@ public sealed partial class WizardTargetsStepViewModel : ObservableObject, IWiza
             _messageIsTransientDaemonError = false;
             SetFailureMessage(mapped);
         }
+        catch (System.Net.Sockets.SocketException)
+        {
+            // Task #210 D8: the transport abort class (e.g. 995 OperationAborted) — same
+            // daemon-down family as HttpRequestException (task #158: the SHARED message,
+            // never the raw transport text).
+            var mapped = WizardTargetErrors.DaemonDownMessage(_daemonBaseUrl());
+            _logger.Warning("Wizard step 2: adding target '{TargetName}' failed: {Error}", request.Name, mapped);
+            _messageIsTransientDaemonError = false;
+            SetFailureMessage(mapped);
+        }
+        catch (System.IO.IOException)
+        {
+            // Task #210 D8: the transport re-wraps the aborted socket I/O — same family.
+            var mapped = WizardTargetErrors.DaemonDownMessage(_daemonBaseUrl());
+            _logger.Warning("Wizard step 2: adding target '{TargetName}' failed: {Error}", request.Name, mapped);
+            _messageIsTransientDaemonError = false;
+            SetFailureMessage(mapped);
+        }
         finally
         {
             IsBusy = false;

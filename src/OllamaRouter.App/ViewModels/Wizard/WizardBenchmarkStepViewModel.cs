@@ -505,6 +505,21 @@ public sealed partial class WizardBenchmarkStepViewModel : ObservableObject, IWi
             Error = $"Connection failed: {ex.Message}";
             _logger.Warning("Wizard step 4: benchmark run failed: {Error}", Error);
         }
+        catch (System.Net.Sockets.SocketException ex)
+        {
+            // Task #210 D8: the transport abort class (e.g. 995 OperationAborted) — same
+            // connection-failed family as HttpRequestException.
+            Message = null;
+            Error = $"Connection failed: {ex.Message}";
+            _logger.Warning("Wizard step 4: benchmark run failed: {Error}", Error);
+        }
+        catch (System.IO.IOException ex)
+        {
+            // Task #210 D8: the transport re-wraps the aborted socket I/O — same family.
+            Message = null;
+            Error = $"Connection failed: {ex.Message}";
+            _logger.Warning("Wizard step 4: benchmark run failed: {Error}", Error);
+        }
         finally
         {
             IsBusy = false;
@@ -551,6 +566,21 @@ public sealed partial class WizardBenchmarkStepViewModel : ObservableObject, IWi
         }
         catch (System.Net.Http.HttpRequestException ex)
         {
+            Message = null;
+            Error = $"Connection failed: {ex.Message}";
+            _logger.Warning("Wizard step 4: clearing results failed: {Error}", Error);
+        }
+        catch (System.Net.Sockets.SocketException ex)
+        {
+            // Task #210 D8: the transport abort class (e.g. 995 OperationAborted) — same
+            // connection-failed family as HttpRequestException.
+            Message = null;
+            Error = $"Connection failed: {ex.Message}";
+            _logger.Warning("Wizard step 4: clearing results failed: {Error}", Error);
+        }
+        catch (System.IO.IOException ex)
+        {
+            // Task #210 D8: the transport re-wraps the aborted socket I/O — same family.
             Message = null;
             Error = $"Connection failed: {ex.Message}";
             _logger.Warning("Wizard step 4: clearing results failed: {Error}", Error);
@@ -709,6 +739,19 @@ public sealed partial class WizardBenchmarkStepViewModel : ObservableObject, IWi
         }
         catch (System.Net.Http.HttpRequestException ex)
         {
+            Error = $"Connection failed: {ex.Message}";
+            return false;
+        }
+        catch (System.Net.Sockets.SocketException ex)
+        {
+            // Task #210 D8: the transport abort class (e.g. 995 OperationAborted) — same
+            // connection-failed family as HttpRequestException (the next tick retries).
+            Error = $"Connection failed: {ex.Message}";
+            return false;
+        }
+        catch (System.IO.IOException ex)
+        {
+            // Task #210 D8: the transport re-wraps the aborted socket I/O — same family.
             Error = $"Connection failed: {ex.Message}";
             return false;
         }

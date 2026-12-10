@@ -33,10 +33,11 @@ internal static class AppUiThread
 
     /// <summary>
     /// AWAITABLE counterpart of <see cref="InvokeOrPost"/> for UI-affine state mutations
-    /// (task #209 — <c>ObservableCollection</c> mutations must run on the UI thread, and
+    /// (tasks #209/#210 — <c>ObservableCollection</c> mutations must run on the UI thread, and
     /// unlike <see cref="InvokeOrPost"/>'s fire-and-forget <c>Post</c> the caller needs the
-    /// mutation to have LANDED before the next step continues). Semantics (the promoted
-    /// <c>WizardTargetsStepViewModel</c>/<c>InstallTargetsStepViewModel</c> private helper):
+    /// mutation to have LANDED before the next step continues / before a UI-bound guard is
+    /// released). Semantics (the promoted <c>WizardTargetsStepViewModel</c>/
+    /// <c>InstallTargetsStepViewModel</c>/<c>WizardCloudStepViewModel</c> private helper):
     /// with no <see cref="Avalonia.Application.Current"/> or when already on the UI thread the
     /// action runs SYNCHRONOUSLY inline (headless tests stay deterministic); otherwise the
     /// action is awaited via <see cref="Avalonia.Threading.Dispatcher.UIThread.InvokeAsync"/>.
@@ -58,7 +59,7 @@ internal static class AppUiThread
         }
         catch
         {
-            action();
+            action(); // an inline fallback if the dispatch throws (never drop an update)
         }
     }
 }

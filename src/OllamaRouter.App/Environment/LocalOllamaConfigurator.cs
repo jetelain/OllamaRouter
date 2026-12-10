@@ -83,11 +83,18 @@ internal sealed class LocalOllamaConfigurator
     /// <summary>The macOS Ollama.app bundle name (for <c>open -a</c>).</summary>
     internal const string OllamaAppBundle = "/Applications/Ollama.app";
 
+    /// <summary>The official per-user Windows install directory (the installer puts BOTH the
+    /// tray app and the CLI in <c>%LOCALAPPDATA%\Programs\Ollama</c> and writes it to the User
+    /// registry PATH — task #210 D1: the CLI sibling is a first-class detection candidate).
+    /// Shared by <see cref="WindowsTrayAppPath"/> and <see cref="WindowsBinarySearchPaths"/>.</summary>
+    internal static readonly string WindowsOllamaInstallDirectory = Path.Combine(
+        Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
+        "Programs", "Ollama");
+
     /// <summary>The Windows Ollama tray-app executable (official installer location; same
     /// convention as the daemon-side OllamaProcessLauncher auto-start).</summary>
     internal static readonly string WindowsTrayAppPath = Path.Combine(
-        Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
-        "Programs", "Ollama", "ollama app.exe");
+        WindowsOllamaInstallDirectory, "ollama app.exe");
 
     /// <summary>
     /// The readable "Ollama not found" failure message (task #157): on Windows it names the
@@ -122,6 +129,18 @@ internal sealed class LocalOllamaConfigurator
 
     /// <summary>Process killer: (name, pid) → whether it was killed.</summary>
     internal Func<string, int, bool>? ProcessKiller { get; set; }
+
+    /// <summary>
+    /// Bounded process-exit wait (task #210 D4): (pid, budget) → waits up to
+    /// <paramref name="budget"/> for the process with <paramref name="pid"/> to EXIT (the
+    /// restart must not race a just-killed process that still holds the port). Default:
+    /// <see cref="DefaultProcessExitWaiter"/>; tests replace it with a no-op.
+    /// </summary>
+    internal Func<int, TimeSpan, Task>? ProcessExitWaiter { get; set; }
+
+    /// <summary>The budget for <see cref="ProcessExitWaiter"/> (default 2 s; bounds a stuck
+    /// process teardown — the kill already happened, the wait only delays the restart).</summary>
+    internal TimeSpan ProcessKillWaitBudget { get; set; } = TimeSpan.FromSeconds(2);
 
     /// <summary>Process starter: launch (tray app / serve / open) → the child handle id
     /// (captured <see cref="ProcessStartInfo"/> is what tests inspect).</summary>
@@ -204,14 +223,21 @@ internal sealed class LocalOllamaConfigurator
     /// (Windows + macOS; Linux gets manual instructions and the command is disabled).</summary>
     public bool SupportsOneClick => (IsWindows ?? DefaultIsWindows)(string.Empty) || (IsMacOS ?? DefaultIsMacOS)(string.Empty);
 
-    /// <summary>Detects a local Ollama (binary present? path? process running?) — read-only.</summary>
+    /// <summary>
+    /// Detects a local Ollama (binary present? path? process running?) — read-only. The probe
+    /// body (process enumeration + candidate file scans) runs on a thread-pool thread
+    /// (task #210 D2 — the default probe used to block the UI thread for seconds on a fresh
+    /// machine); the leading cancellation check stays synchronous.
+    /// </summary>
     public Task<OllamaDetection> DetectAsync(CancellationToken ct)
     {
         ct.ThrowIfCancellationRequested();
-        var (win, mac) = Platform();
-        var paths = win ? WindowsBinarySearchPaths : mac ? MacBinarySearchPaths : LinuxBinarySearchPaths;
-        var detection = (BinaryProbe ?? DefaultBinaryProbe)(paths);
-        return Task.FromResult(detection);
+        return Task.Run(() =>
+        {
+            var (win, mac) = Platform();
+            var paths = win ? WindowsBinarySearchPaths : mac ? MacBinarySearchPaths : LinuxBinarySearchPaths;
+            return (BinaryProbe ?? DefaultBinaryProbe)(paths);
+        });
     }
 
     /// <summary>
@@ -275,10 +301,10 @@ internal sealed class LocalOllamaConfigurator
     public async Task<OllamaScriptResult> UpdateOllamaAsync(bool lanMesh, CancellationToken ct)
     {
         ct.ThrowIfCancellationRequested();
-        var (win, _) = Platform();
+        var (win, mac) = Platform();
 
         // 1. Stop FIRST (contractual order) — Ollama stays stopped until the update succeeds.
-        StopOllamaProcesses(win);
+        await StopOllamaProcessesAsync(ct).ConfigureAwait(false);
 
         // 2. The official script (the same per-OS launch as install).
         var (started, launchError, run) = await RunOfficialScriptAsync(ct).ConfigureAwait(false);
@@ -300,14 +326,14 @@ internal sealed class LocalOllamaConfigurator
         //    EXPLICIT env + port wait (the existing start-only path — on Windows this is the
         //    tray app; on Linux this is <binary> serve with the explicit env and NO persistent
         //    env write, per the M1 scope). Task #160 decision 5 (bind-config preservation):
-        //    on Windows the detected bind is ALSO persisted to the User env — the
-        //    post-reboot source of truth — so the update never silently resets a
-        //    LAN-configured Ollama to loopback.
-        if (win)
+        //    the detected bind is ALSO persisted (Windows User env / macOS launchctl — task
+        //    #210 D5 now covers macOS too) — the post-reboot source of truth — so the update
+        //    never silently resets a LAN-configured Ollama to loopback.
+        if (win || mac)
         {
             try
             {
-                WriteEnvironment(windows: true, host: OllamaHost(lanMesh), ct);
+                await WriteEnvironmentAsync(windows: win, host: OllamaHost(lanMesh), ct).ConfigureAwait(false);
             }
             catch (Exception ex)
             {
@@ -378,10 +404,18 @@ internal sealed class LocalOllamaConfigurator
     internal Task<OllamaPortCheck> DetectPortAsync(OllamaDetection detection, CancellationToken ct)
     {
         ct.ThrowIfCancellationRequested();
+        // Task #210 D2: the WHOLE probe core (port probes, LAN-bind probe, env readers,
+        // launchctl getenv) runs on a thread-pool thread — the synchronous seam signatures
+        // are unchanged, only the execution context moved off the UI thread.
+        return Task.Run(() => DetectPortCore(detection), ct);
+    }
+
+    private OllamaPortCheck DetectPortCore(OllamaDetection detection)
+    {
         if (!detection.ProcessRunning)
         {
             // no port probes for a stopped Ollama — the LAN state comes from the persisted env
-            return Task.FromResult(new OllamaPortCheck(false, null, LanStateFromPersistedEnv()));
+            return new OllamaPortCheck(false, null, LanStateFromPersistedEnv());
         }
 
         var probe = PortProbe ?? DefaultPortProbe;
@@ -404,7 +438,7 @@ internal sealed class LocalOllamaConfigurator
             {
                 if (probe(envPort.Value))
                 {
-                    return Task.FromResult(new OllamaPortCheck(true, envPort, LanStateForRunning(envPort.Value)));
+                    return new OllamaPortCheck(true, envPort, LanStateForRunning(envPort.Value));
                 }
             }
             catch
@@ -420,7 +454,7 @@ internal sealed class LocalOllamaConfigurator
             {
                 if (probe(port))
                 {
-                    return Task.FromResult(new OllamaPortCheck(true, port, LanStateForRunning(port)));
+                    return new OllamaPortCheck(true, port, LanStateForRunning(port));
                 }
             }
             catch
@@ -430,7 +464,7 @@ internal sealed class LocalOllamaConfigurator
         }
 
         // 3. Running but nothing open → the persisted-env rule (the UI shows the Re-check hint).
-        return Task.FromResult(new OllamaPortCheck(true, null, LanStateFromPersistedEnv()));
+        return new OllamaPortCheck(true, null, LanStateFromPersistedEnv());
     }
 
     /// <summary>
@@ -583,10 +617,10 @@ internal sealed class LocalOllamaConfigurator
         try
         {
             // 1. Environment variables.
-            WriteEnvironment(win, host, ct);
+            await WriteEnvironmentAsync(win, host, ct).ConfigureAwait(false);
 
             // 2. Stop a running Ollama (only the Ollama process names — never anything else).
-            StopOllamaProcesses(win);
+            await StopOllamaProcessesAsync(ct).ConfigureAwait(false);
 
             // 3. Start Ollama on :11435 (explicit env — no stale inheritance).
             var startInfo = BuildOllamaStartInfo(win, host, ct);
@@ -632,7 +666,7 @@ internal sealed class LocalOllamaConfigurator
         }
     }
 
-    private void WriteEnvironment(bool windows, string host, CancellationToken ct)
+    private async Task WriteEnvironmentAsync(bool windows, string host, CancellationToken ct)
     {
         if (windows)
         {
@@ -643,8 +677,12 @@ internal sealed class LocalOllamaConfigurator
             return;
         }
 
-        // macOS: launchctl setenv (so GUI-launched Ollama.app inherits the values).
+        // macOS: launchctl setenv (so GUI-launched Ollama.app inherits the values). Task
+        // #210 D5: wait (bounded) for each `launchctl setenv` to exit BEFORE the caller
+        // launches Ollama.app — a GUI-launched app must never miss the just-set env. The
+        // pid-parse gate keeps non-numeric starter handles (the test fakes) wait-free.
         var starter = ProcessStarter ?? DefaultProcessStarter;
+        var waiter = ProcessExitWaiter ?? DefaultProcessExitWaiter;
         var envs = new (string Name, string Value)[]
         {
             (HostEnvVar, host),
@@ -654,24 +692,38 @@ internal sealed class LocalOllamaConfigurator
         foreach (var (name, value) in envs)
         {
             ct.ThrowIfCancellationRequested();
-            starter(new ProcessStartInfo("launchctl", $"setenv {name} {value}") { UseShellExecute = false });
+            var handle = starter(new ProcessStartInfo("launchctl", $"setenv {name} {value}") { UseShellExecute = false });
+            if (int.TryParse(handle, out var pid))
+            {
+                await waiter(pid, ProcessKillWaitBudget).ConfigureAwait(false);
+            }
         }
     }
 
-    private void StopOllamaProcesses(bool windows)
+    private async Task StopOllamaProcessesAsync(CancellationToken ct)
     {
-        var names = windows
+        var (win, _) = Platform();
+        var names = win
             ? new[] { "ollama", "ollama app" }
             : new[] { "Ollama", "ollama" };
         var lookup = ProcessNames ?? DefaultProcessNames;
         var killer = ProcessKiller ?? DefaultProcessKiller;
+        var waiter = ProcessExitWaiter ?? DefaultProcessExitWaiter;
         foreach (var name in names)
         {
             foreach (var pid in lookup(name))
             {
                 if (int.TryParse(pid, out var id))
                 {
-                    killer(name, id);
+                    if (killer(name, id))
+                    {
+                        // Task #210 D4: after a SUCCESSFUL kill, wait (bounded) for the process
+                        // to actually exit — a failed kill skipped the wait (the process was not
+                        // killed, waiting is pointless). The restart must not race a just-killed
+                        // process that may still hold the port.
+                        ct.ThrowIfCancellationRequested();
+                        await waiter(id, ProcessKillWaitBudget).ConfigureAwait(false);
+                    }
                 }
             }
         }
@@ -780,6 +832,9 @@ internal sealed class LocalOllamaConfigurator
         @"C:\Program Files\Ollama\ollama.exe",
         @"C:\Program Files (x86)\Ollama\ollama.exe",
         @"C:\ProgramData\chocolatey\bin\ollama.exe",
+        // Task #210 D1: the official per-user installer location (the tray app's CLI sibling)
+        // — APPENDED so machine-wide installs keep priority (the first existing candidate wins).
+        Path.Combine(WindowsOllamaInstallDirectory, "ollama.exe"),
     };
 
     private static readonly string[] MacBinarySearchPaths =
@@ -825,25 +880,80 @@ internal sealed class LocalOllamaConfigurator
 
     private static string? FindOnPath(string name)
     {
-        var pathVar = Environment.GetEnvironmentVariable("PATH") ?? string.Empty;
         var suffix = OperatingSystem.IsWindows() ? ".exe" : string.Empty;
-        foreach (var dir in pathVar.Split(Path.PathSeparator, StringSplitOptions.RemoveEmptyEntries))
+        var pathValues = new List<string> { Environment.GetEnvironmentVariable("PATH") ?? string.Empty };
+        if (OperatingSystem.IsWindows())
         {
-            try
+            // Task #210 D1: the process-startup PATH snapshot goes stale after a fresh Ollama
+            // install (the installer updates the User registry PATH, invisible to the running
+            // process) — fall back to the User then the Machine registry PATH, REG_EXPAND_SZ
+            // expanded, BEFORE giving up. Windows-only + fail-soft (a non-Windows runtime
+            // throws PlatformNotSupportedException — caught).
+            pathValues.Add(ExpandRegistryPathValue(@"HKCU\Environment") ?? string.Empty);
+            pathValues.Add(ExpandRegistryPathValue(@"HKLM\SYSTEM\CurrentControlSet\Control\Session Manager\Environment") ?? string.Empty);
+        }
+
+        return FindOnPathInValues(name, pathValues, suffix);
+    }
+
+    /// <summary>
+    /// The pure PATH-value candidate scan (task #210 D1 — hermetically unit-testable): for each
+    /// PATH value in order, for each directory entry, checks <c>name + suffix</c>; the FIRST
+    /// existing candidate wins (the process-PATH-before-registry-priority semantics). Malformed
+    /// / unreadable entries are skipped.
+    /// </summary>
+    internal static string? FindOnPathInValues(string name, IReadOnlyList<string> pathValues, string suffix)
+    {
+        foreach (var pathVar in pathValues)
+        {
+            if (string.IsNullOrWhiteSpace(pathVar))
             {
-                var candidate = Path.Combine(dir.Trim(), name + suffix);
-                if (File.Exists(candidate))
-                {
-                    return candidate;
-                }
+                continue;
             }
-            catch (Exception)
+
+            foreach (var dir in pathVar.Split(Path.PathSeparator, StringSplitOptions.RemoveEmptyEntries))
             {
-                // Skip malformed PATH entries.
+                try
+                {
+                    var candidate = Path.Combine(dir.Trim(), name + suffix);
+                    if (File.Exists(candidate))
+                    {
+                        return candidate;
+                    }
+                }
+                catch (Exception)
+                {
+                    // Skip malformed PATH entries.
+                }
             }
         }
 
         return null;
+    }
+
+    /// <summary>
+    /// Reads a Windows registry environment PATH value (task #210 D1): the named key's
+    /// <c>Path</c> value expanded via <see cref="Environment.ExpandEnvironmentVariables"/>
+    /// (the REG_EXPAND_SZ values carry <c>%VAR%</c> references), or null on any failure
+    /// (missing key/value, non-Windows runtime, access denied) — the search simply falls
+    /// through to the next PATH source.
+    /// </summary>
+    private static string? ExpandRegistryPathValue(string keyName)
+    {
+        if (!OperatingSystem.IsWindows())
+        {
+            return null; // the registry environment only exists on Windows (CA1416-guarded)
+        }
+
+        try
+        {
+            var raw = Microsoft.Win32.Registry.GetValue(keyName, "Path", null) as string;
+            return raw is null ? null : Environment.ExpandEnvironmentVariables(raw);
+        }
+        catch (Exception)
+        {
+            return null;
+        }
     }
 
     private static bool RunningOllamaProcess()
@@ -903,6 +1013,34 @@ internal sealed class LocalOllamaConfigurator
         catch (Exception)
         {
             return false;
+        }
+    }
+
+    /// <summary>
+    /// The default bounded process-exit wait (task #210 D4 — the DefaultPortProbe convention:
+    /// internal static so the unit tests cover the real default): waits up to
+    /// <paramref name="budget"/> for the process with <paramref name="pid"/> to exit. NEVER
+    /// throws — a missing/inaccessible pid or an elapsed budget simply completes the wait (the
+    /// kill already happened; the wait only bounds a stuck teardown).
+    /// </summary>
+    internal static async Task DefaultProcessExitWaiter(int pid, TimeSpan budget)
+    {
+        try
+        {
+            using var process = Process.GetProcessById(pid);
+            using var timeout = new CancellationTokenSource(budget);
+            try
+            {
+                await process.WaitForExitAsync(timeout.Token).ConfigureAwait(false);
+            }
+            catch (OperationCanceledException)
+            {
+                // Budget elapsed — the bounded wait simply ends here.
+            }
+        }
+        catch (Exception)
+        {
+            // Missing/inaccessible pid: nothing to wait for.
         }
     }
 
@@ -984,28 +1122,25 @@ internal sealed class LocalOllamaConfigurator
     }
 
     /// <summary>
-    /// The default TCP port probe (task #103): returns <c>true</c> ONLY when a connect to
-    /// <c>127.0.0.1:port</c> SUCCEEDS. A failed connect (refused/reset) also completes the
-    /// async operation, so <see cref="TcpClient.EndConnect"/> must be called to distinguish
-    /// success from failure (internal static so the unit tests cover the real default).
+    /// The default TCP port probe (task #103; task #210 D2): returns <c>true</c> ONLY when a
+    /// connect to <c>127.0.0.1:port</c> SUCCEEDS within the 500 ms window. The probe is now
+    /// <see cref="TcpClient.ConnectAsync(string, int, CancellationToken)"/> + a 500 ms
+    /// <see cref="CancellationTokenSource"/> (same semantics as the pre-#210
+    /// <c>BeginConnect</c>/<c>WaitOne</c> shape: a refused/failed connect and a window timeout
+    /// both map to <c>false</c>) — internal static so the real-socket unit test covers it.
     /// </summary>
     internal static bool DefaultPortProbe(int port)
     {
         try
         {
             using var client = new TcpClient();
-            var connect = client.BeginConnect("127.0.0.1", port, null, null);
-            if (!connect.AsyncWaitHandle.WaitOne(TimeSpan.FromMilliseconds(500)))
-            {
-                return false; // the connect did not complete within the probe window
-            }
-
-            client.EndConnect(connect); // throws when the connect FAILED
+            using var timeout = new CancellationTokenSource(TimeSpan.FromMilliseconds(500));
+            client.ConnectAsync("127.0.0.1", port, timeout.Token).GetAwaiter().GetResult();
             return true;
         }
         catch (Exception)
         {
-            return false;
+            return false; // refused/reset, window timeout, or any connect failure
         }
     }
 

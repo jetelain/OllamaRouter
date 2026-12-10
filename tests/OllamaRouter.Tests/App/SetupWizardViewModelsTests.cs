@@ -243,6 +243,9 @@ public sealed class SetupWizardViewModelsTests
                     Events.Add($"kill:{n}:{pid}");
                     return true;
                 },
+                // Task #210 D4: the kill-wait is a NO-OP fake — the real bounded wait against
+                // the fake pid 111 could block up to the budget on CI (pid may exist).
+                ProcessExitWaiter = (_, _) => Task.CompletedTask,
                 ProcessStarter = info =>
                 {
                     Starts.Add(info);
@@ -452,6 +455,20 @@ public sealed class SetupWizardViewModelsTests
         var fx = BuildRoot(new FakeRouterApiClient());
         var root = fx.Root;
         Assert.Equal(0, root.SelectedStep);
+
+        // Task #210 D3 (intentional assertion change): the initial Step 1 entry now runs under
+        // IsBusy, so navigation is GATED while the startup detection is in flight (the
+        // startup-race regression guard — "serialize under IsBusy").
+        Assert.True(root.IsAnyStepBusy);
+        Assert.False(root.CanGoNext);
+        Assert.False(root.NextCommand.CanExecute(null));
+        Assert.False(root.BackCommand.CanExecute(null));
+        Assert.False(root.FinishCommand.CanExecute(null));
+
+        // Steady state after the initial entry settles (this also doubles as the startup-gating
+        // regression test: the entry releases the busy gate and restores navigation).
+        await root.InitialStepEntry;
+        Assert.False(root.IsAnyStepBusy);
         Assert.False(root.CanGoBack);
         Assert.False(root.CanFinish);
         Assert.True(root.CanGoNext);
@@ -5951,5 +5968,503 @@ public sealed class SetupWizardViewModelsTests
 
         await fx.Root.DisposeAsync();
         await conflictFx.Root.DisposeAsync();
+    }
+
+    // ==================================================================
+    //  Task #210 — Step 1 Windows detection, async probing, busy gating,
+    //  bounded kill wait, launchctl wait, Step 3 sync + transport family
+    // ==================================================================
+
+    /// <summary>
+    /// AC1 (D1): <see cref="LocalOllamaConfigurator.WindowsBinarySearchPaths"/> includes the
+    /// official per-user install location (<c>%LOCALAPPDATA%\Programs\Ollama\ollama.exe</c> —
+    /// shared directory constant with the tray path); the three legacy candidates keep their
+    /// priority (the tray-only probe list stays <c>[WindowsTrayAppPath]</c>).
+    /// </summary>
+    [Fact]
+    public async Task Step210_WindowsBinarySearchPaths_IncludeLocalAppDataProgramsOllama()
+    {
+        var h = new ConfigHarness(isWindows: true, isMacOS: false) { PortOpen = true };
+        await h.Configurator.DetectAsync(CancellationToken.None);
+
+        var expected = Path.Combine(
+            Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
+            "Programs", "Ollama", "ollama.exe");
+        var paths = h.ProbedPaths[^1];
+        Assert.Contains(expected, paths);
+        Assert.Contains(@"C:\Program Files\Ollama\ollama.exe", paths);
+        Assert.Contains(@"C:\Program Files (x86)\Ollama\ollama.exe", paths);
+        Assert.Contains(@"C:\ProgramData\chocolatey\bin\ollama.exe", paths);
+
+        // The tray-only probe (BuildOllamaStartInfo) list stays [WindowsTrayAppPath].
+        var result = await h.Configurator.StartOllamaOnlyAsync(lanMesh: false, CancellationToken.None);
+        Assert.True(result.Success);
+        Assert.Equal([LocalOllamaConfigurator.WindowsTrayAppPath], h.ProbedPaths[^1]);
+    }
+
+    /// <summary>
+    /// AC1 (D1): the pure PATH-value scan <c>FindOnPathInValues</c> — first value wins
+    /// (the process-PATH-before-registry priority), no match → null, malformed/empty entries
+    /// are skipped. Hermetic (temp-dir fixtures; <c>suffix</c> is <c>""</c> on the Linux host).
+    /// </summary>
+    [Fact]
+    public void Step210_FindOnPathInValues_PriorityOrderAndMiss()
+    {
+        using var first = new DisposableTempDir();
+        using var second = new DisposableTempDir();
+        File.WriteAllText(Path.Combine(first.Path, "ollama"), "a");
+        File.WriteAllText(Path.Combine(second.Path, "ollama"), "b");
+
+        // First value wins even when later values also contain a match.
+        Assert.Equal(
+            Path.Combine(first.Path, "ollama"),
+            LocalOllamaConfigurator.FindOnPathInValues("ollama", [first.Path, second.Path], string.Empty));
+
+        // The first value with NO match falls through to the next one.
+        using var empty = new DisposableTempDir();
+        Assert.Equal(
+            Path.Combine(second.Path, "ollama"),
+            LocalOllamaConfigurator.FindOnPathInValues("ollama", [empty.Path, second.Path], string.Empty));
+
+        // Nothing found → null; malformed/empty entries are skipped (no throw).
+        Assert.Null(LocalOllamaConfigurator.FindOnPathInValues(
+            "ollama", [string.Empty, "\0malformed", empty.Path], string.Empty));
+    }
+
+    /// <summary>A disposable temp-dir fixture for synchronous tests (the async tests use
+    /// <see cref="TempDir"/>).</summary>
+    private sealed class DisposableTempDir : IDisposable
+    {
+        public DisposableTempDir() => Path = Directory.CreateTempSubdirectory("ollamarouter-wiz-").FullName;
+        public string Path { get; }
+        public void Dispose()
+        {
+            try { Directory.Delete(Path, recursive: true); }
+            catch { /* best effort */ }
+        }
+    }
+
+    /// <summary>
+    /// AC2 (D2): <c>DetectAsync</c> and <c>DetectPortAsync</c> run the probe seams on
+    /// thread-pool threads (thread-id assertions — xunit test threads are never pool threads,
+    /// so this is a deterministic <see cref="Task.Run"/> proof).
+    /// </summary>
+    [Fact]
+    public async Task Step210_DetectAsync_And_DetectPortAsync_RunProbesOffCallingThread()
+    {
+        var callingThread = Environment.CurrentManagedThreadId;
+        var binaryThread = 0;
+        var portThread = 0;
+        var detection = new OllamaDetection(true, "/usr/local/bin/ollama", true);
+        var configurator = new LocalOllamaConfigurator
+        {
+            IsWindows = _ => false,
+            IsMacOS = _ => false,
+            BinaryProbe = _ =>
+            {
+                binaryThread = Environment.CurrentManagedThreadId;
+                return detection;
+            },
+            PortProbe = _ =>
+            {
+                portThread = Environment.CurrentManagedThreadId;
+                return false;
+            },
+            OllamaHostReader = () => null,
+            NonLoopbackLocalAddresses = () => [],
+            LanBindProbe = (_, _) => null,
+        };
+
+        await configurator.DetectPortAsync(CancellationToken.None); // full pass: detect + port core
+
+        Assert.NotEqual(callingThread, binaryThread);
+        Assert.NotEqual(callingThread, portThread);
+    }
+
+    /// <summary>
+    /// AC3 (D3): the initial Step 1 entry holds <see cref="WizardEnvironmentStepViewModel.IsBusy"/>
+    /// for the WHOLE entry (Recheck gated while in flight) and releases it on completion.
+    /// </summary>
+    [Fact]
+    public async Task Step210_InitialEntry_HoldsIsBusy_AndGatesRecheck()
+    {
+        var h = new ConfigHarness(isWindows: true, isMacOS: false) { PortOpen = true };
+        using var gate = new ManualResetEventSlim(false);
+        h.Configurator.BinaryProbe = _ =>
+        {
+            gate.Wait(); // blocks a POOL thread only (the probe runs under Task.Run)
+            return h.Detection;
+        };
+        var vm = new WizardEnvironmentStepViewModel(h.Configurator, FakeConnection(null));
+
+        var entry = vm.OnStepEnteredAsync();
+        try
+        {
+            Assert.True(vm.IsBusy);
+            Assert.False(vm.RecheckCommand.CanExecute(null));
+        }
+        finally
+        {
+            gate.Set();
+        }
+
+        await entry;
+        Assert.False(vm.IsBusy);
+        Assert.True(vm.RecheckCommand.CanExecute(null));
+    }
+
+    /// <summary>
+    /// AC3 (D3): a second concurrent Recheck is a guard no-op — exactly ONE detection pass is
+    /// recorded even though the toolkit's ExecuteAsync bypasses CanExecute.
+    /// </summary>
+    [Fact]
+    public async Task Step210_Recheck_SerializesUnderIsBusy_SecondCallNoOp()
+    {
+        var h = new ConfigHarness(isWindows: true, isMacOS: false) { PortOpen = true };
+        using var gate = new ManualResetEventSlim(false);
+        var probes = 0;
+        h.Configurator.BinaryProbe = _ =>
+        {
+            probes++;
+            gate.Wait();
+            return h.Detection;
+        };
+        var vm = new WizardEnvironmentStepViewModel(h.Configurator, FakeConnection(null));
+
+        var first = vm.RecheckCommand.ExecuteAsync(null);
+        try
+        {
+            Assert.True(vm.IsBusy);
+            var second = vm.RecheckCommand.ExecuteAsync(null); // bypasses CanExecute (toolkit behavior)
+            Assert.True(second.IsCompleted); // the guard no-op completed immediately
+            await second;
+        }
+        finally
+        {
+            gate.Set();
+        }
+
+        await first;
+        Assert.False(vm.IsBusy);
+        // Exactly ONE detection pass: one BinaryProbe (the port check reuses the detection).
+        Assert.Equal(1, probes);
+    }
+
+    /// <summary>
+    /// AC3 (D3): a programmatic <c>GoToAsync(1)</c> issued IMMEDIATELY during the initial entry
+    /// waits for the entry instead of racing it — the router Ensure happens AT MOST ONCE
+    /// (the core startup-race regression test: the daemon launcher has no cross-caller lock).
+    /// </summary>
+    [Fact]
+    public async Task Step210_Root_GoToNextDuringInitialEntry_NoDoubleRouterStart()
+    {
+        var launcher = new FakeDaemonLauncher(); // Stopped → Ensure → Running
+        var fx = BuildRoot(new FakeRouterApiClient(), launcher: launcher);
+
+        await fx.Root.GoToAsync(1); // IMMEDIATELY — no prior entry await
+
+        Assert.Equal(1, fx.Root.SelectedStep);
+        Assert.Equal(1, launcher.Calls.Count(c => c == "EnsureRunningAsync"));
+        Assert.Equal(1, fx.EnvConfig.Probes);
+        await fx.Root.DisposeAsync();
+    }
+
+    /// <summary>
+    /// AC4 (D4): after a SUCCESSFUL kill the configurator waits (bounded) for the process exit
+    /// BEFORE restarting Ollama — the Events order is kill → wait → start, and the waiter
+    /// receives <see cref="LocalOllamaConfigurator.ProcessKillWaitBudget"/>.
+    /// </summary>
+    [Fact]
+    public async Task Step210_StopOllama_WaitsForKilledProcessExit_BeforeRestart()
+    {
+        var h = new ConfigHarness(isWindows: true, isMacOS: false) { PortOpen = true };
+        TimeSpan recordedBudget = default;
+        h.Configurator.ProcessExitWaiter = (pid, budget) =>
+        {
+            h.Events.Add($"wait:{pid}");
+            recordedBudget = budget;
+            return Task.CompletedTask;
+        };
+
+        var result = await h.Configurator.StartOllamaOnlyAsync(lanMesh: false, CancellationToken.None);
+
+        Assert.True(result.Success);
+        Assert.Equal(
+            [$"kill:ollama:111", "wait:111", $"start:{LocalOllamaConfigurator.WindowsTrayAppPath}"],
+            h.Events);
+        Assert.Equal(h.Configurator.ProcessKillWaitBudget, recordedBudget);
+    }
+
+    /// <summary>
+    /// AC4 (D4): a FAILED kill skips the exit wait (the process was not killed — waiting is
+    /// pointless) and the restart still proceeds.
+    /// </summary>
+    [Fact]
+    public async Task Step210_StopOllama_KillFailure_SkipsExitWait()
+    {
+        var h = new ConfigHarness(isWindows: true, isMacOS: false) { PortOpen = true };
+        h.Configurator.ProcessKiller = (_, _) => false;
+        var waits = 0;
+        h.Configurator.ProcessExitWaiter = (_, _) =>
+        {
+            waits++;
+            return Task.CompletedTask;
+        };
+
+        var result = await h.Configurator.StartOllamaOnlyAsync(lanMesh: false, CancellationToken.None);
+
+        Assert.True(result.Success);
+        Assert.Equal(0, waits);
+    }
+
+    /// <summary>
+    /// AC4 (D4): the REAL default exit waiter completes promptly for a missing/inaccessible
+    /// pid (never throws — no timing assertion).
+    /// </summary>
+    [Fact]
+    public async Task Step210_DefaultProcessExitWaiter_MissingPid_CompletesPromptly()
+    {
+        await LocalOllamaConfigurator.DefaultProcessExitWaiter(999999, TimeSpan.FromMilliseconds(100));
+    }
+
+    /// <summary>
+    /// AC4 (D5): the macOS env write WAITS (bounded) for each <c>launchctl setenv</c> before
+    /// the Ollama.app launch — the StartInfos and the interleaved waits are ordered.
+    /// </summary>
+    [Fact]
+    public async Task Step210_MacOS_WriteEnvironment_WaitsForEachSetenv_BeforeOpenApp()
+    {
+        var h = new ConfigHarness(isWindows: false, isMacOS: true)
+        {
+            PortOpen = true,
+            Detection = new OllamaDetection(true, "/Applications/Ollama.app", false),
+        };
+        h.Configurator.ProcessStarter = info =>
+        {
+            h.Starts.Add(info);
+            h.Events.Add($"start:{info.FileName}");
+            return info.FileName == "launchctl" ? "777" : "handle-1";
+        };
+        h.Configurator.ProcessExitWaiter = (pid, _) =>
+        {
+            h.Events.Add($"wait:{pid}");
+            return Task.CompletedTask;
+        };
+
+        var launcher = new FakeDaemonLauncher { AfterStart = FakeDaemonLauncher.RunningStatus() };
+        var result = await h.Configurator.ConfigureForRouterAsync(
+            lanMesh: false, FakeConnection(null, launcher), CancellationToken.None);
+
+        Assert.True(result.Success);
+        Assert.Equal(
+        [
+            "start:launchctl", "wait:777",
+            "start:launchctl", "wait:777",
+            "start:launchctl", "wait:777",
+            "kill:ollama:111", "wait:111",
+            "start:open",
+        ], h.Events);
+    }
+
+    /// <summary>
+    /// AC4 (D5): the UPDATE path persists the detected bind on macOS too (previously a
+    /// Windows-only write — a macOS LAN-configured Ollama silently reset to loopback after an
+    /// update): the <c>launchctl setenv OLLAMA_HOST 0.0.0.0:11435</c> write AND the explicit
+    /// env <c>open</c> restart both follow the script.
+    /// </summary>
+    [Fact]
+    public async Task Step210_UpdateOllama_MacOS_PersistsDetectedBind_BeforeRestart()
+    {
+        var h = new ConfigHarness(isWindows: false, isMacOS: true)
+        {
+            PortOpen = true,
+            Detection = new OllamaDetection(true, "/Applications/Ollama.app", false),
+        };
+
+        var result = await h.Configurator.UpdateOllamaAsync(lanMesh: true, CancellationToken.None);
+
+        Assert.True(result.Success);
+        var setenv = h.Starts.FirstOrDefault(s =>
+            s.FileName == "launchctl" && s.Arguments == "setenv OLLAMA_HOST 0.0.0.0:11435");
+        Assert.NotNull(setenv);
+        var setenvIndex = h.Starts.IndexOf(setenv);
+        var open = h.Starts.FirstOrDefault(s => s.FileName == "open");
+        Assert.NotNull(open);
+        Assert.Equal("-g --env OLLAMA_HOST=0.0.0.0:11435 -a /Applications/Ollama.app", open!.Arguments);
+        Assert.True(h.Starts.IndexOf(open) > setenvIndex);
+        // The contractual order: STOP (kill) → script → env write (no start event of its own
+        // beyond the launchctl setenv StartInfos above) → restart.
+        Assert.Equal("kill:ollama:111", h.Events[0]);
+        Assert.Equal("script:/bin/sh", h.Events[1]);
+    }
+
+    /// <summary>
+    /// AC6 (D7): a case-drifted selection of the PERSISTED default never triggers a spurious
+    /// <c>PUT /api/router/config</c> (the comparison is OrdinalIgnoreCase).
+    /// </summary>
+    [Fact]
+    public async Task Step210_ModelChange_CaseInsensitivePersistedDefault_NoSpuriousPut()
+    {
+        var fake = new FakeRouterApiClient
+        {
+            ConfigResponse = new RouterConfigResponse(
+                [],
+                new RouterCloudConfigDto(false, "glm-5.3-flash:cloud", "Local", false),
+                new RouterDynamicContextConfigDto(true, true, 10, 300),
+                new RouterRecordingConfigDto(false, null),
+                new RouterResilienceConfigDto(3, 4000),
+                new RouterPricingConfigDto(null, null, null, "$", null, null, null),
+                new ApiSecurityConfigDto(false, 24)),
+        };
+        var vm = new WizardCloudStepViewModel(() => fake);
+        await vm.RefreshAsync();
+
+        await vm.SelectCloudModelCommand.ExecuteAsync("GLM-5.3-Flash:Cloud");
+
+        Assert.Empty(fake.UpdateConfigCalls);
+        await vm.DisposeAsync();
+    }
+
+    /// <summary>
+    /// AC6 (D7): after a refresh the re-seeded selection is the LIST's canonical casing; a
+    /// re-executed command with that value (the simulated leaked SelectionChanged dispatch)
+    /// never triggers a spurious <c>PUT /api/router/config</c>.
+    /// </summary>
+    [Fact]
+    public async Task Step210_Refresh_ReseededSelection_ReexecutedCommand_NoSpuriousPut()
+    {
+        var fake = new FakeRouterApiClient
+        {
+            ConfigResponse = new RouterConfigResponse(
+                [],
+                new RouterCloudConfigDto(false, "glm-5.3-flash:cloud", "Local", false),
+                new RouterDynamicContextConfigDto(true, true, 10, 300),
+                new RouterRecordingConfigDto(false, null),
+                new RouterResilienceConfigDto(3, 4000),
+                new RouterPricingConfigDto(null, null, null, "$", null, null, null),
+                new ApiSecurityConfigDto(false, 24)),
+            CloudModelsResponse = new RouterCloudModelsResponse(["GLM-5.3-Flash:Cloud"], "live"),
+        };
+        var vm = new WizardCloudStepViewModel(() => fake);
+        await vm.OnStepEnteredAsync();
+
+        // The re-seed picked the LIST's canonical casing (different from the persisted one).
+        Assert.Equal("GLM-5.3-Flash:Cloud", vm.SelectedCloudModel);
+        Assert.Equal("glm-5.3-flash:cloud", vm.CloudDefaultModel);
+
+        await vm.SelectCloudModelCommand.ExecuteAsync(vm.SelectedCloudModel);
+
+        Assert.Empty(fake.UpdateConfigCalls);
+        await vm.DisposeAsync();
+    }
+
+    /// <summary>
+    /// AC7 (D8): the transport exception family (SocketException / IOException — the Windows
+    /// 995/10060/10061 abort shapes) surfaces the same readable connection-failed messages as
+    /// <c>HttpRequestException</c> at every wizard cloud call site — never escaping as a crash.
+    /// </summary>
+    [Theory]
+    [InlineData(typeof(SocketException))]
+    [InlineData(typeof(IOException))]
+    public async Task Step210_CloudStep_SocketAndIoExceptions_SurfaceConnectionFailed(Type exceptionType)
+    {
+        static Exception NewException(Type type) =>
+            (Exception)Activator.CreateInstance(type)!;
+
+        // RefreshAsync: the canonical router-down message.
+        var fake = new FakeRouterApiClient { NextCallException = NewException(exceptionType) };
+        var vm = new WizardCloudStepViewModel(() => fake);
+        await vm.RefreshAsync();
+        Assert.Equal("Connection failed — start the router in Step 1 first.", vm.Error);
+        await vm.DisposeAsync();
+
+        // ToggleCloud / SelectCloudModel / AddTarget: "Connection failed: {ex.Message}".
+        var fake2 = new FakeRouterApiClient();
+        var vm2 = new WizardCloudStepViewModel(() => fake2);
+
+        fake2.NextCallException = NewException(exceptionType);
+        await vm2.ToggleCloudCommand.ExecuteAsync(null);
+        Assert.StartsWith("Connection failed", vm2.Error);
+        Assert.False(vm2.CloudEnabled); // the optimistic flip was conditionally reverted
+
+        vm2.Error = null;
+        fake2.NextCallException = NewException(exceptionType);
+        await vm2.SelectCloudModelCommand.ExecuteAsync("deepseek-v3.1:671b-cloud");
+        Assert.StartsWith("Connection failed", vm2.Error);
+
+        // AddTarget: its finally refreshes (a successful refresh clears Error), so the site is
+        // covered with a throwing accessor — without the Socket/IO catch the exception would
+        // escape the command and fault the await below.
+        var vm3 = new WizardCloudStepViewModel(() => throw NewException(exceptionType));
+        await vm3.AddTargetCommand.ExecuteAsync(
+            new AddTargetRequest("Provider", "http://1.2.3.4:8080", Type: "openai"));
+        Assert.StartsWith("Connection failed", vm3.Error);
+        await vm3.DisposeAsync();
+        await vm2.DisposeAsync();
+    }
+
+    /// <summary>
+    /// AC7 (D8): the Step 2 AddTarget transport abort shapes surface the #158 SHARED
+    /// daemon-down message (never the raw transport text).
+    /// </summary>
+    [Theory]
+    [InlineData(typeof(SocketException))]
+    [InlineData(typeof(IOException))]
+    public async Task Step210_TargetsStep_AddTarget_SocketAndIoExceptions_DaemonDownMessage(Type exceptionType)
+    {
+        var fake = new FakeRouterApiClient { NextCallException = (Exception)Activator.CreateInstance(exceptionType)! };
+        WizardTargetsStepViewModel vm = null!;
+        vm = new WizardTargetsStepViewModel(() => fake, ct => vm.RefreshAsync(ct), GatedDelay);
+
+        await vm.AddTargetCommand.ExecuteAsync(
+            new AddTargetRequest("node", "http://1.2.3.4:11434", Type: "ollama"));
+
+        Assert.Equal(WizardTargetErrors.DaemonDownMessage(), vm.Message);
+        Assert.True(vm.MessageIsError);
+    }
+
+    /// <summary>
+    /// AC7 (D8): the Step 4 benchmark call sites (candidate load, run, clear) surface the same
+    /// readable connection-failed message for the transport abort shapes — no throw.
+    /// </summary>
+    [Theory]
+    [InlineData(typeof(SocketException))]
+    [InlineData(typeof(IOException))]
+    public async Task Step210_BenchmarkStep_RunAndClear_SocketAndIoExceptions_ConnectionFailed(Type exceptionType)
+    {
+        static Exception NewException(Type type) =>
+            (Exception)Activator.CreateInstance(type)!;
+
+        var fake = new FakeRouterApiClient
+        {
+            CandidatesResponse = new RouterBenchmarkCandidatesResponse([
+                new RouterBenchmarkCandidateTarget(
+                    "Local",
+                    null,
+                    [
+                        new RouterBenchmarkCandidateModel("qwen2.5:7b", [UsageRole.BasicModel], "q4_K_M", "qwen2", 4500, null, 8192, BenchmarkCandidateFit.Fits, 8192),
+                    ])
+            ]),
+            StartBenchmarkResponse = new RouterBenchmarkRunResponse(true, ["Local"]),
+        };
+        WizardBenchmarkStepViewModel vm = null!;
+        vm = new WizardBenchmarkStepViewModel(() => fake, ct => vm.RefreshAsync(ct), GatedDelay);
+
+        // EnsureCandidatesLoaded: the candidate fetch itself aborts at the socket layer.
+        fake.NextCallException = NewException(exceptionType);
+        await vm.RefreshAsync();
+        Assert.StartsWith("Connection failed", vm.Error);
+
+        // RunBenchmarks: the candidates are loaded on the next successful tick, then the run
+        // POST aborts at the socket layer.
+        await vm.RefreshAsync();
+        fake.NextCallException = NewException(exceptionType);
+        await vm.RunBenchmarksCommand.ExecuteAsync(null);
+        Assert.StartsWith("Connection failed", vm.Error);
+
+        // ClearResults: the clear call aborts at the socket layer.
+        fake.NextCallException = NewException(exceptionType);
+        await vm.ClearResultsCommand.ExecuteAsync(null);
+        Assert.StartsWith("Connection failed", vm.Error);
     }
 }

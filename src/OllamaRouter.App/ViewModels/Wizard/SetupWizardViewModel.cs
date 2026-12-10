@@ -293,7 +293,27 @@ public sealed partial class SetupWizardViewModel : ObservableObject, IAsyncDispo
     /// </summary>
     public async Task GoToAsync(int newStep)
     {
-        if (newStep < 0 || newStep > 4 || newStep == SelectedStep || IsAnyStepBusy)
+        if (newStep < 0 || newStep > 4 || newStep == SelectedStep)
+        {
+            return;
+        }
+
+        // Task #210 D3: a DIRECT (programmatic) navigation during the one-shot initial Step 1
+        // entry WAITS for the entry instead of racing it — the entry's
+        // EnsureRouterAutoStartedAsync and this method's would otherwise both observe a Free
+        // :11434 and double-spawn the daemon (the launcher itself has no cross-caller lock).
+        // The await is OUTSIDE IsTransitioning so concurrent callers serialize on the entry
+        // task; steady state pays nothing (the entry is already completed) and the post-await
+        // re-check keeps a stale navigation a no-op.
+        if (SelectedStep == 0 && !InitialStepEntry.IsCompleted)
+        {
+            await InitialStepEntry.ConfigureAwait(false);
+            if (newStep == SelectedStep || IsAnyStepBusy)
+            {
+                return;
+            }
+        }
+        else if (IsAnyStepBusy)
         {
             return;
         }

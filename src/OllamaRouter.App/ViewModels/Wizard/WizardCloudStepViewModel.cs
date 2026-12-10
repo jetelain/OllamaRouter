@@ -253,8 +253,13 @@ public sealed partial class WizardCloudStepViewModel : ObservableObject, IWizard
                 .ToList();
 
             // Task #163: marshal the Clear()/Add rebuild to the UI thread INSIDE the gate
-            // (the FleetTargetsViewModel pattern). The scalar assignments below STAY exactly
-            // where they are (byte-identical ordering with the _applyingRemoteState guard).
+            // (the FleetTargetsViewModel pattern). The FIRST scalar block above (CloudEnabled /
+            // CloudDefaultModel / CloudOverflowConfigured) STAYS exactly where it is — no
+            // feedback loop is possible there (task #210 D7). The SECOND guard block
+            // (ShowEmptyModelsNote + the SelectedCloudModel re-seed) moved INSIDE this marshaled
+            // action: the ComboBox applies SelectedItem on the UI thread, so the
+            // _applyingRemoteState guard must cover the UI-bound update to suppress the
+            // async-dispatched SelectionChanged persist.
             await RunOnUiAsync(() =>
             {
                 CloudModels.Clear();
@@ -271,26 +276,26 @@ public sealed partial class WizardCloudStepViewModel : ObservableObject, IWizard
                 }
                 OnPropertyChanged(nameof(HasExternalProviders));
                 OnPropertyChanged(nameof(HasNoExternalProviders));
-            });
 
-            _applyingRemoteState = true;
-            try
-            {
-                ShowEmptyModelsNote = cloudModels.Count == 0;
-                // Case-insensitive containment (task #180): select the LIST's canonical
-                // casing — the endpoint dedupes case-insensitively with the catalog casing
-                // winning, so the ComboBox's SelectedItem string-equality match is
-                // guaranteed. The persisted CloudOverflow.DefaultModel is never rewritten
-                // by a refresh.
-                SelectedCloudModel = CloudDefaultModel is { } defaultModel
-                    ? cloudModels.FirstOrDefault(m =>
-                        string.Equals(m, defaultModel, StringComparison.OrdinalIgnoreCase))
-                    : null;
-            }
-            finally
-            {
-                _applyingRemoteState = false;
-            }
+                _applyingRemoteState = true;
+                try
+                {
+                    ShowEmptyModelsNote = cloudModels.Count == 0;
+                    // Case-insensitive containment (task #180): select the LIST's canonical
+                    // casing — the endpoint dedupes case-insensitively with the catalog casing
+                    // winning, so the ComboBox's SelectedItem string-equality match is
+                    // guaranteed. The persisted CloudOverflow.DefaultModel is never rewritten
+                    // by a refresh.
+                    SelectedCloudModel = CloudDefaultModel is { } defaultModel
+                        ? cloudModels.FirstOrDefault(m =>
+                            string.Equals(m, defaultModel, StringComparison.OrdinalIgnoreCase))
+                        : null;
+                }
+                finally
+                {
+                    _applyingRemoteState = false;
+                }
+            });
 
             ShowConfiguredNote = CloudDefaultModel is { } configured
                 && cloudModels.All(m => !string.Equals(m, configured, StringComparison.OrdinalIgnoreCase));
@@ -313,30 +318,28 @@ public sealed partial class WizardCloudStepViewModel : ObservableObject, IWizard
             Error = "Connection failed — start the router in Step 1 first.";
             _logger.Warning("Wizard step 3: refresh failed: {Error}", Error);
         }
+        catch (System.Net.Sockets.SocketException)
+        {
+            // Task #210 D8: the transport abort class (e.g. 995 OperationAborted, the Windows
+            // shape of a cancel/teardown aborting an in-flight socket I/O) — same readable
+            // connection-failed message as HttpRequestException.
+            Error = "Connection failed — start the router in Step 1 first.";
+            _logger.Warning("Wizard step 3: refresh failed: {Error}", Error);
+        }
+        catch (System.IO.IOException)
+        {
+            // Task #210 D8: the transport re-wraps the aborted socket I/O — same family.
+            Error = "Connection failed — start the router in Step 1 first.";
+            _logger.Warning("Wizard step 3: refresh failed: {Error}", Error);
+        }
         finally
         {
             _refreshGate.Release();
         }
     }
 
-    private static async Task RunOnUiAsync(Action action)
-    {
-        try
-        {
-            if (Avalonia.Application.Current is null || Avalonia.Threading.Dispatcher.UIThread.CheckAccess())
-            {
-                action();
-            }
-            else
-            {
-                await Avalonia.Threading.Dispatcher.UIThread.InvokeAsync(action);
-            }
-        }
-        catch
-        {
-            action();
-        }
-    }
+    private static Task RunOnUiAsync(Action action)
+        => AppUiThread.RunOnUiAsync(action); // task #210 D7: the shared UI-marshaling helper
 
     /// <summary>
     /// Flips the router's cloud-overflow switch OPTIMISTICALLY (the interactive CheckBox's
@@ -395,6 +398,22 @@ public sealed partial class WizardCloudStepViewModel : ObservableObject, IWizard
             _logger.Warning("Wizard step 3: cloud toggle failed: {Error}", Error);
             await RevertCloudFlipAsync(previous, next).ConfigureAwait(false);
         }
+        catch (System.Net.Sockets.SocketException ex)
+        {
+            // Task #210 D8: the transport abort class — same readable connection-failed message.
+            Message = null;
+            Error = $"Connection failed: {ex.Message}";
+            _logger.Warning("Wizard step 3: cloud toggle failed: {Error}", Error);
+            await RevertCloudFlipAsync(previous, next).ConfigureAwait(false);
+        }
+        catch (System.IO.IOException ex)
+        {
+            // Task #210 D8: the transport re-wraps the aborted socket I/O — same family.
+            Message = null;
+            Error = $"Connection failed: {ex.Message}";
+            _logger.Warning("Wizard step 3: cloud toggle failed: {Error}", Error);
+            await RevertCloudFlipAsync(previous, next).ConfigureAwait(false);
+        }
         finally
         {
             IsBusy = false;
@@ -438,8 +457,12 @@ public sealed partial class WizardCloudStepViewModel : ObservableObject, IWizard
     [RelayCommand]
     internal async Task SelectCloudModel(string? model)
     {
-        if (_applyingRemoteState || model is null || model == CloudDefaultModel)
+        if (_applyingRemoteState || model is null
+            || string.Equals(model, CloudDefaultModel, StringComparison.OrdinalIgnoreCase))
         {
+            // Task #210 D7: the persisted-default comparison is OrdinalIgnoreCase — the refresh
+            // re-seeds the LIST's canonical casing, so a case-drifted SelectionChanged echo of
+            // the re-seeded value must never trigger a spurious PUT /api/router/config.
             return;
         }
 
@@ -474,6 +497,22 @@ public sealed partial class WizardCloudStepViewModel : ObservableObject, IWizard
         }
         catch (System.Net.Http.HttpRequestException ex)
         {
+            Message = null;
+            Error = $"Connection failed: {ex.Message}";
+            _logger.Warning("Wizard step 3: persisting cloud default model '{Model}' failed: {Error}", model, Error);
+            RevertSelection();
+        }
+        catch (System.Net.Sockets.SocketException ex)
+        {
+            // Task #210 D8: the transport abort class — same readable connection-failed message.
+            Message = null;
+            Error = $"Connection failed: {ex.Message}";
+            _logger.Warning("Wizard step 3: persisting cloud default model '{Model}' failed: {Error}", model, Error);
+            RevertSelection();
+        }
+        catch (System.IO.IOException ex)
+        {
+            // Task #210 D8: the transport re-wraps the aborted socket I/O — same family.
             Message = null;
             Error = $"Connection failed: {ex.Message}";
             _logger.Warning("Wizard step 3: persisting cloud default model '{Model}' failed: {Error}", model, Error);
@@ -529,6 +568,22 @@ public sealed partial class WizardCloudStepViewModel : ObservableObject, IWizard
         {
             Message = null;
             Error = WizardTargetErrors.MapAddTarget(ex);
+            _logger.Warning("Wizard step 3: adding provider '{ProviderName}' failed: {Error}", request.Name, Error);
+        }
+        catch (System.Net.Sockets.SocketException ex)
+        {
+            // Task #210 D8: the transport abort class (e.g. 995 OperationAborted) — the same
+            // readable connection-failed message as the toggle/select sites (MapAddTarget has
+            // no transport arm for this shape — its fallback would leak the raw text).
+            Message = null;
+            Error = $"Connection failed: {ex.Message}";
+            _logger.Warning("Wizard step 3: adding provider '{ProviderName}' failed: {Error}", request.Name, Error);
+        }
+        catch (System.IO.IOException ex)
+        {
+            // Task #210 D8: the transport re-wraps the aborted socket I/O — same family.
+            Message = null;
+            Error = $"Connection failed: {ex.Message}";
             _logger.Warning("Wizard step 3: adding provider '{ProviderName}' failed: {Error}", request.Name, Error);
         }
         finally

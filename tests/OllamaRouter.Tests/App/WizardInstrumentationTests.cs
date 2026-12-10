@@ -64,6 +64,9 @@ public sealed class WizardInstrumentationTests
                 BinaryProbe = _ => Detection,
                 ProcessNames = name => name == "ollama" ? ["111"] : [],
                 ProcessKiller = (_, _) => true,
+                // Task #210 D4: the kill-wait is a NO-OP fake — the real bounded wait against
+                // the fake pid 111 could block up to the budget on CI (pid may exist).
+                ProcessExitWaiter = (_, _) => Task.CompletedTask,
                 ProcessStarter = _ => "handle-1",
                 PortProbe = _ => false,
                 Delay = _ => Task.CompletedTask,

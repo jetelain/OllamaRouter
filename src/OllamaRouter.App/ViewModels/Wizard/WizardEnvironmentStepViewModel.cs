@@ -403,10 +403,28 @@ public sealed partial class WizardEnvironmentStepViewModel : ObservableObject, I
         }
     }
 
-    /// <summary>The on-demand re-check command (bound to the Step 1 Re-check button; always
-    /// available, busy-gated like every other action — task #150).</summary>
+    /// <summary>The on-demand re-check command (bound to the Step 1 Re-check button; busy-
+    /// gated like every other action — task #150). Task #210 D3: the whole refresh runs under
+    /// <see cref="IsBusy"/> (a second concurrent Re-check is a guard no-op — the detection
+    /// probes never interleave, and navigation is disabled while the refresh is in flight).</summary>
     [RelayCommand(CanExecute = nameof(CanRecheck))]
-    private Task Recheck() => RefreshAsync(CancellationToken.None);
+    private async Task Recheck()
+    {
+        if (IsBusy)
+        {
+            return;
+        }
+
+        IsBusy = true;
+        try
+        {
+            await RefreshAsync(CancellationToken.None).ConfigureAwait(false);
+        }
+        finally
+        {
+            IsBusy = false;
+        }
+    }
 
     /// <summary>
     /// Re-checks the local Ollama detection, its EFFECTIVE port + LAN state (task #150;
@@ -592,13 +610,33 @@ public sealed partial class WizardEnvironmentStepViewModel : ObservableObject, I
     }
 
     /// <summary>Step lifecycle: refresh the detection + port state on entry, and auto-start
-    /// the router daemon when port :11434 is free.</summary>
+    /// the router daemon when port :11434 is free. Task #210 D3: the WHOLE entry runs under
+    /// <see cref="IsBusy"/> (early-return guard when already busy) so a quick Next click
+    /// cannot race <see cref="SetupWizardViewModel.GoToAsync"/>'s router auto-start with the
+    /// initial detection — the daemon launcher itself has no cross-caller lock, so the VM-level
+    /// busy gate is the serialization point. (<see cref="EnsureRouterAutoStartedAsync"/>'s own
+    /// nested IsBusy toggle inside this scope is harmless — nothing awaits between its finally
+    /// and this method's.) <see cref="RefreshAsync"/> itself stays toggle-free: the action
+    /// commands compose it inside their own IsBusy scopes.</summary>
     public async Task OnStepEnteredAsync(CancellationToken ct = default)
     {
-        await RefreshAsync(ct).ConfigureAwait(false);
-        if (Port11434Status == Port11434Status.Free && _connection.DaemonLauncher is not null)
+        if (IsBusy)
         {
-            await EnsureRouterAutoStartedAsync(ct).ConfigureAwait(false);
+            return;
+        }
+
+        IsBusy = true;
+        try
+        {
+            await RefreshAsync(ct).ConfigureAwait(false);
+            if (Port11434Status == Port11434Status.Free && _connection.DaemonLauncher is not null)
+            {
+                await EnsureRouterAutoStartedAsync(ct).ConfigureAwait(false);
+            }
+        }
+        finally
+        {
+            IsBusy = false;
         }
     }
 

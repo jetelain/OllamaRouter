@@ -13,10 +13,12 @@ namespace OllamaRouter.App.Views.Wizard;
 /// <c>CreateExternalProviderAddForm()</c>) modally over the wizard window, and returns the
 /// validated <see cref="AddTargetRequest"/> (null on cancel).
 /// <para>
-/// The single-pass validation flow mirrors <c>FleetTargetsView</c> byte-for-byte: a valid
-/// Save returns the request; an invalid Save re-opens the dialog with the error banner
-/// (<c>form.ReportError(error); dialog.Show();</c>) and the follow-up save closes it WITHOUT
-/// submitting (the established #149 behavior — do NOT "improve" it here).
+/// Task #210 D6: the validation happens BEFORE the dialog closes — both add dialogs validate
+/// their form in their Save handler (<c>TryValidateForSave</c>) and only close on a valid form,
+/// so a <c>true</c> result of <c>ShowDialog</c> already implies a valid form. An invalid Save
+/// keeps the dialog open with the inline error banner; the launcher NEVER re-shows a closed
+/// window (Avalonia throws <see cref="InvalidOperationException"/> for <c>Show()</c> after
+/// <c>Close()</c> — the pre-#210 "re-show flow" crashed the handler).
 /// </para>
 /// </summary>
 internal static class WizardDialogLauncher
@@ -34,8 +36,8 @@ internal static class WizardDialogLauncher
         var (request, error) = form.BuildAddRequest();
         if (error is not null)
         {
-            form.ReportError(error);
-            dialog.Show(); // keep the dialog open on the validation error (the #149 flow)
+            // Unreachable: the dialog's Save handler validated before closing (task #210 D6).
+            // Defensive null — NEVER re-show the closed window (Avalonia would throw).
             return null;
         }
 
@@ -55,8 +57,8 @@ internal static class WizardDialogLauncher
         var (request, error) = form.BuildAddRequest();
         if (error is not null)
         {
-            form.ReportError(error);
-            dialog.Show(); // keep the dialog open on the validation error (the #149 flow)
+            // Unreachable: the dialog's Save handler validated before closing (task #210 D6).
+            // Defensive null — NEVER re-show the closed window (Avalonia would throw).
             return null;
         }
 

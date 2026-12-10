@@ -914,8 +914,11 @@ internal sealed class FakeRouterApiClient : IOllamaRouterApiClient, IDisposable
     }
 
     /// <inheritdoc />
-    public Task<RouterBenchmarkClearedResponse> ClearBenchmarkResultsAsync(CancellationToken ct = default) =>
-        NotImplemented<RouterBenchmarkClearedResponse>(nameof(ClearBenchmarkResultsAsync));
+    public Task<RouterBenchmarkClearedResponse> ClearBenchmarkResultsAsync(CancellationToken ct = default)
+    {
+        Log(nameof(ClearBenchmarkResultsAsync));
+        return Task.FromResult(new RouterBenchmarkClearedResponse(true));
+    }
 
     /// <inheritdoc />
     public Task<RouterSessionUsageListResponse> GetSessionsAsync(CancellationToken ct = default)
