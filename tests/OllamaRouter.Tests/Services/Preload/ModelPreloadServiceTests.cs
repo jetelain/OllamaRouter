@@ -144,7 +144,8 @@ public class ModelPreloadServiceTests
         IReadOnlyDictionary<RoutingTarget, TargetExecutionState>? executionStates = null,
         bool cloudEnabled = false,
         string? cloudDefaultModel = null,
-        IRecommendationStore? recommendations = null)
+        IRecommendationStore? recommendations = null,
+        IReadOnlyDictionary<string, bool>? availabilityFlags = null)
     {
         var options = new OllamaRouterOptions
         {
@@ -179,7 +180,10 @@ public class ModelPreloadServiceTests
         var availability = new Mock<ITargetAvailabilityService>();
         availability
             .Setup(a => a.IsEnabled(It.IsAny<RoutingTarget>()))
-            .Returns(true);
+            // Task #215: per-target admin-availability override (default = all enabled, the
+            // pre-existing posture); a false flag simulates the /monitor + targets.json toggle.
+            .Returns<RoutingTarget>(t =>
+                availabilityFlags is null || !availabilityFlags.TryGetValue(t.Value, out var enabled) || enabled);
 
         var tracker = new Mock<ITargetExecutionTracker>();
         tracker
@@ -216,7 +220,8 @@ public class ModelPreloadServiceTests
         string model = Model,
         long parameters = Dense8B,
         IReadOnlyDictionary<RoutingTarget, TargetLivenessState>? livenessStates = null,
-        IRecommendationStore? recommendations = null)
+        IRecommendationStore? recommendations = null,
+        IReadOnlyDictionary<string, bool>? availabilityFlags = null)
     {
         OllamaTargetOptions[] targets =
         [
@@ -228,7 +233,7 @@ public class ModelPreloadServiceTests
             [DesktopUrl] = (TagsBody((model, 4_000_000_000L)), new Dictionary<string, JsonObject> { [model] = DenseShow(parameters, desktopNumCtx) }),
             [ServerUrl] = (TagsBody((model, 4_000_000_000L)), new Dictionary<string, JsonObject> { [model] = DenseShow(parameters, serverNumCtx) })
         };
-        return CreateFleet(targets, catalogs, livenessStates, executionStates, recommendations: recommendations);
+        return CreateFleet(targets, catalogs, livenessStates, executionStates, recommendations: recommendations, availabilityFlags: availabilityFlags);
     }
 
     /// <summary>
@@ -256,6 +261,46 @@ public class ModelPreloadServiceTests
         store.Activate(new FleetRecommendations(
             DateTimeOffset.UtcNow,
             new Dictionary<string, RoleRecommendation>(StringComparer.OrdinalIgnoreCase),
+            models));
+        return store;
+    }
+
+    /// <summary>
+    /// Task #215: a fail-soft <see cref="RecommendationStore"/> pre-activated with virtual role
+    /// aliases and/or per-(target, model) benchmark-verified context ceilings — the two lookup
+    /// surfaces the preload path consumes (GetRole translation + TryGetNodeContextCeiling clamp).
+    /// </summary>
+    private static RecommendationStore ActiveStore(
+        IReadOnlyDictionary<string, string>? roles = null,
+        params (string Model, string Target, int Ceiling)[] ceilings)
+    {
+        var store = new RecommendationStore(Path.Combine(Path.GetTempPath(), $"unused-{Guid.NewGuid():N}.json"));
+        var roleRecs = new Dictionary<string, RoleRecommendation>(StringComparer.OrdinalIgnoreCase);
+        if (roles is not null)
+        {
+            foreach (var (alias, model) in roles)
+            {
+                roleRecs[alias] = new RoleRecommendation(alias, model, 131_072, "test role", []);
+            }
+        }
+
+        var models = new Dictionary<string, ModelNodeProfile>(StringComparer.OrdinalIgnoreCase);
+        foreach (var (model, target, ceiling) in ceilings)
+        {
+            var node = new NodeRoleProfile(target, ceiling, null, 30.0, null);
+            if (models.TryGetValue(model, out var existing))
+            {
+                models[model] = existing with { Nodes = [.. existing.Nodes, node] };
+            }
+            else
+            {
+                models[model] = new ModelNodeProfile(model, "Dense", 131_072, "q4", [node]);
+            }
+        }
+
+        store.Activate(new FleetRecommendations(
+            DateTimeOffset.UtcNow,
+            roleRecs,
             models));
         return store;
     }
@@ -940,5 +985,140 @@ public class ModelPreloadServiceTests
 
         Assert.True(result!.Candidates.First(c => c.Target == "Desktop").IsResident);
         Assert.False(result.Candidates.First(c => c.Target == "Server").IsResident);
+    }
+
+    // ------------------------------------------------------------------
+    //  Task #215: admin availability, role aliases, recommendation ceilings
+    // ------------------------------------------------------------------
+
+    [Fact]
+    public async Task PreloadAsync_AvailabilityDisabledTarget_SkipsAndSelectsEnabledPeer()
+    {
+        // AC1: an admin-disabled target (the /monitor + targets.json toggle) is skipped by the
+        // shared routability predicate even when online; the enabled peer is selected.
+        var fleet = DesktopThenServer(
+            availabilityFlags: new Dictionary<string, bool> { ["Desktop"] = false });
+
+        var result = await fleet.Sut.PreviewAsync(Model, null, 8192, null);
+
+        Assert.Equal("Server", result!.SelectedTarget);
+        var desktop = result.Candidates.First(c => c.Target == "Desktop");
+        Assert.False(desktop.Eligible);
+        Assert.Equal("not routable (disabled/offline)", desktop.SkipReason);
+        Assert.True(result.Candidates.First(c => c.Target == "Server").Eligible);
+    }
+
+    [Fact]
+    public async Task PreloadAsync_PinnedAvailabilityDisabledTarget_ReturnsNoEligibleTarget()
+    {
+        // AC1 (pin): a pin overrides SELECTION, never the safety gates — pinning the
+        // admin-disabled target produces the single-candidate 503 shape.
+        var fleet = DesktopThenServer(
+            availabilityFlags: new Dictionary<string, bool> { ["Desktop"] = false });
+
+        var result = await fleet.Sut.PreviewAsync(Model, null, 8192, "Desktop");
+
+        Assert.Null(result!.SelectedTarget);
+        Assert.Null(result.Error);
+        Assert.Contains("no eligible target", result.Reason);
+        var candidate = Assert.Single(result.Candidates);
+        Assert.Equal("Desktop", candidate.Target);
+        Assert.Equal("not routable (disabled/offline)", candidate.SkipReason);
+    }
+
+    [Fact]
+    public async Task PreloadAsync_RoleAlias_ResolvesActiveRecommendation()
+    {
+        // AC2 (service half): the virtual role alias translates to the active recommended
+        // native model BEFORE fleet-catalog resolution; the result reports the native name.
+        var store = ActiveStore(new Dictionary<string, string> { ["senior_developer"] = Model });
+        var fleet = DesktopThenServer(recommendations: store);
+
+        var result = await fleet.Sut.PreviewAsync("senior_developer", null, 8192, null);
+
+        Assert.NotNull(result);
+        Assert.Null(result!.Error);
+        Assert.NotNull(result.SelectedTarget);
+        Assert.Equal(Model, result.Model);
+    }
+
+    [Fact]
+    public async Task PreloadAsync_RoleAlias_NoStore_LiteralResolutionUnchanged()
+    {
+        // AC2 (permissive pin): without a store the alias is NOT translated — it is treated as
+        // a literal model name and misses the fleet catalog (today's behavior preserved).
+        var fleet = DesktopThenServer();
+
+        var result = await fleet.Sut.PreviewAsync("senior_developer", null, 8192, null);
+
+        Assert.Equal("model not found", result!.Error);
+        Assert.Null(result.SelectedTarget);
+    }
+
+    [Fact]
+    public async Task PreloadAsync_RecommendationCeiling_ClampsDenseCandidate()
+    {
+        // AC3: a benchmark-verified per-node ceiling LOWER-only-clamps the capability ceiling
+        // (DenseShow CMax = 131,072 → 49,152): an intent within the clamped ceiling qualifies
+        // and pins num_ctx ≤ the ceiling; an intent above it is skipped with the clamped value.
+        var store = ActiveStore(ceilings: new[] { (Model, "Desktop", 49_152), (Model, "Server", 49_152) });
+        var fleet = DesktopThenServer(recommendations: store);
+
+        var within = await fleet.Sut.PreviewAsync(Model, null, 40_000, null);
+        Assert.Equal("Desktop", within!.SelectedTarget);
+        var candidate = within.Candidates.First(c => c.Target == "Desktop");
+        Assert.True(candidate.Eligible);
+        Assert.Equal(49_152, candidate.ContextCeiling);
+        Assert.Equal(40_000, within.AppliedNumCtx); // min(intent, clamped ceiling)
+        Assert.Contains("context ceiling 49152 covers intent 40000", within.Reason);
+
+        var above = await fleet.Sut.PreviewAsync(Model, null, 60_000, null);
+        Assert.Null(above!.SelectedTarget);
+        Assert.All(above.Candidates, c =>
+        {
+            Assert.False(c.Eligible);
+            Assert.Equal("context ceiling 49152 below intent 60000", c.SkipReason);
+            Assert.Equal(49_152, c.ContextCeiling);
+        });
+    }
+
+    [Fact]
+    public async Task PreloadAsync_RecommendationCeiling_MoeNeverQualifiesAboveCeiling()
+    {
+        // AC3 (regression guard): the MoE extensible capacity (native 1,048,576) is far above
+        // the 131,072 benchmark ceiling — without the clamp this node would qualify for an
+        // explicit intent of 200,000 and inject options.num_ctx above the verified ceiling.
+        const string MoeModel = "qwen4:35b-a3b";
+        var store = ActiveStore(ceilings: (MoeModel, "Server", 131_072));
+        var fleet = CreateFleet(
+            [Target("Server", ServerUrl, 98_304)],
+            new Dictionary<string, (JsonArray, IReadOnlyDictionary<string, JsonObject>)>
+            {
+                [ServerUrl] = (TagsBody((MoeModel, 20_000_000_000L)),
+                    new Dictionary<string, JsonObject> { [MoeModel] = MoeShow(35_000_000_000L, 262_144, 1_048_576) })
+            },
+            recommendations: store);
+
+        var result = await fleet.Sut.PreviewAsync(MoeModel, null, 200_000, null);
+
+        Assert.Null(result!.SelectedTarget);
+        var candidate = Assert.Single(result.Candidates);
+        Assert.False(candidate.Eligible);
+        Assert.Equal(131_072, candidate.ContextCeiling);
+        Assert.Equal("context ceiling 131072 below intent 200000", candidate.SkipReason);
+    }
+
+    [Fact]
+    public async Task PreloadAsync_RecommendationCeiling_AboveCapacity_FailOpen()
+    {
+        // AC3 (lower-only pin): a ceiling ABOVE the capability capacity never raises it —
+        // the candidate keeps the capability-derived 131,072.
+        var store = ActiveStore(ceilings: new[] { (Model, "Desktop", 262_144), (Model, "Server", 262_144) });
+        var fleet = DesktopThenServer(recommendations: store);
+
+        var result = await fleet.Sut.PreviewAsync(Model, null, 8192, null);
+
+        Assert.Equal("Desktop", result!.SelectedTarget);
+        Assert.All(result.Candidates, c => Assert.Equal(131_072, c.ContextCeiling));
     }
 }

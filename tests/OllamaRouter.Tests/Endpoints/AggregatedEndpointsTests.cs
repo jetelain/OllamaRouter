@@ -15,6 +15,7 @@ using OllamaRouter.Options;
 using OllamaRouter.Tests.Services;
 using OllamaRouter.Services.Monitoring;
 using OllamaRouter.Services.Catalog;
+using OllamaRouter.Services.Recommendations;
 using OllamaRouter.Services.Routing;
 
 namespace OllamaRouter.Tests.Endpoints;
@@ -33,7 +34,11 @@ public class AggregatedEndpointsTests
     public const string ProviderAuthority = "127.0.0.1:21438";
 
     private static async Task<(WebApplication App, HttpClient Client, FakeOllamaHttpHandler Handler, Mock<ITargetLivenessService> Liveness)>
-        CreateTestAppAsync(int? perTargetTimeoutMs = null, Dictionary<string, ModelThresholds>? models = null, IList<OllamaTargetOptions>? targets = null)
+        CreateTestAppAsync(
+        int? perTargetTimeoutMs = null,
+        Dictionary<string, ModelThresholds>? models = null,
+        IList<OllamaTargetOptions>? targets = null,
+        Action<IServiceCollection>? extraServices = null)
     {
         var builder = WebApplication.CreateBuilder();
         builder.WebHost.UseUrls("http://127.0.0.1:0");
@@ -98,6 +103,7 @@ public class AggregatedEndpointsTests
         builder.Services.AddSingleton(availability.Object);
         builder.Services.AddSingleton<IOptionsMonitor<OllamaRouterOptions>>(new TestOptionsMonitor<OllamaRouterOptions>(options));
         builder.Services.AddSingleton<IFleetAggregationService, FleetAggregationService>();
+        extraServices?.Invoke(builder.Services);
 
         var app = builder.Build();
         app.MapOllamaRouterEndpoints();
@@ -464,6 +470,96 @@ public class AggregatedEndpointsTests
             Assert.Single(modelsArray);
             Assert.Equal("Desktop", modelsArray[0]!["router_target"]?.GetValue<string>());
             Assert.Equal(0, handler.TotalCalls(ProviderAuthority));
+        }
+        finally
+        {
+            await app.StopAsync();
+            await app.DisposeAsync();
+        }
+    }
+
+    // --- Task #215: virtual role alias translation on POST /api/show --------------------------
+
+    /// <summary>A fail-soft recommendation store carrying one virtual role → native model mapping.</summary>
+    private static IRecommendationStore RoleStore(string role, string nativeModel)
+    {
+        var store = new RecommendationStore(Path.Combine(Path.GetTempPath(), $"unused-{Guid.NewGuid():N}.json"));
+        store.Activate(new FleetRecommendations(
+            DateTimeOffset.UtcNow,
+            new Dictionary<string, RoleRecommendation>(StringComparer.OrdinalIgnoreCase)
+            {
+                [role] = new RoleRecommendation(role, nativeModel, 131_072, "test role", [])
+            },
+            new Dictionary<string, ModelNodeProfile>(StringComparer.OrdinalIgnoreCase)));
+        return store;
+    }
+
+    [Fact]
+    public async Task PostApiShow_RoleAlias_TranslatesToNativeModel_Returns200()
+    {
+        // AC2 (wire half): with an active recommendation matrix the virtual role alias
+        // translates to the native model BEFORE hoster resolution — the daemon answers for
+        // the native name, so the endpoint returns 200 instead of 502.
+        var store = RoleStore("senior_developer", "llama3:8b");
+        var (app, client, handler, _) = await CreateTestAppAsync(extraServices: services => services.AddSingleton(store));
+        try
+        {
+            handler.ForAuthority(DesktopAuthority, new FakeOllamaHttpHandler.TargetBehavior
+            {
+                Responses =
+                {
+                    ["GET /api/tags"] = TagsBody("llama3:8b"),
+                    ["POST /api/show"] = """{"model":"llama3:8b","details":{"family":"llama"}}"""
+                }
+            });
+            handler.ForAuthority(ServerAuthority, new FakeOllamaHttpHandler.TargetBehavior
+            {
+                Responses = { ["GET /api/tags"] = TagsBody("qwen3") }
+            });
+            handler.ForAuthority(LaptopAuthority, new FakeOllamaHttpHandler.TargetBehavior
+            {
+                Responses = { ["GET /api/tags"] = TagsBody("gemma3") }
+            });
+
+            var response = await client.PostAsJsonAsync("/api/show", new { model = "senior_developer" });
+
+            Assert.Equal(HttpStatusCode.OK, response.StatusCode);
+            var show = JsonNode.Parse(await response.Content.ReadAsStringAsync())!.AsObject();
+            Assert.Equal("llama3:8b", show["model"]?.GetValue<string>());
+        }
+        finally
+        {
+            await app.StopAsync();
+            await app.DisposeAsync();
+        }
+    }
+
+    [Fact]
+    public async Task PostApiShow_RoleAlias_NoStore_StillReturns502()
+    {
+        // Permissive pin (matrix-less deployment): without a registered store the alias is NOT
+        // translated — no hoster declares it, the primary-target fallback fetch misses
+        // (unscripted POST /api/show → 404 → null show) and the unchanged 502 shape is
+        // returned (mirrors the #62 "definitely-not-hosted" assertion shape in this suite).
+        var (app, client, handler, _) = await CreateTestAppAsync();
+        try
+        {
+            handler.ForAuthority(DesktopAuthority, new FakeOllamaHttpHandler.TargetBehavior
+            {
+                Responses = { ["GET /api/tags"] = TagsBody("llama3:8b") }
+            });
+            handler.ForAuthority(ServerAuthority, new FakeOllamaHttpHandler.TargetBehavior
+            {
+                Responses = { ["GET /api/tags"] = TagsBody("qwen3") }
+            });
+            handler.ForAuthority(LaptopAuthority, new FakeOllamaHttpHandler.TargetBehavior
+            {
+                Responses = { ["GET /api/tags"] = TagsBody("gemma3") }
+            });
+
+            var response = await client.PostAsJsonAsync("/api/show", new { model = "senior_developer" });
+
+            Assert.Equal(HttpStatusCode.BadGateway, response.StatusCode);
         }
         finally
         {

@@ -1,9 +1,11 @@
 using System.Text.Json.Nodes;
+using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Options;
 using OllamaRouter.Options;
 using OllamaRouter.Parsing;
 using OllamaRouter.ReverseProxy;
 using OllamaRouter.Services.Catalog;
+using OllamaRouter.Services.Recommendations;
 using OllamaRouter.Services.Routing;
 
 namespace OllamaRouter.Endpoints;
@@ -73,6 +75,17 @@ public static class OllamaEndpointsExtensions
                     ["error"] = "The model name is missing from the request."
                 };
                 return Results.Content(errorBody.ToJsonString(), "application/json", statusCode: StatusCodes.Status400BadRequest);
+            }
+
+            // Translate virtual role aliases (basic, agentic_chat, …) to the active
+            // recommended native model — mirrors the completion-path hook in
+            // OllamaRoutingMiddleware. Permissive: no store / unknown role / empty
+            // Model → the literal name flows onward unchanged.
+            var recommendations = context.RequestServices.GetService<IRecommendationStore>();
+            if (recommendations is not null &&
+                recommendations.GetRole(modelName) is { Model: { Length: > 0 } roleModel })
+            {
+                modelName = roleModel;
             }
 
             RoutingTarget? pinned = null;

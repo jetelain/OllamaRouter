@@ -18,6 +18,7 @@ using OllamaRouter.Services.Hardware;
 using OllamaRouter.Services.Catalog;
 using OllamaRouter.Services.Monitoring;
 using OllamaRouter.Services.Preload;
+using OllamaRouter.Services.Recommendations;
 using OllamaRouter.Services.Routing;
 
 namespace OllamaRouter.Tests.Endpoints;
@@ -88,7 +89,8 @@ public class RouterModelPreloadTests
     private static async Task<Harness> CreateTestAppAsync(
         OllamaRouterOptions options,
         Dictionary<string, (JsonArray Tags, IReadOnlyDictionary<string, JsonObject> Shows)> catalogs,
-        bool scriptLoad = true)
+        bool scriptLoad = true,
+        IRecommendationStore? recommendations = null)
     {
         var builder = WebApplication.CreateBuilder();
         builder.WebHost.UseUrls("http://127.0.0.1:0");
@@ -150,7 +152,13 @@ public class RouterModelPreloadTests
             sp.GetService<ITargetAvailabilityService>(),
             sp.GetService<ITargetExecutionTracker>(),
             sp.GetService<IFleetHardwareService>(),
-            sp.GetRequiredService<ILogger<ModelPreloadService>>()));
+            sp.GetRequiredService<ILogger<ModelPreloadService>>(),
+            sp.GetService<IRecommendationStore>()));
+
+        if (recommendations is not null)
+        {
+            builder.Services.AddSingleton(recommendations);
+        }
 
         var app = builder.Build();
         app.MapOllamaRouterApiEndpoints();
@@ -436,5 +444,42 @@ public class RouterModelPreloadTests
         Assert.Equal(HttpStatusCode.OK, response.StatusCode);
         var body = ReadJson(response).AsObject()!;
         Assert.Null(body["loadAccepted"]);
+    }
+
+    // ------------------------------------------------------------------
+    //  Task #215: virtual role alias resolution on the preload endpoint
+    // ------------------------------------------------------------------
+
+    [Fact]
+    public async Task PostPreload_RoleAlias_ResolvesToNativeModel_200()
+    {
+        // AC2 (wire half): the virtual role alias translates to the active recommended native
+        // model before fleet-catalog resolution — the preload endpoint passes the raw route
+        // model name to the service, so the service-level translation covers both POST and
+        // GET preview with no endpoint change.
+        var store = ActiveRoleStore("senior_developer", Model);
+        await using var harness = await CreateTestAppAsync(TwoTargetOptions(), BothTargetsHost(), recommendations: store);
+
+        var response = await harness.Client.PostAsync("/api/router/models/senior_developer/preload", content: null);
+
+        Assert.Equal(HttpStatusCode.OK, response.StatusCode);
+        var body = ReadJson(response).AsObject()!;
+        Assert.Equal(Model, body["model"]!.GetValue<string>()); // reports the native model
+        Assert.NotNull(body["selectedTarget"]);
+        Assert.True((bool)body["loadAccepted"]!);
+    }
+
+    /// <summary>Task #215: a fail-soft store carrying one virtual role → native model mapping.</summary>
+    private static IRecommendationStore ActiveRoleStore(string role, string model)
+    {
+        var store = new RecommendationStore(Path.Combine(Path.GetTempPath(), $"unused-{Guid.NewGuid():N}.json"));
+        store.Activate(new FleetRecommendations(
+            DateTimeOffset.UtcNow,
+            new Dictionary<string, RoleRecommendation>(StringComparer.OrdinalIgnoreCase)
+            {
+                [role] = new RoleRecommendation(role, model, 131_072, "test role", [])
+            },
+            new Dictionary<string, ModelNodeProfile>(StringComparer.OrdinalIgnoreCase)));
+        return store;
     }
 }

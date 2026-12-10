@@ -274,6 +274,20 @@ public sealed class ModelPreloadService : IModelPreloadService
         string? pinnedTarget,
         CancellationToken cancellationToken)
     {
+        // Virtual role aliases (basic, agentic_chat, …) → the active recommended native model,
+        // mirroring the completion-path hook in OllamaRoutingMiddleware. Permissive: no store /
+        // unknown role / empty Model → the literal name flows onward (a literal model keeps
+        // working when no recommendation matrix is active). Translation precedes ALL downstream
+        // resolution, so the preload endpoint and preview inherit it without endpoint changes.
+        if (_recommendations is not null &&
+            _recommendations.GetRole(modelName) is { Model: { Length: > 0 } roleModel })
+        {
+            _logger.LogInformation(
+                "Virtual role {Role} translated to native model {Model} (role recommendation matrix active).",
+                modelName, roleModel);
+            modelName = roleModel;
+        }
+
         var effectiveTargets = _options.CurrentValue.GetEffectiveTargets();
 
         // ---- 1. Model name resolution (the exact /api/router/models/{name} rules): the fleet
@@ -419,6 +433,19 @@ public sealed class ModelPreloadService : IModelPreloadService
                 ? ModelCapabilityEngine.GetMoeExtensibleCapacity(capability, thresholds?.MaxContextTokens)
                 : capability.CMax;
             entry.NodeModelfileNumCtx = merged.ModelfileNumCtx;
+
+            // Lower-only recommendation-ceiling clamp (mirrors
+            // RoutingDecisionService.EffectiveContextCapacityForFit): a benchmark-verified
+            // per-node ceiling may only LOWER the capability capacity — no store / inactive
+            // pair / ceiling ≥ capacity → behavior unchanged. The FULL resolved native fleet
+            // name is passed (the task #211 FindModel priority chain handles matching).
+            if (_recommendations is not null &&
+                _recommendations.TryGetNodeContextCeiling(entry.Target.Name!, resolved, out var recommendationCeiling) &&
+                recommendationCeiling > 0 && recommendationCeiling < entry.ContextCeiling)
+            {
+                entry.ContextCeiling = recommendationCeiling;
+            }
+
             var summaryCapacity = ModelCapabilityEngine.GetRecommendedContextCapacity(capability, thresholds?.MaxContextTokens);
             recommended = recommended is { } current ? Math.Max(current, summaryCapacity) : summaryCapacity;
         }
@@ -495,9 +522,10 @@ public sealed class ModelPreloadService : IModelPreloadService
 
     /// <summary>
     /// The shared routability predicate, null-guarded: <see cref="TargetRoutability.IsRoutable"/>
-    /// dereferences BOTH service parameters, so when exactly one is unregistered the target is
-    /// skipped (the helper cannot be called safely); when BOTH are absent (minimal host) the
-    /// check degrades to the fail-open catalog-fallback posture (enabled + non-blank URL).
+    /// dereferences <c>liveness</c> (availability is null-tolerant inside the helper), so when
+    /// exactly one is unregistered the target is skipped (the helper cannot be called safely);
+    /// when BOTH are absent (minimal host) the check degrades to the fail-open catalog-fallback
+    /// posture (enabled + non-blank URL).
     /// </summary>
     private (bool Routable, string? SkipReason) IsRoutableForPreload(OllamaTargetOptions target)
     {

@@ -25,11 +25,13 @@ internal static class TargetRoutability
 
     /// <summary>
     /// Returns true when the given fleet target is currently routable per the shared
-    /// predicate (enabled, non-blank URL, <c>IsOnline || (withinGrace &amp;&amp; Unknown)</c>).
+    /// predicate. Gate order (cheapest first): config enabled → non-blank URL →
+    /// admin-enabled (<paramref name="availability"/>, skipped when null) →
+    /// <c>IsOnline || (withinGrace &amp;&amp; Unknown)</c>.
     /// </summary>
     internal static bool IsRoutable(
         OllamaTargetOptions target,
-        ITargetAvailabilityService availability,
+        ITargetAvailabilityService? availability,
         ITargetLivenessService liveness)
     {
         if (!target.Enabled || string.IsNullOrWhiteSpace(target.Url))
@@ -38,6 +40,11 @@ internal static class TargetRoutability
         }
 
         var routingTarget = new RoutingTarget(target.Name!);
+        if (availability is not null && !availability.IsEnabled(routingTarget))
+        {
+            return false;
+        }
+
         if (liveness.IsOnline(routingTarget))
         {
             return true;
