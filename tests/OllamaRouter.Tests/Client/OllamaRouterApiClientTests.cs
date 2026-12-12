@@ -1662,6 +1662,13 @@ public sealed class OllamaRouterApiClientTests : IDisposable
         Assert.Null(candidate.EstimatedWeightsMB);
     }
 
+    [Fact]
+    public void DefaultTimeout_ExceedsServerDefaultPreloadLoadTimeout()
+    {
+        Assert.True(OllamaRouterApiClient.DefaultTimeout > TimeSpan.FromSeconds(OllamaRouterOptions.DefaultPreloadLoadTimeoutSeconds));
+        Assert.Equal(TimeSpan.FromSeconds(150), OllamaRouterApiClient.DefaultTimeout);
+    }
+
     // ------------------------------------------------------------------ fake handler
 
     private sealed record CapturedRequest(

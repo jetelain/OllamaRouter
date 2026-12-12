@@ -2,8 +2,10 @@ using System.Collections.Concurrent;
 using System.Text.Json;
 using Microsoft.Extensions.Hosting;
 using Microsoft.Extensions.Logging.Abstractions;
+using OllamaRouter.Options;
 using OllamaRouter.Services.Monitoring;
 using OllamaRouter.Services.Routing;
+using OllamaRouter.Tests.TestHelpers;
 
 namespace OllamaRouter.Tests.Services.Monitoring;
 
@@ -695,6 +697,207 @@ public class ActivityStatisticsServiceTests : IDisposable
         Assert.Equal(new ActivityStatisticsTotals(600, 6_000, 1_200, 0, 600), local["model-a"]);
         Assert.Equal(new ActivityStatisticsTotals(600, 6_000, 1_200, 0, 600), local["model-b"]);
         Assert.Equal(new ActivityStatisticsTotals(1_200, 12_000, 2_400, 0, 1_200), snapshot.Last7Days[RoutingTarget.Local]);
+    }
+
+    [Fact]
+    public void Add_LoadedTodayBucketMissingNewlyConfiguredTarget_DoesNotThrowAndRecordsCounters()
+    {
+        var today = DateTime.Now.Date.ToString("o");
+        File.WriteAllText(statsFilePath,
+            "[{ \"Date\": \"" + today + "\", \"Statistics\": { \"Local\": { \"TotalRequests\": 1, \"TotalInputTokens\": 100, \"TotalOutputTokens\": 10 }, \"Cloud\": { \"TotalRequests\": 0 } } }]");
+
+        var fleet = new[] { RoutingTarget.Local, new RoutingTarget("AIServer1"), new RoutingTarget("AIServer2"), RoutingTarget.Cloud };
+        var sut = CreateSut(fleet);
+
+        var aiServer2 = new RoutingTarget("AIServer2");
+        sut.Add(EntryModel(aiServer2, "Qwen4-35B-A3B:latest", 200, 40, elapsedMs: 500));
+        sut.Add(EntryModel(aiServer2, "Qwen4-35B-A3B:latest", 50, null, elapsedMs: 250));
+        sut.Save();
+        WaitForPendingSaves();
+
+        var snapshot = sut.GetSnapshot();
+        Assert.Equal(1, snapshot.Today[aiServer2].Requests);
+        Assert.Equal(200, snapshot.Today[aiServer2].InputTokens);
+        Assert.Equal(40, snapshot.Today[aiServer2].OutputTokens);
+        Assert.Equal(750, snapshot.Today[aiServer2].ElapsedMilliseconds);
+        Assert.Equal(2, snapshot.TodayTotal.Requests);
+
+        var reloaded = CreateSut(fleet);
+        var reloadedSnapshot = reloaded.GetSnapshot();
+        Assert.Equal(1, reloadedSnapshot.Today[aiServer2].Requests);
+        Assert.Equal(200, reloadedSnapshot.Today[aiServer2].InputTokens);
+        Assert.Equal(750, reloadedSnapshot.Today[aiServer2].ElapsedMilliseconds);
+    }
+
+    [Fact]
+    public void Add_TargetAddedDynamicallyViaOptionsMonitor_RecordedAndVisibleInSnapshot()
+    {
+        var monitor = new TestOptionsMonitor<OllamaRouterOptions>(new OllamaRouterOptions
+        {
+            Targets =
+            [
+                new OllamaTargetOptions { Name = "Local", Url = "http://localhost:11434" }
+            ]
+        });
+
+        var sut = new ActivityStatisticsService(statsFilePath, monitor, lifetime, NullLogger<ActivityStatisticsService>.Instance);
+
+        // Create today's bucket with only Local + Cloud.
+        sut.Add(Entry(RoutingTarget.Local, 100, 20, elapsedMs: 100));
+
+        // Dynamically add AIServer1 and AIServer2 without restarting.
+        monitor.SetValue(new OllamaRouterOptions
+        {
+            Targets =
+            [
+                new OllamaTargetOptions { Name = "Local", Url = "http://localhost:11434" },
+                new OllamaTargetOptions { Name = "AIServer1", Url = "http://aiserver1:11434" },
+                new OllamaTargetOptions { Name = "AIServer2", Url = "http://aiserver2:11434" }
+            ]
+        });
+
+        var aiServer1 = new RoutingTarget("AIServer1");
+        var aiServer2 = new RoutingTarget("AIServer2");
+        sut.Add(EntryModel(aiServer2, "Qwen4-35B-A3B:latest", 25628, 300, elapsedMs: 2100));
+        WaitForPendingSaves();
+
+        var snapshot = sut.GetSnapshot();
+        Assert.True(snapshot.Today.ContainsKey(aiServer1));
+        Assert.Equal(0, snapshot.Today[aiServer1].Requests);
+        Assert.Equal(1, snapshot.Today[aiServer2].Requests);
+        Assert.Equal(25628, snapshot.Today[aiServer2].InputTokens);
+        Assert.Equal(300, snapshot.Today[aiServer2].OutputTokens);
+        Assert.Equal(2, snapshot.TodayTotal.Requests);
+        Assert.Equal(2, snapshot.Last7DaysTotal.Requests);
+    }
+
+    [Fact]
+    public void Add_ConcurrentNewTargets_NoThrowAndExactCounts()
+    {
+        var sut = CreateSut([RoutingTarget.Local, RoutingTarget.Cloud]);
+        sut.Add(Entry(RoutingTarget.Local, 10, 5, elapsedMs: 10));
+        sut.Save();
+        WaitForPendingSaves();
+
+        var errors = new ConcurrentBag<Exception>();
+        var targetA = new RoutingTarget("AIServer1");
+        var targetB = new RoutingTarget("AIServer2");
+        var monitor = new TestOptionsMonitor<OllamaRouterOptions>(new OllamaRouterOptions
+        {
+            Targets =
+            [
+                new OllamaTargetOptions { Name = "Local", Url = "http://localhost:11434" },
+                new OllamaTargetOptions { Name = "AIServer1", Url = "http://aiserver1:11434" },
+                new OllamaTargetOptions { Name = "AIServer2", Url = "http://aiserver2:11434" }
+            ]
+        });
+
+        var liveSut = new ActivityStatisticsService(statsFilePath, monitor, lifetime, NullLogger<ActivityStatisticsService>.Instance);
+        // Trigger Load() while AIServer1/AIServer2 are absent from today's persisted bucket (only Local + Cloud exist).
+        var preSnapshot = liveSut.GetSnapshot();
+        Assert.Equal(1, preSnapshot.Today[RoutingTarget.Local].Requests);
+
+        var workers = new List<Thread>();
+        for (var t = 0; t < 8; t++)
+        {
+            var target = t % 2 == 0 ? targetA : targetB;
+            workers.Add(new Thread(() =>
+            {
+                try
+                {
+                    for (var i = 0; i < 100; i++)
+                    {
+                        liveSut.Add(EntryModel(target, "model-x", 10, 2, elapsedMs: 5));
+                    }
+                }
+                catch (Exception ex)
+                {
+                    errors.Add(ex);
+                }
+            }));
+        }
+
+        var reader = new Thread(() =>
+        {
+            try
+            {
+                for (var i = 0; i < 200; i++)
+                {
+                    liveSut.GetSnapshot();
+                    Thread.SpinWait(50);
+                }
+            }
+            catch (Exception ex)
+            {
+                errors.Add(ex);
+            }
+        });
+
+        reader.Start();
+        foreach (var worker in workers)
+        {
+            worker.Start();
+        }
+        foreach (var worker in workers)
+        {
+            worker.Join();
+        }
+        reader.Join();
+        WaitForPendingSaves();
+
+        Assert.Empty(errors);
+        var snapshot = liveSut.GetSnapshot();
+        Assert.Equal(1, snapshot.Today[RoutingTarget.Local].Requests);
+        Assert.Equal(400, snapshot.Today[targetA].Requests);
+        Assert.Equal(400, snapshot.Today[targetB].Requests);
+        Assert.Equal(801, snapshot.TodayTotal.Requests);
+        Assert.Equal(400, snapshot.TodayByModel![targetA]["model-x"].Requests);
+        Assert.Equal(400, snapshot.TodayByModel![targetB]["model-x"].Requests);
+    }
+
+    [Fact]
+    public void Save_BeforeLoad_DoesNotOverwritePersistedStatistics()
+    {
+        var first = CreateSut();
+        first.Add(Entry(RoutingTarget.Local, 120, 30, elapsedMs: 250));
+        first.Save();
+        WaitForPendingSaves();
+
+        var secondLifetime = new FakeHostApplicationLifetime();
+        var second = new ActivityStatisticsService(statsFilePath, LegacyTargets(), secondLifetime, NullLogger<ActivityStatisticsService>.Instance);
+        // Save() and ApplicationStopped before any Add/GetSnapshot (before Load() runs).
+        second.Save();
+        secondLifetime.StopApplication();
+        WaitForPendingSaves();
+
+        var third = new ActivityStatisticsService(statsFilePath, LegacyTargets(), new FakeHostApplicationLifetime(), NullLogger<ActivityStatisticsService>.Instance);
+        var snapshot = third.GetSnapshot();
+        Assert.Equal(1, snapshot.Today[RoutingTarget.Local].Requests);
+        Assert.Equal(120, snapshot.Today[RoutingTarget.Local].InputTokens);
+        Assert.Equal(30, snapshot.Today[RoutingTarget.Local].OutputTokens);
+        Assert.Equal(250, snapshot.Today[RoutingTarget.Local].ElapsedMilliseconds);
+    }
+
+    [Fact]
+    public void Add_BlankTarget_IsIgnoredAndNotPersisted()
+    {
+        var sut = CreateSut([RoutingTarget.Local, RoutingTarget.Cloud]);
+
+        sut.Add(Entry(default, 100, 20, elapsedMs: 50));
+        sut.Add(Entry(new RoutingTarget("   "), 100, 20, elapsedMs: 50));
+        sut.Add(Entry(RoutingTarget.Local, 40, 10, elapsedMs: 25));
+        sut.Save();
+        WaitForPendingSaves();
+
+        var snapshot = sut.GetSnapshot();
+        Assert.Equal(1, snapshot.TodayTotal.Requests);
+        Assert.Equal(25, snapshot.TodayTotal.ElapsedMilliseconds);
+        Assert.DoesNotContain(snapshot.Today.Keys, k => string.IsNullOrWhiteSpace(k.Value));
+        Assert.DoesNotContain(snapshot.TodayByModel!.Keys, k => string.IsNullOrWhiteSpace(k.Value));
+
+        var persisted = File.ReadAllText(statsFilePath);
+        Assert.DoesNotContain("\"\":", persisted);
+        Assert.DoesNotContain("\"   \":", persisted);
     }
 
     // Gives fire-and-forget saves (Task.Run) time to finish so the stats file is stable to read.

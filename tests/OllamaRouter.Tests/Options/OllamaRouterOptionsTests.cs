@@ -523,12 +523,12 @@ public class OllamaRouterOptionsTests
     // ------------------------------------------------------------------
 
     [Fact]
-    public void PreloadLoadTimeoutSeconds_DefaultsTo20()
+    public void PreloadLoadTimeoutSeconds_DefaultsTo120()
     {
         var options = new OllamaRouterOptions();
 
-        Assert.Equal(20, options.PreloadLoadTimeoutSeconds);
-        Assert.Equal(20, OllamaRouterOptions.DefaultPreloadLoadTimeoutSeconds);
+        Assert.Equal(120, options.PreloadLoadTimeoutSeconds);
+        Assert.Equal(120, OllamaRouterOptions.DefaultPreloadLoadTimeoutSeconds);
     }
 
     [Fact]
@@ -536,15 +536,15 @@ public class OllamaRouterOptionsTests
     {
         var zero = new OllamaRouterOptions { PreloadLoadTimeoutSeconds = 0 };
         zero.Normalize();
-        Assert.Equal(20, zero.PreloadLoadTimeoutSeconds);
+        Assert.Equal(120, zero.PreloadLoadTimeoutSeconds);
 
         var negative = new OllamaRouterOptions { PreloadLoadTimeoutSeconds = -5 };
         negative.Normalize();
-        Assert.Equal(20, negative.PreloadLoadTimeoutSeconds);
+        Assert.Equal(120, negative.PreloadLoadTimeoutSeconds);
 
-        var raised = new OllamaRouterOptions { PreloadLoadTimeoutSeconds = 60 };
+        var raised = new OllamaRouterOptions { PreloadLoadTimeoutSeconds = 180 };
         raised.Normalize();
-        Assert.Equal(60, raised.PreloadLoadTimeoutSeconds); // AC5: raising it takes effect without code changes
+        Assert.Equal(180, raised.PreloadLoadTimeoutSeconds); // AC5: raising it takes effect without code changes
     }
 
     [Fact]
@@ -590,7 +590,7 @@ public class OllamaRouterOptionsTests
         using var provider = services.BuildServiceProvider();
         var value = provider.GetRequiredService<Microsoft.Extensions.Options.IOptionsMonitor<OllamaRouterOptions>>().CurrentValue;
 
-        Assert.Equal(20, value.PreloadLoadTimeoutSeconds); // normalizer clamp on bind
+        Assert.Equal(120, value.PreloadLoadTimeoutSeconds); // normalizer clamp on bind
     }
 
     // ------------------------------------------------------------------
@@ -955,6 +955,37 @@ public class OllamaRouterOptionsTests
         {
             try { Directory.Delete(configDir, recursive: true); } catch (IOException) { } catch (UnauthorizedAccessException) { }
         }
+    }
+
+    [Fact]
+    public void BuildFleetTargets_DeduplicatesCaseInsensitively_WorksWithNullLogger_AndEnsuresCloudOnce()
+    {
+        var withCloudOptions = new OllamaRouterOptions
+        {
+            Targets =
+            [
+                new OllamaTargetOptions { Name = "Local", Url = "http://localhost:11434" },
+                new OllamaTargetOptions { Name = "local", Url = "http://localhost:11435" },
+                new OllamaTargetOptions { Name = "AIServer1", Url = "http://aiserver1:11434" },
+                new OllamaTargetOptions { Name = "Invalid", Url = " " },
+                new OllamaTargetOptions { Name = "cloud", Url = "http://cloud-relay:11434" }
+            ]
+        };
+
+        var withCloudResult = OllamaRouter.Extensions.OllamaRouterServiceCollectionExtensions.BuildFleetTargets(withCloudOptions);
+        Assert.Equal(["Local", "AIServer1", "cloud"], withCloudResult.Select(t => t.Value).ToList());
+
+        var withoutCloudOptions = new OllamaRouterOptions
+        {
+            Targets =
+            [
+                new OllamaTargetOptions { Name = "Local", Url = "http://localhost:11434" },
+                new OllamaTargetOptions { Name = "AIServer1", Url = "http://aiserver1:11434" }
+            ]
+        };
+
+        var withoutCloudResult = OllamaRouter.Extensions.OllamaRouterServiceCollectionExtensions.BuildFleetTargets(withoutCloudOptions);
+        Assert.Equal(["Local", "AIServer1", "Cloud"], withoutCloudResult.Select(t => t.Value).ToList());
     }
 
     private sealed class CapturingLogger : ILogger

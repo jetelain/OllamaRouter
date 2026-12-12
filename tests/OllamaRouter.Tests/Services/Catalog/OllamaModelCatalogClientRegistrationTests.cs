@@ -12,7 +12,7 @@ namespace OllamaRouter.Tests.Services.Catalog;
 /// <summary>
 /// DI registration assertions for the task #75 preload load client split: the dedicated
 /// "PreloadLoad" named client carries the configured <see cref="OllamaRouterOptions.PreloadLoadTimeoutSeconds"/>
-/// (default 20 s, read LIVE from the IOptionsMonitor at registration-delegate time), while the
+/// (default 120 s, read LIVE from the IOptionsMonitor at registration-delegate time), while the
 /// typed <see cref="IOllamaModelCatalogClient"/> catalog client keeps its untouched 4 s bound —
 /// so non-load catalog calls (tags/show/ps, catalog seeding) never slow down on a stalled peer.
 /// </summary>
@@ -36,7 +36,7 @@ public class OllamaModelCatalogClientRegistrationTests
     }
 
     [Fact]
-    public void OptionsOverload_DefaultOptions_PreloadClientIsTwentySeconds()
+    public void OptionsOverload_DefaultOptions_PreloadClientIsOneHundredTwentySeconds()
     {
         var services = new ServiceCollection();
 
@@ -45,15 +45,15 @@ public class OllamaModelCatalogClientRegistrationTests
         using var provider = services.BuildServiceProvider();
         var preloadClient = provider.GetRequiredService<IHttpClientFactory>().CreateClient(OllamaModelCatalogClient.PreloadLoadClientName);
 
-        Assert.Equal(TimeSpan.FromSeconds(20), preloadClient.Timeout);
+        Assert.Equal(TimeSpan.FromSeconds(120), preloadClient.Timeout);
     }
 
     [Fact]
-    public void OptionsOverload_NonPositivePreloadLoadTimeout_DefensiveFallbackToTwentySeconds()
+    public void OptionsOverload_NonPositivePreloadLoadTimeout_DefensiveFallbackToOneHundredTwentySeconds()
     {
         // The options overload does not run Normalize() (production normalizes on config bind
         // via OllamaRouterOptionsNormalizer): the registration delegate's defensive > 0 guard
-        // must still yield the 20 s default for a non-positive option value.
+        // must still yield the 120 s default for a non-positive option value.
         var services = new ServiceCollection();
 
         OllamaRouterServiceCollectionExtensions.AddOllamaRouter(
@@ -62,7 +62,7 @@ public class OllamaModelCatalogClientRegistrationTests
         using var provider = services.BuildServiceProvider();
         var preloadClient = provider.GetRequiredService<IHttpClientFactory>().CreateClient(OllamaModelCatalogClient.PreloadLoadClientName);
 
-        Assert.Equal(TimeSpan.FromSeconds(20), preloadClient.Timeout);
+        Assert.Equal(TimeSpan.FromSeconds(120), preloadClient.Timeout);
     }
 
     [Fact]

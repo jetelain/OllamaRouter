@@ -1,5 +1,7 @@
 using Microsoft.Extensions.Logging.Abstractions;
+using OllamaRouter.Options;
 using OllamaRouter.Services.Routing;
+using OllamaRouter.Tests.TestHelpers;
 
 namespace OllamaRouter.Tests.Services.Routing;
 
@@ -180,5 +182,170 @@ public class TargetAvailabilityServiceTests : IDisposable
         Assert.False(snapshot.Flags[RoutingTarget.Local]);
         Assert.False(snapshot.Flags[RoutingTarget.Remote]);
         Assert.True(snapshot.Flags[RoutingTarget.Cloud]);
+    }
+
+    [Fact]
+    public void DynamicTargetAddedViaOptionsMonitor_DefaultsEnabledAndCanBeToggledAndPersisted()
+    {
+        var monitor = new TestOptionsMonitor<OllamaRouterOptions>(new OllamaRouterOptions
+        {
+            Targets =
+            [
+                new OllamaTargetOptions { Name = "Local", Url = "http://localhost:11434" }
+            ]
+        });
+
+        var sut = new TargetAvailabilityService(stateFilePath, monitor, NullLogger<TargetAvailabilityService>.Instance);
+
+        monitor.SetValue(new OllamaRouterOptions
+        {
+            Targets =
+            [
+                new OllamaTargetOptions { Name = "Local", Url = "http://localhost:11434" },
+                new OllamaTargetOptions { Name = "AIServer1", Url = "http://aiserver1:11434" },
+                new OllamaTargetOptions { Name = "AIServer2", Url = "http://aiserver2:11434" }
+            ]
+        });
+
+        var aiServer1 = new RoutingTarget("AIServer1");
+        var aiServer2 = new RoutingTarget("AIServer2");
+
+        Assert.True(sut.IsEnabled(aiServer1));
+        Assert.True(sut.IsEnabled(aiServer2));
+
+        var snapshot = sut.GetSnapshot();
+        Assert.True(snapshot.Flags[aiServer1]);
+        Assert.True(snapshot.Flags[aiServer2]);
+
+        sut.Update(Flags(("AIServer2", false)));
+
+        Assert.False(sut.IsEnabled(aiServer2));
+        Assert.True(sut.IsEnabled(aiServer1));
+        Assert.False(sut.GetSnapshot().Flags[aiServer2]);
+
+        var persisted = File.ReadAllText(stateFilePath);
+        Assert.Contains("\"AIServer2\": false", persisted);
+        Assert.Contains("\"AIServer1\": true", persisted);
+    }
+
+    [Fact]
+    public void DynamicTargetAddedViaOptionsMonitor_RestoresStartupPersistedDisabledFlag()
+    {
+        File.WriteAllText(stateFilePath, """{ "Local": true, "AIServer2": false, "Cloud": true }""");
+
+        var monitor = new TestOptionsMonitor<OllamaRouterOptions>(new OllamaRouterOptions
+        {
+            Targets =
+            [
+                new OllamaTargetOptions { Name = "Local", Url = "http://localhost:11434" }
+            ]
+        });
+
+        var sut = new TargetAvailabilityService(stateFilePath, monitor, NullLogger<TargetAvailabilityService>.Instance);
+        var aiServer2 = new RoutingTarget("AIServer2");
+
+        Assert.True(sut.IsEnabled(aiServer2));
+        Assert.False(sut.GetSnapshot().Flags.ContainsKey(aiServer2));
+
+        monitor.SetValue(new OllamaRouterOptions
+        {
+            Targets =
+            [
+                new OllamaTargetOptions { Name = "Local", Url = "http://localhost:11434" },
+                new OllamaTargetOptions { Name = "AIServer2", Url = "http://aiserver2:11434" }
+            ]
+        });
+
+        Assert.False(sut.IsEnabled(aiServer2));
+        Assert.False(sut.GetSnapshot().Flags[aiServer2]);
+    }
+
+    [Fact]
+    public void DynamicTargetRemovedAndReAddedViaOptionsMonitor_ResetsToEnabled()
+    {
+        var monitor = new TestOptionsMonitor<OllamaRouterOptions>(new OllamaRouterOptions
+        {
+            Targets =
+            [
+                new OllamaTargetOptions { Name = "Local", Url = "http://localhost:11434" },
+                new OllamaTargetOptions { Name = "AIServer2", Url = "http://aiserver2:11434" }
+            ]
+        });
+
+        var sut = new TargetAvailabilityService(stateFilePath, monitor, NullLogger<TargetAvailabilityService>.Instance);
+        var aiServer2 = new RoutingTarget("AIServer2");
+
+        sut.Update(Flags(("AIServer2", false)));
+        Assert.False(sut.IsEnabled(aiServer2));
+
+        monitor.SetValue(new OllamaRouterOptions
+        {
+            Targets =
+            [
+                new OllamaTargetOptions { Name = "Local", Url = "http://localhost:11434" }
+            ]
+        });
+
+        Assert.True(sut.IsEnabled(aiServer2));
+        Assert.False(sut.GetSnapshot().Flags.ContainsKey(aiServer2));
+
+        monitor.SetValue(new OllamaRouterOptions
+        {
+            Targets =
+            [
+                new OllamaTargetOptions { Name = "Local", Url = "http://localhost:11434" },
+                new OllamaTargetOptions { Name = "AIServer2", Url = "http://aiserver2:11434" }
+            ]
+        });
+
+        Assert.True(sut.IsEnabled(aiServer2));
+        Assert.True(sut.GetSnapshot().Flags[aiServer2]);
+    }
+
+    [Fact]
+    public void Update_WhileStartupPersistedTargetIsAbsent_ClearsStalePersistedFlag()
+    {
+        File.WriteAllText(stateFilePath, """{ "Local": true, "AIServer2": false, "Cloud": true }""");
+
+        var monitor = new TestOptionsMonitor<OllamaRouterOptions>(new OllamaRouterOptions
+        {
+            Targets =
+            [
+                new OllamaTargetOptions { Name = "Local", Url = "http://localhost:11434" }
+            ]
+        });
+
+        var sut = new TargetAvailabilityService(stateFilePath, monitor, NullLogger<TargetAvailabilityService>.Instance);
+
+        sut.Update(Flags(("Local", false)));
+
+        monitor.SetValue(new OllamaRouterOptions
+        {
+            Targets =
+            [
+                new OllamaTargetOptions { Name = "Local", Url = "http://localhost:11434" },
+                new OllamaTargetOptions { Name = "AIServer2", Url = "http://aiserver2:11434" }
+            ]
+        });
+
+        var aiServer2 = new RoutingTarget("AIServer2");
+        Assert.True(sut.IsEnabled(aiServer2));
+        Assert.True(sut.GetSnapshot().Flags[aiServer2]);
+    }
+
+    [Fact]
+    public void BlankTargetInList_IsIgnoredWithoutThrowing()
+    {
+        var sut = CreateSut([default, new RoutingTarget("  "), RoutingTarget.Local, RoutingTarget.Cloud]);
+
+        Assert.True(sut.IsEnabled(default));
+        Assert.True(sut.IsEnabled(new RoutingTarget("  ")));
+        Assert.True(sut.IsEnabled(RoutingTarget.Local));
+
+        var snapshot = sut.GetSnapshot();
+        Assert.DoesNotContain(snapshot.Flags.Keys, k => string.IsNullOrWhiteSpace(k.Value));
+
+        sut.Update(Flags(("Local", false)));
+        Assert.False(sut.IsEnabled(RoutingTarget.Local));
     }
 }

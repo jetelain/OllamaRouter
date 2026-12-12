@@ -1,5 +1,8 @@
 using System.Text.Json;
 using Microsoft.Extensions.Logging;
+using Microsoft.Extensions.Options;
+using OllamaRouter.Extensions;
+using OllamaRouter.Options;
 using OllamaRouter.Serialization;
 
 namespace OllamaRouter.Services.Routing;
@@ -9,7 +12,8 @@ public sealed class TargetAvailabilityService : ITargetAvailabilityService
 {
     private readonly string stateFilePath;
     private readonly ILogger<TargetAvailabilityService> logger;
-    private readonly IReadOnlyList<RoutingTarget> targets;
+    private readonly Func<IReadOnlyList<RoutingTarget>> targetsProvider;
+    private readonly Dictionary<string, bool> persistedFlags;
     private readonly Dictionary<RoutingTarget, bool> flags = new();
     private readonly object gate = new();
 
@@ -17,25 +21,45 @@ public sealed class TargetAvailabilityService : ITargetAvailabilityService
         string stateFilePath,
         IReadOnlyList<RoutingTarget> targets,
         ILogger<TargetAvailabilityService> logger)
+        : this(stateFilePath, () => targets, logger)
+    {
+    }
+
+    public TargetAvailabilityService(
+        string stateFilePath,
+        IOptionsMonitor<OllamaRouterOptions> options,
+        ILogger<TargetAvailabilityService> logger)
+        : this(
+            stateFilePath,
+            () => OllamaRouterServiceCollectionExtensions.BuildFleetTargets(options.CurrentValue),
+            logger)
+    {
+    }
+
+    private TargetAvailabilityService(
+        string stateFilePath,
+        Func<IReadOnlyList<RoutingTarget>> targetsProvider,
+        ILogger<TargetAvailabilityService> logger)
     {
         this.stateFilePath = stateFilePath;
-        this.targets = DedupeCaseInsensitive(targets);
+        this.targetsProvider = targetsProvider;
         this.logger = logger;
 
         // All targets default to enabled; the persisted state (if any) overrides them.
-        var persisted = LoadPersistedState();
-        foreach (var target in this.targets)
-        {
-            // Case-insensitive key match; unknown persisted keys are ignored, missing keys default to true.
-            var match = persisted.FirstOrDefault(pair => string.Equals(pair.Key, target.Value, StringComparison.OrdinalIgnoreCase));
-            flags[target] = match.Key is null ? true : match.Value;
-        }
+        persistedFlags = new Dictionary<string, bool>(LoadPersistedState(), StringComparer.OrdinalIgnoreCase);
+        SyncTargetsLocked(DedupeCaseInsensitive(this.targetsProvider()));
     }
 
     public bool IsEnabled(RoutingTarget target)
     {
+        if (string.IsNullOrWhiteSpace(target.Value))
+        {
+            return true;
+        }
+
         lock (gate)
         {
+            SyncTargetsLocked(DedupeCaseInsensitive(targetsProvider()));
             return flags.GetValueOrDefault(target, true);
         }
     }
@@ -44,8 +68,14 @@ public sealed class TargetAvailabilityService : ITargetAvailabilityService
     {
         lock (gate)
         {
-            return new TargetAvailabilitySnapshot(
-                flags.ToDictionary(pair => pair.Key, pair => pair.Value));
+            var currentTargets = DedupeCaseInsensitive(targetsProvider());
+            SyncTargetsLocked(currentTargets);
+            var snapshot = new Dictionary<RoutingTarget, bool>(currentTargets.Count);
+            foreach (var target in currentTargets)
+            {
+                snapshot[target] = flags.GetValueOrDefault(target, true);
+            }
+            return new TargetAvailabilitySnapshot(snapshot);
         }
     }
 
@@ -53,12 +83,15 @@ public sealed class TargetAvailabilityService : ITargetAvailabilityService
     {
         lock (gate)
         {
+            var currentTargets = DedupeCaseInsensitive(targetsProvider());
+            SyncTargetsLocked(currentTargets);
+
             // Apply the matched flags in memory (the in-memory state is used by routing
             // decisions and the monitoring UI, and is always updated, even if the persistence
             // below fails: failsafe behavior). Unknown keys are ignored.
             foreach (var (name, value) in flags)
             {
-                foreach (var target in this.targets)
+                foreach (var target in currentTargets)
                 {
                     if (string.Equals(target.Value, name, StringComparison.OrdinalIgnoreCase))
                     {
@@ -77,12 +110,17 @@ public sealed class TargetAvailabilityService : ITargetAvailabilityService
                 }
 
                 var state = new Dictionary<string, bool>(StringComparer.OrdinalIgnoreCase);
-                foreach (var target in this.targets)
+                foreach (var target in currentTargets)
                 {
                     state[target.Value] = this.flags.TryGetValue(target, out var enabled) ? enabled : true;
                 }
 
                 File.WriteAllText(stateFilePath, JsonSerializer.Serialize(state, OllamaRouterJsonSerializerContext.Default.DictionaryStringBoolean));
+                persistedFlags.Clear();
+                foreach (var (name, enabled) in state)
+                {
+                    persistedFlags[name] = enabled;
+                }
             }
             catch (Exception ex)
             {
@@ -93,10 +131,43 @@ public sealed class TargetAvailabilityService : ITargetAvailabilityService
         logger.LogInformation("Targets updated via monitoring UI: {Flags}", string.Join(", ", flags.Select(pair => $"{pair.Key}={pair.Value}")));
     }
 
+    private void SyncTargetsLocked(IReadOnlyList<RoutingTarget> currentTargets)
+    {
+        var activeSet = new HashSet<RoutingTarget>(currentTargets);
+        foreach (var target in currentTargets)
+        {
+            EnsureTargetInitialized(target);
+        }
+
+        foreach (var existing in flags.Keys.ToList())
+        {
+            if (!activeSet.Contains(existing))
+            {
+                flags.Remove(existing);
+                persistedFlags.Remove(existing.Value);
+            }
+        }
+    }
+
+    private bool EnsureTargetInitialized(RoutingTarget target)
+    {
+        if (flags.TryGetValue(target, out var existing))
+        {
+            return existing;
+        }
+
+        var enabled = persistedFlags.TryGetValue(target.Value, out var persisted) ? persisted : true;
+        flags[target] = enabled;
+        return enabled;
+    }
+
     // Case-insensitive dedup so a target configured with a different casing (or Cloud
     // appearing both in the list and as the pseudo-target) maps to a single slot.
     private static IReadOnlyList<RoutingTarget> DedupeCaseInsensitive(IEnumerable<RoutingTarget> targets) =>
-        targets.DistinctBy(target => target.Value, StringComparer.OrdinalIgnoreCase).ToList();
+        targets
+            .Where(target => !string.IsNullOrWhiteSpace(target.Value))
+            .DistinctBy(target => target.Value, StringComparer.OrdinalIgnoreCase)
+            .ToList();
 
     // Reads the persisted state file without touching the in-memory flags; a missing or
     // corrupt file yields an empty dictionary (all targets stay enabled: failsafe behavior).

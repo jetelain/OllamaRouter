@@ -315,8 +315,8 @@ public interface IOllamaRouterApiClient
 /// </summary>
 public sealed class OllamaRouterApiClient : IOllamaRouterApiClient, IDisposable
 {
-    /// <summary>Default request timeout: model preload loads can exceed the 20 s server preload bound.</summary>
-    private static readonly TimeSpan DefaultTimeout = TimeSpan.FromSeconds(120);
+    /// <summary>Default request timeout: leaves headroom above the 120 s server preload bound plus selection and residency checks.</summary>
+    internal static readonly TimeSpan DefaultTimeout = TimeSpan.FromSeconds(150);
 
     /// <summary>The public session-id request header of the router's session-affinity API.</summary>
     internal const string SessionIdHeader = "X-OllamaRouter-Session-Id";
@@ -329,7 +329,7 @@ public sealed class OllamaRouterApiClient : IOllamaRouterApiClient, IDisposable
     /// <summary>
     /// Creates the client. <paramref name="httpClient"/> is injectable for tests (a fake
     /// <see cref="HttpMessageHandler"/>); when omitted an internal client is created with
-    /// <c>BaseAddress = baseUrl</c> and <c>Timeout = timeout ?? 120 s</c> (an owned client is
+    /// <c>BaseAddress = baseUrl</c> and <c>Timeout = timeout ?? 150 s</c> (an owned client is
     /// the only one <see cref="Dispose"/> frees). A provided client with a null
     /// <see cref="HttpClient.BaseAddress"/> gets <paramref name="baseUrl"/> applied.
     /// </summary>

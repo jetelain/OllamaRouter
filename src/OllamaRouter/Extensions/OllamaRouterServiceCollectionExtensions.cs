@@ -340,11 +340,6 @@ public static class OllamaRouterServiceCollectionExtensions
                 sp.GetRequiredService<IModelPricingDiscoveryService>());
         });
 
-        // Effective fleet targets plus the Cloud pseudo-target; used by the availability and statistics
-        // services so state is keyed per target. Invalid Targets entries are skipped with a warning here.
-        var startupLogger = LoggerFactory.Create(_ => { }).CreateLogger("OllamaRouter.Startup");
-        var fleetTargets = BuildFleetTargets(startupOptions, startupLogger);
-
         services.AddHttpClient<IOllamaModelCatalogClient, OllamaModelCatalogClient>(client =>
         {
             client.Timeout = TimeSpan.FromSeconds(4);
@@ -353,7 +348,7 @@ public static class OllamaRouterServiceCollectionExtensions
         // Dedicated preload LOAD client (task #75): ONLY the bounded preload load call (POST
         // /api/generate, stream=false, empty prompt) rides this client — a large-model cold load
         // regularly exceeds the 4 s catalog bound above, so the load call gets its own
-        // configurable timeout (OllamaRouterOptions.PreloadLoadTimeoutSeconds, default 20 s).
+        // configurable timeout (OllamaRouterOptions.PreloadLoadTimeoutSeconds, default 120 s).
         // The (IServiceProvider, HttpClient) delegate reads the LIVE IOptionsMonitor, and
         // IHttpClientFactory.CreateClient re-runs the delegate on every call (a cheap new
         // wrapper over a pooled handler), so a config/config.json change of
@@ -465,7 +460,7 @@ public static class OllamaRouterServiceCollectionExtensions
         // Model pre-load (task #44; task #75): the router-owned, stateless/idempotent model
         // warm-up (selection reuses the capability stack). The bounded load call rides the
         // dedicated "PreloadLoad" client registered above (timeout = PreloadLoadTimeoutSeconds,
-        // default 20 s, LIVE) while the /api/ps residency confirmation keeps the 4 s catalog
+        // default 120 s, LIVE) while the /api/ps residency confirmation keeps the 4 s catalog
         // client — a stalled daemon never holds a preload request past the load bound + one
         // short poll. All enrichment dependencies are nullable-tolerant so minimal test hosts
         // keep working (defensive, like every other endpoint in this graph).
@@ -624,7 +619,7 @@ public static class OllamaRouterServiceCollectionExtensions
         services.AddSingleton<IActivityStatisticsService>(sp =>
             new ActivityStatisticsService(
                 Path.Combine(effectiveStateDirectory, "activity-statistics.json"),
-                fleetTargets,
+                sp.GetRequiredService<IOptionsMonitor<OllamaRouterOptions>>(),
                 sp.GetRequiredService<IHostApplicationLifetime>(),
                 sp.GetRequiredService<ILogger<ActivityStatisticsService>>()));
         // Durable per-agent daily statistics (task #179): the same success-only counting
@@ -643,7 +638,7 @@ public static class OllamaRouterServiceCollectionExtensions
         services.AddSingleton<ITargetAvailabilityService>(sp =>
             new TargetAvailabilityService(
                 Path.Combine(effectiveStateDirectory, "targets.json"),
-                fleetTargets,
+                sp.GetRequiredService<IOptionsMonitor<OllamaRouterOptions>>(),
                 sp.GetRequiredService<ILogger<TargetAvailabilityService>>()));
 
         // Native role recommendations + node context ceilings (task #66): the stateless
@@ -738,12 +733,12 @@ public static class OllamaRouterServiceCollectionExtensions
     /// Resolves the configured fleet targets plus the Cloud pseudo-target (deduplicated,
     /// case-insensitively). Invalid <c>Targets</c> entries are skipped with a warning.
     /// </summary>
-    public static IReadOnlyList<RoutingTarget> BuildFleetTargets(OllamaRouterOptions options, ILogger logger)
+    public static IReadOnlyList<RoutingTarget> BuildFleetTargets(OllamaRouterOptions options, ILogger? logger = null)
     {
         var targets = options.GetEffectiveTargets(logger)
             .Where(t => !string.IsNullOrWhiteSpace(t.Name))
             .Select(t => (RoutingTarget)t.Name!)
-            .DistinctBy(t => t.Value ?? "");
+            .DistinctBy(t => t.Value ?? "", StringComparer.OrdinalIgnoreCase);
 
         var list = targets.ToList();
         if (!list.Any(t => t == RoutingTarget.Cloud))

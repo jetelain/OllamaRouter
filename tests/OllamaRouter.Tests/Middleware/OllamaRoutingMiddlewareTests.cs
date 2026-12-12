@@ -8,6 +8,7 @@ using System.Text.Json;
 using System.Text.Json.Nodes;
 using Microsoft.AspNetCore.Http;
 using Microsoft.Extensions.Caching.Memory;
+using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Logging.Abstractions;
 using Moq;
 using OllamaRouter.Middleware;
@@ -2373,7 +2374,8 @@ public class OllamaRoutingMiddlewareTests
         Mock<IActivityMonitorService>? activityMonitor = null,
         IRecommendationStore? recommendations = null,
         Mock<IModelCatalogCacheService>? modelCatalogCache = null,
-        ModelCapabilityEngine? capabilityEngine = null)
+        ModelCapabilityEngine? capabilityEngine = null,
+        ILogger<OllamaRoutingMiddleware>? logger = null)
     {
         return new OllamaRoutingMiddleware(
             _ => Task.CompletedTask,
@@ -2387,7 +2389,7 @@ public class OllamaRoutingMiddlewareTests
             liveness.Object,
             capabilityEngine ?? new ModelCapabilityEngine(new Mock<IOllamaModelCatalogClient>().Object, new MemoryCache(new MemoryCacheOptions()), NullLogger<ModelCapabilityEngine>.Instance),
             new TestOptionsMonitor<OllamaRouterOptions>(options),
-            NullLogger<OllamaRoutingMiddleware>.Instance,
+            logger ?? NullLogger<OllamaRoutingMiddleware>.Instance,
             forwarder.Object,
             streak,
             new Mock<ITargetExecutionTracker>().Object,
@@ -6123,5 +6125,201 @@ public class OllamaRoutingMiddlewareTests
         Assert.False(context.Response.Headers.ContainsKey(OllamaReverseProxyConfig.TelemetryContextModeHeader));
         Assert.False(context.Response.Headers.ContainsKey(OllamaReverseProxyConfig.FallbackHeader));
         Assert.Equal(200, context.Response.StatusCode);
+    }
+
+    [Fact]
+    public async Task PreferredCloudRelayDisabled_EmitsWarningOnlyWhenCloudRelayIsActuallyUsed()
+    {
+        var (availability, liveness) = OnlineMocks();
+        availability.Setup(t => t.IsEnabled(RoutingTarget.Local)).Returns(false);
+
+        var options = OptionsWithTargets(
+            TargetSpec("Local", FailoverLocalUrl, enabled: true),
+            TargetSpec("Remote", FailoverRemoteUrl, enabled: true));
+        options.CloudOverflow = new CloudOverflowOptions { Enabled = true, DefaultModel = "cloud-llama3", PreferredRelayTarget = "Local" };
+
+        // 1. Primary Remote succeeds: Cloud relay is never used -> no spurious warning.
+        var fleetLogger = new RecordingMiddlewareLogger();
+        var fleetContext = BuildContext("/api/chat", FailoverBody);
+        fleetContext.Response.Body = new MemoryStream();
+        var fleetForwarder = new Mock<IHttpForwarder>();
+        var fleetSentUrls = new List<string>();
+        WireForwarder(fleetForwarder, [(ctx, url) => Ok(ctx, url)], fleetSentUrls);
+
+        var fleetSut = BuildFailoverSut(Estimator(), DecisionFor(RoutingTarget.Remote), availability, liveness,
+            options, fleetForwarder, new TargetFailureStreakService(), logger: fleetLogger);
+        await fleetSut.InvokeAsync(fleetContext);
+
+        Assert.Equal(new[] { FailoverRemoteUrl }, fleetSentUrls);
+        Assert.DoesNotContain(fleetLogger.Entries, e =>
+            e.Level == LogLevel.Warning && e.Message.Contains("Preferred cloud relay", StringComparison.Ordinal));
+
+        // 2. Primary Remote fails uncommitted and fails over to Cloud -> warning IS emitted.
+        var failoverLogger = new RecordingMiddlewareLogger();
+        var failoverContext = BuildContext("/api/chat", FailoverBody);
+        failoverContext.Response.Body = new MemoryStream();
+        var failoverForwarder = new Mock<IHttpForwarder>();
+        var failoverSentUrls = new List<string>();
+        var relayBodies = new List<string>();
+        WireForwarder(failoverForwarder,
+        [
+            (ctx, url) => Uncommitted(ctx, url),
+            (ctx, url) => CloudRead(ctx, url, relayBodies)
+        ], failoverSentUrls);
+
+        var failoverSut = BuildFailoverSut(Estimator(), DecisionFor(RoutingTarget.Remote), availability, liveness,
+            options, failoverForwarder, new TargetFailureStreakService(), logger: failoverLogger);
+        await failoverSut.InvokeAsync(failoverContext);
+
+        Assert.Equal(new[] { FailoverRemoteUrl, FailoverRemoteUrl }, failoverSentUrls);
+        Assert.Contains(failoverLogger.Entries, e =>
+            e.Level == LogLevel.Warning && e.Message.Contains("Preferred cloud relay Local is disabled", StringComparison.Ordinal));
+    }
+
+    [Fact]
+    public async Task PreferredCloudRelayDisabled_DirectCloudDecision_EmitsWarningOnce_WithOrWithoutFallback()
+    {
+        var (availability, liveness) = OnlineMocks();
+        availability.Setup(t => t.IsEnabled(RoutingTarget.Local)).Returns(false);
+
+        var optionsWithFallback = OptionsWithTargets(
+            TargetSpec("Local", FailoverLocalUrl, enabled: true),
+            TargetSpec("Remote", FailoverRemoteUrl, enabled: true));
+        optionsWithFallback.CloudOverflow = new CloudOverflowOptions { Enabled = true, DefaultModel = "cloud-llama3", PreferredRelayTarget = "Local" };
+
+        // 1. Direct Cloud decision with Remote fallback online -> warning logged ONCE (not twice).
+        var fallbackLogger = new RecordingMiddlewareLogger();
+        var fallbackContext = BuildContext("/api/chat", FailoverBody);
+        fallbackContext.Response.Body = new MemoryStream();
+        var fallbackForwarder = new Mock<IHttpForwarder>();
+        var fallbackSentUrls = new List<string>();
+        var relayBodies = new List<string>();
+        WireForwarder(fallbackForwarder, [(ctx, url) => CloudRead(ctx, url, relayBodies)], fallbackSentUrls);
+
+        var fallbackSut = BuildFailoverSut(Estimator(), DecisionFor(RoutingTarget.Cloud), availability, liveness,
+            optionsWithFallback, fallbackForwarder, new TargetFailureStreakService(), logger: fallbackLogger);
+        await fallbackSut.InvokeAsync(fallbackContext);
+
+        Assert.Equal(200, fallbackContext.Response.StatusCode);
+        Assert.Equal(new[] { FailoverRemoteUrl }, fallbackSentUrls);
+        Assert.Single(fallbackLogger.Entries, e =>
+            e.Level == LogLevel.Warning && e.Message.Contains("Preferred cloud relay Local is disabled", StringComparison.Ordinal));
+
+        // 2. Direct Cloud decision with no fallback relays online -> 503 and warning logged ONCE.
+        availability.Setup(t => t.IsEnabled(RoutingTarget.Remote)).Returns(false);
+        var noFallbackLogger = new RecordingMiddlewareLogger();
+        var noFallbackContext = BuildContext("/api/chat", FailoverBody);
+        noFallbackContext.Response.Body = new MemoryStream();
+        var noFallbackForwarder = new Mock<IHttpForwarder>();
+        var noFallbackSentUrls = new List<string>();
+        WireForwarder(noFallbackForwarder, [(ctx, url) => Ok(ctx, url)], noFallbackSentUrls);
+
+        var noFallbackSut = BuildFailoverSut(Estimator(), DecisionFor(RoutingTarget.Cloud), availability, liveness,
+            optionsWithFallback, noFallbackForwarder, new TargetFailureStreakService(), logger: noFallbackLogger);
+        await noFallbackSut.InvokeAsync(noFallbackContext);
+
+        Assert.Equal(503, noFallbackContext.Response.StatusCode);
+        Assert.Empty(noFallbackSentUrls);
+        Assert.Single(noFallbackLogger.Entries, e =>
+            e.Level == LogLevel.Warning && e.Message.Contains("Preferred cloud relay Local is disabled", StringComparison.Ordinal));
+    }
+
+    [Fact]
+    public async Task PreferredCloudRelayDisabled_FleetFailoverWithNoFallbackRelay_EmitsWarningBefore503()
+    {
+        var (availability, liveness) = OnlineMocks();
+        availability.Setup(t => t.IsEnabled(RoutingTarget.Local)).Returns(false);
+        // Remote stays online through RefreshFleetLivenessAsync and IsFleetAllOffline, then drops
+        // offline before AddCloudRelayCandidates so the fleet primary is still attempted once
+        // and fails uncommitted with zero Cloud fallback relays remaining.
+        liveness.SetupSequence(t => t.IsOnline(RoutingTarget.Remote))
+            .Returns(true)
+            .Returns(true)
+            .Returns(false);
+
+        var options = OptionsWithTargets(
+            TargetSpec("Local", FailoverLocalUrl, enabled: true),
+            TargetSpec("Remote", FailoverRemoteUrl, enabled: true));
+        options.CloudOverflow = new CloudOverflowOptions { Enabled = true, DefaultModel = "cloud-llama3", PreferredRelayTarget = "Local" };
+
+        var logger = new RecordingMiddlewareLogger();
+        var context = BuildContext("/api/chat", FailoverBody);
+        context.Response.Body = new MemoryStream();
+        var forwarder = new Mock<IHttpForwarder>();
+        var sentUrls = new List<string>();
+        WireForwarder(forwarder, [(ctx, url) => Uncommitted(ctx, url)], sentUrls);
+
+        var sut = BuildFailoverSut(Estimator(), DecisionFor(RoutingTarget.Remote), availability, liveness,
+            options, forwarder, new TargetFailureStreakService(), logger: logger);
+        await sut.InvokeAsync(context);
+
+        Assert.Equal(503, context.Response.StatusCode);
+        Assert.Equal(new[] { FailoverRemoteUrl }, sentUrls);
+        Assert.Single(logger.Entries, e =>
+            e.Level == LogLevel.Warning && e.Message.Contains("Preferred cloud relay Local is disabled", StringComparison.Ordinal));
+    }
+
+    [Fact]
+    public async Task PreferredCloudRelayEnabled_EmitsDebugLogOnlyWhenCloudRelayIsActuallyUsed()
+    {
+        var (availability, liveness) = OnlineMocks();
+
+        var options = OptionsWithTargets(
+            TargetSpec("Local", FailoverLocalUrl, enabled: true),
+            TargetSpec("Remote", FailoverRemoteUrl, enabled: true));
+        options.CloudOverflow = new CloudOverflowOptions { Enabled = true, DefaultModel = "cloud-llama3", PreferredRelayTarget = "Local" };
+
+        // 1. Primary Remote succeeds: Cloud relay never reached -> no Debug log.
+        var fleetLogger = new RecordingMiddlewareLogger();
+        var fleetContext = BuildContext("/api/chat", FailoverBody);
+        fleetContext.Response.Body = new MemoryStream();
+        var fleetForwarder = new Mock<IHttpForwarder>();
+        var fleetSentUrls = new List<string>();
+        WireForwarder(fleetForwarder, [(ctx, url) => Ok(ctx, url)], fleetSentUrls);
+
+        var fleetSut = BuildFailoverSut(Estimator(), DecisionFor(RoutingTarget.Remote), availability, liveness,
+            options, fleetForwarder, new TargetFailureStreakService(), logger: fleetLogger);
+        await fleetSut.InvokeAsync(fleetContext);
+
+        Assert.Equal(new[] { FailoverRemoteUrl }, fleetSentUrls);
+        Assert.DoesNotContain(fleetLogger.Entries, e =>
+            e.Level == LogLevel.Debug && e.Message.Contains("Cloud relay resolved to preferred target", StringComparison.Ordinal));
+
+        // 2. Fleet candidates fail uncommitted and fail over to Cloud via Local -> Debug log emitted once.
+        var failoverLogger = new RecordingMiddlewareLogger();
+        var failoverContext = BuildContext("/api/chat", FailoverBody);
+        failoverContext.Response.Body = new MemoryStream();
+        var failoverForwarder = new Mock<IHttpForwarder>();
+        var failoverSentUrls = new List<string>();
+        var relayBodies = new List<string>();
+        WireForwarder(failoverForwarder,
+        [
+            (ctx, url) => Uncommitted(ctx, url),
+            (ctx, url) => Uncommitted(ctx, url),
+            (ctx, url) => CloudRead(ctx, url, relayBodies)
+        ], failoverSentUrls);
+
+        var failoverSut = BuildFailoverSut(Estimator(), DecisionFor(RoutingTarget.Remote), availability, liveness,
+            options, failoverForwarder, new TargetFailureStreakService(), logger: failoverLogger);
+        await failoverSut.InvokeAsync(failoverContext);
+
+        Assert.Equal(200, failoverContext.Response.StatusCode);
+        Assert.Equal(new[] { FailoverRemoteUrl, FailoverLocalUrl, FailoverLocalUrl }, failoverSentUrls);
+        Assert.Single(failoverLogger.Entries, e =>
+            e.Level == LogLevel.Debug && e.Message.Contains("Cloud relay resolved to preferred target Local", StringComparison.Ordinal));
+    }
+
+    private sealed class RecordingMiddlewareLogger : ILogger<OllamaRoutingMiddleware>
+    {
+        public List<(LogLevel Level, string Message)> Entries { get; } = [];
+
+        public IDisposable? BeginScope<TState>(TState state) where TState : notnull => null;
+
+        public bool IsEnabled(LogLevel logLevel) => true;
+
+        public void Log<TState>(LogLevel logLevel, EventId eventId, TState state, Exception? exception, Func<TState, Exception?, string> formatter)
+        {
+            Entries.Add((logLevel, formatter(state, exception)));
+        }
     }
 }

@@ -18,7 +18,7 @@ namespace OllamaRouter.Services.Catalog;
 /// client: a cold load of a large model regularly exceeds that bound, so the load POST is
 /// created per call from the optional <c>preloadLoadClientFactory</c> under the name
 /// <see cref="PreloadLoadClientName"/> — a dedicated client whose timeout is
-/// <see cref="OllamaRouterOptions.PreloadLoadTimeoutSeconds"/> (default 20 s, LIVE at each load
+/// <see cref="OllamaRouterOptions.PreloadLoadTimeoutSeconds"/> (default 120 s, LIVE at each load
 /// call). Without a factory (direct unit-test construction) the injected client is used, so
 /// existing call sites keep their historical behavior. Every other method (tags/show/ps,
 /// fleets, catalog seeding) keeps the 4 s catalog client.
@@ -28,7 +28,7 @@ public sealed class OllamaModelCatalogClient(HttpClient httpClient, IHttpClientF
 {
     /// <summary>
     /// Name of the dedicated preload load HttpClient whose timeout is
-    /// <see cref="OllamaRouterOptions.PreloadLoadTimeoutSeconds"/> (default 20 s); ONLY
+    /// <see cref="OllamaRouterOptions.PreloadLoadTimeoutSeconds"/> (default 120 s); ONLY
     /// <see cref="PreloadModelAsync"/> rides it — every other catalog call keeps the 4 s catalog
     /// client.
     /// </summary>
@@ -289,7 +289,7 @@ public sealed class OllamaModelCatalogClient(HttpClient httpClient, IHttpClientF
 
             using var content = new StringContent(payload.ToJsonString(), Encoding.UTF8, "application/json");
             // The bounded load call rides the dedicated "PreloadLoad" client (its timeout is
-            // OllamaRouterOptions.PreloadLoadTimeoutSeconds, default 20 s, read live per call);
+            // OllamaRouterOptions.PreloadLoadTimeoutSeconds, default 120 s, read live per call);
             // without a factory (direct unit-test construction) the injected catalog client is
             // used, preserving the historical behavior.
             var client = preloadLoadClientFactory is { } factory

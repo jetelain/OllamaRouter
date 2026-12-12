@@ -51,9 +51,9 @@ public sealed class OllamaRouterOptions
     public const string SectionName = "OllamaRouter";
 
     /// <summary>
-    /// The <see cref="PreloadLoadTimeoutSeconds"/> default (20 s).
+    /// The <see cref="PreloadLoadTimeoutSeconds"/> default (120 s).
     /// </summary>
-    public const int DefaultPreloadLoadTimeoutSeconds = 20;
+    public const int DefaultPreloadLoadTimeoutSeconds = 120;
 
     /// <summary>
     /// The <see cref="SessionReservationWindowSeconds"/> default (30 s): the inter-turn gap
@@ -163,7 +163,7 @@ public sealed class OllamaRouterOptions
     /// routing or catalog fan-out. LIVE: the dedicated client reads this value from
     /// <c>IOptionsMonitor&lt;OllamaRouterOptions&gt;</c> at each load call, so a
     /// <c>config/config.json</c> change applies to the NEXT load call without a restart.
-    /// Defaults to <see cref="DefaultPreloadLoadTimeoutSeconds"/> (20 s); values &lt;= 0 are
+    /// Defaults to <see cref="DefaultPreloadLoadTimeoutSeconds"/> (120 s); values &lt;= 0 are
     /// normalized to the default by <see cref="Normalize"/>. A load that still misses the bound
     /// is reported as not accepted (fail-soft, <c>accepted=false</c>), never a 5xx.
     /// </summary>
@@ -490,7 +490,7 @@ public sealed class OllamaRouterOptions
         }
 
         // Preload load-call timeout (task #75): bounds ONLY the bounded preload load POST; a
-        // non-positive value is invalid → the 20 s default.
+        // non-positive value is invalid → the 120 s default.
         if (PreloadLoadTimeoutSeconds <= 0)
         {
             PreloadLoadTimeoutSeconds = DefaultPreloadLoadTimeoutSeconds;

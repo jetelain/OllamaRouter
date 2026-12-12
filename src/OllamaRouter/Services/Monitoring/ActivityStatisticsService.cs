@@ -1,6 +1,9 @@
 using System.Collections.Concurrent;
 using System.Text.Json;
 using System.Text.Json.Serialization;
+using Microsoft.Extensions.Options;
+using OllamaRouter.Extensions;
+using OllamaRouter.Options;
 using OllamaRouter.Serialization;
 using OllamaRouter.Services.Routing;
 
@@ -19,7 +22,7 @@ public class ActivityStatisticsService : IActivityStatisticsService
     private static readonly TimeSpan SaveInterval = TimeSpan.FromSeconds(30);
 
     // Latest day bucket; when set, this is the last element of all.
-    private ActivityStatisticsDate? today;
+    private volatile ActivityStatisticsDate? today;
 
     // Guards the structural state (all, today, isLoaded). The per-target counters are mutated
     // with Interlocked, so the lock only protects reads/writes of the whole structure.
@@ -29,8 +32,9 @@ public class ActivityStatisticsService : IActivityStatisticsService
     private readonly List<ActivityStatisticsDate> all = new();
     private readonly string statsFile;
     // Fleet targets (configured targets + the Cloud pseudo-target) that new day buckets are
-    // pre-populated with, and that aggregation zero-fills.
-    private readonly IReadOnlyList<RoutingTarget> targets;
+    // pre-populated with, and that aggregation zero-fills. Resolved live so targets added
+    // dynamically via the Setup API are seen immediately without a restart.
+    private readonly Func<IReadOnlyList<RoutingTarget>> targetsProvider;
     private bool isLoaded;
     // TickCount64 of the last successful save; used for throttling by SaveThrottled.
     private long lastSaveAt;
@@ -41,17 +45,42 @@ public class ActivityStatisticsService : IActivityStatisticsService
         IReadOnlyList<RoutingTarget> targets,
         IHostApplicationLifetime lifetime,
         ILogger<ActivityStatisticsService> logger)
+        : this(statsFile, () => targets, lifetime, logger)
+    {
+    }
+
+    public ActivityStatisticsService(
+        string statsFile,
+        IOptionsMonitor<OllamaRouterOptions> options,
+        IHostApplicationLifetime lifetime,
+        ILogger<ActivityStatisticsService> logger)
+        : this(
+            statsFile,
+            () => OllamaRouterServiceCollectionExtensions.BuildFleetTargets(options.CurrentValue),
+            lifetime,
+            logger)
+    {
+    }
+
+    private ActivityStatisticsService(
+        string statsFile,
+        Func<IReadOnlyList<RoutingTarget>> targetsProvider,
+        IHostApplicationLifetime lifetime,
+        ILogger<ActivityStatisticsService> logger)
     {
         this.statsFile = statsFile;
-        this.targets = targets
-            .Where(target => !string.IsNullOrWhiteSpace(target.Value))
-            .GroupBy(target => target.Value, StringComparer.OrdinalIgnoreCase)
-            .Select(group => group.First())
-            .ToList();
+        this.targetsProvider = targetsProvider;
         this.logger = logger;
 
         lifetime.ApplicationStopped.Register(Save);
     }
+
+    private IReadOnlyList<RoutingTarget> GetCurrentTargets() =>
+        targetsProvider()
+            .Where(target => !string.IsNullOrWhiteSpace(target.Value))
+            .GroupBy(target => target.Value, StringComparer.OrdinalIgnoreCase)
+            .Select(group => group.First())
+            .ToList();
 
     /// <summary>
     /// Records the entry's contribution toward the daily statistics: every COMPLETED SUCCESSFUL
@@ -64,7 +93,7 @@ public class ActivityStatisticsService : IActivityStatisticsService
     /// </summary>
     public void Add(ActivityLogEntry activityLogEntry)
     {
-        if (!activityLogEntry.Success)
+        if (!activityLogEntry.Success || string.IsNullOrWhiteSpace(activityLogEntry.Target.Value))
         {
             return;
         }
@@ -99,7 +128,7 @@ public class ActivityStatisticsService : IActivityStatisticsService
     // (task #84); thread-safe like <see cref="Add"/>.
     private void AddElapsed(RoutingTarget target, string model, double elapsedMs)
     {
-        var current = GetToday()[target];
+        var current = GetToday().GetOrAdd(target, _ => new ActivityStatisticsEntry());
         // GetOrAdd is ATOMIC (the Models dictionary is a ConcurrentDictionary — Add runs
         // lock-free on the request path, so a plain check-then-insert race would lose
         // increments to the per-model breakdown and let Save/GetSnapshot observe a
@@ -117,7 +146,7 @@ public class ActivityStatisticsService : IActivityStatisticsService
     // total always equals the sum over its per-model entries (invariant by construction).
     private void Add(RoutingTarget target, string model, int inputTokens, int outputTokens, int cachedInputTokens, double elapsedMs)
     {
-        var current = GetToday()[target];
+        var current = GetToday().GetOrAdd(target, _ => new ActivityStatisticsEntry());
         // GetOrAdd is ATOMIC (see AddElapsed — the per-model dictionary is shared across
         // lock-free request threads).
         var modelEntry = current.Models.GetOrAdd(model, _ => new ActivityStatisticsEntry());
@@ -163,8 +192,9 @@ public class ActivityStatisticsService : IActivityStatisticsService
             var todayDate = DateTime.Now.Date;
             var last7Days = all.Where(d => d.Date >= todayDate.AddDays(-6)).ToList();
 
-            var last7ByTarget = AggregateByTarget(last7Days);
-            var todayByTarget = AggregateByTarget(last7Days.Where(d => d.Date == todayDate));
+            var currentTargets = GetCurrentTargets();
+            var last7ByTarget = AggregateByTarget(last7Days, currentTargets);
+            var todayByTarget = AggregateByTarget(last7Days.Where(d => d.Date == todayDate), currentTargets);
 
             return new ActivityStatisticsSnapshot(
                 Today: todayByTarget,
@@ -178,9 +208,11 @@ public class ActivityStatisticsService : IActivityStatisticsService
 
     // Sums the given day buckets into a per-target totals dictionary; every fleet target
     // appears in the result (zero-filled when a target never received traffic).
-    private Dictionary<RoutingTarget, ActivityStatisticsTotals> AggregateByTarget(IEnumerable<ActivityStatisticsDate> days)
+    private static Dictionary<RoutingTarget, ActivityStatisticsTotals> AggregateByTarget(
+        IEnumerable<ActivityStatisticsDate> days,
+        IReadOnlyList<RoutingTarget> currentTargets)
     {
-        var totals = targets
+        var totals = currentTargets
             .ToDictionary(target => target, _ => (Requests: 0, InputTokens: 0, OutputTokens: 0, CachedInputTokens: 0, ElapsedMilliseconds: 0.0));
 
         foreach (var day in days)
@@ -264,10 +296,11 @@ public class ActivityStatisticsService : IActivityStatisticsService
     // calendar day has rolled over. Double-checked locking keeps the fast path on the hot
     // request path lock-free. When a new bucket is added it is persisted asynchronously so the
     // day boundary survives a crash.
-    private Dictionary<RoutingTarget, ActivityStatisticsEntry> GetToday()
+    private ConcurrentDictionary<RoutingTarget, ActivityStatisticsEntry> GetToday()
     {
         var date = DateTime.Now.Date;
-        if (today == null || today.Date != date)
+        var currentToday = today;
+        if (currentToday == null || currentToday.Date != date)
         {
             lock (gate)
             {
@@ -275,27 +308,29 @@ public class ActivityStatisticsService : IActivityStatisticsService
                 {
                     Load();
                 }
-                if (today == null || today.Date != date)
+                currentToday = today;
+                if (currentToday == null || currentToday.Date != date)
                 {
-                    var statistics = new Dictionary<RoutingTarget, ActivityStatisticsEntry>();
-                    foreach (var target in targets)
+                    var statistics = new ConcurrentDictionary<RoutingTarget, ActivityStatisticsEntry>();
+                    foreach (var target in GetCurrentTargets())
                     {
                         statistics[target] = new ActivityStatisticsEntry();
                     }
 
-                    today = new ActivityStatisticsDate()
+                    currentToday = new ActivityStatisticsDate()
                     {
                         Date = date,
                         // A new day bucket is pre-populated with one entry per fleet target.
                         Statistics = statistics
                     };
-                    all.Add(today);
+                    all.Add(currentToday);
+                    today = currentToday;
 
                     Task.Run(Save);
                 }
             }
         }
-        return today.Statistics;
+        return currentToday.Statistics;
     }
 
     // Loads persisted day buckets once (must be called with gate held). A missing or corrupt
@@ -318,7 +353,8 @@ public class ActivityStatisticsService : IActivityStatisticsService
                     // file in the upgraded shape (no data loss).
                     foreach (var day in loaded)
                     {
-                        foreach (var (_, entry) in day.Statistics ?? new Dictionary<RoutingTarget, ActivityStatisticsEntry>())
+                        day.Statistics ??= new ConcurrentDictionary<RoutingTarget, ActivityStatisticsEntry>();
+                        foreach (var (_, entry) in day.Statistics)
                         {
                             MigrateLegacyEntry(entry);
                         }
@@ -374,6 +410,11 @@ public class ActivityStatisticsService : IActivityStatisticsService
     {
         lock (gate)
         {
+            if (!isLoaded)
+            {
+                return;
+            }
+
             try
             {
                 var directory = Path.GetDirectoryName(statsFile);
@@ -443,5 +484,5 @@ public class ActivityStatisticsDate
 {
     public DateTime Date { get; set; }
 
-    public Dictionary<RoutingTarget, ActivityStatisticsEntry> Statistics { get; set; } = new();
+    public ConcurrentDictionary<RoutingTarget, ActivityStatisticsEntry> Statistics { get; set; } = new();
 }

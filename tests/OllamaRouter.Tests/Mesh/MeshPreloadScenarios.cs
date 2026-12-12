@@ -158,7 +158,7 @@ public class MeshPreloadScenarios
     {
         // AC2 E2E (task #75): the fake daemon answers POST /api/generate after ~5 s (a
         // large-model cold-load simulation) — comfortably past the OLD 4 s catalog client bound,
-        // well inside the default PreloadLoadTimeoutSeconds (20 s). With default options the
+        // well inside the default PreloadLoadTimeoutSeconds (120 s). With default options the
         // preload must 200 with loadAccepted=true (under the old 4 s bound it would have been
         // accepted=false + the HttpClient.Timeout cancellation message) and the residency check
         // (still on the 4 s catalog client) must confirm the model.

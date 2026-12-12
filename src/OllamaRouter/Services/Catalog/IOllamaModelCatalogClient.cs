@@ -78,7 +78,7 @@ public interface IOllamaModelCatalogClient
     /// <see cref="UnloadModelAsync"/>: returns <see cref="PreloadOutcome"/>(false, error) on
     /// missing url/model, non-2xx, or transport/parse failure — never throws. The call is
     /// bounded by the dedicated <c>"PreloadLoad"</c> client timeout
-    /// (<see cref="OllamaRouterOptions.PreloadLoadTimeoutSeconds"/>, default 20 s, LIVE — a
+    /// (<see cref="OllamaRouterOptions.PreloadLoadTimeoutSeconds"/>, default 120 s, LIVE — a
     /// config change applies to the next load call without a restart); a large-model cold load
     /// that misses the bound is reported as not accepted (fail-soft), which the router surfaces
     /// without a 5xx. Every OTHER catalog call keeps the 4 s catalog client bound.

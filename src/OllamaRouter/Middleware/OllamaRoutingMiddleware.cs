@@ -1748,11 +1748,13 @@ public sealed class OllamaRoutingMiddleware(
         // Ranked candidate list: (routing target, live target options — carrying Type,
         // ApiKey and Url; the Cloud relay entries carry the relay NODE's options).
         var candidates = new List<(RoutingTarget Target, OllamaTargetOptions Options)>();
+        string? resolvedPreferredRelay = null;
+        string? disabledPreferredRelay = null;
         if (isCloud)
         {
             // All-offline gate handoff (or pinned Cloud): the fleet nodes are the relays
             // carrying the cloud-rewritten body (preferred relay first, then online fallbacks).
-            AddCloudRelayCandidates(effectiveTargets, candidates);
+            (resolvedPreferredRelay, disabledPreferredRelay) = AddCloudRelayCandidates(effectiveTargets, candidates);
         }
         else
         {
@@ -1797,7 +1799,7 @@ public sealed class OllamaRoutingMiddleware(
             // uncommitted falls through to Cloud before the terminal 503).
             if (cloudAvailable)
             {
-                AddCloudRelayCandidates(effectiveTargets, candidates);
+                (resolvedPreferredRelay, disabledPreferredRelay) = AddCloudRelayCandidates(effectiveTargets, candidates);
             }
         }
 
@@ -1829,6 +1831,18 @@ public sealed class OllamaRoutingMiddleware(
             context.Items[ClearContextHeadersKey] = isCloud || candidate == RoutingTarget.Cloud || targetOptions.Type != TargetType.Ollama;
             if (candidate == RoutingTarget.Cloud && !cloudBodySwapped)
             {
+                if (resolvedPreferredRelay is not null)
+                {
+                    logger.LogDebug("Cloud relay resolved to preferred target {Target}.", resolvedPreferredRelay);
+                    resolvedPreferredRelay = null;
+                }
+                if (disabledPreferredRelay is not null)
+                {
+                    logger.LogWarning(
+                        "Preferred cloud relay {Target} is disabled; falling back to online fleet nodes.",
+                        disabledPreferredRelay);
+                    disabledPreferredRelay = null;
+                }
                 // Cloud terminal step: swap in the cloud-rewritten body (per-model CloudModel
                 // precedence over CloudOverflow.DefaultModel) and never restore it afterwards.
                 // Task #214 (AC5): EVERY cloud dispatch ALSO strips the fleet/client
@@ -2163,6 +2177,14 @@ public sealed class OllamaRoutingMiddleware(
                 "Target {Target} failed uncommitted; failing over.", candidate.ToString());
         }
 
+            if (disabledPreferredRelay is not null)
+            {
+                logger.LogWarning(
+                    "Preferred cloud relay {Target} is disabled; falling back to online fleet nodes.",
+                    disabledPreferredRelay);
+                disabledPreferredRelay = null;
+            }
+
             // Every candidate failed uncommitted (dead at runtime): terminal 503 with diagnostics.
             context.Response.StatusCode = StatusCodes.Status503ServiceUnavailable;
             context.Response.ContentType = "application/json";
@@ -2184,7 +2206,7 @@ public sealed class OllamaRoutingMiddleware(
         // cross-protocol request reaching the terminal Cloud step takes the converter branch
         // against the relay daemon (e.g. OpenAI client → OllamaChatClient → SSE) with no
         // special-casing (task #61).
-        private void AddCloudRelayCandidates(
+        private (string? ResolvedPreferredRelay, string? DisabledPreferredRelay) AddCloudRelayCandidates(
             IReadOnlyList<OllamaTargetOptions> effectiveTargets,
             List<(RoutingTarget Target, OllamaTargetOptions Options)> candidates)
         {
@@ -2197,15 +2219,16 @@ public sealed class OllamaRoutingMiddleware(
                 && targetAvailability.IsEnabled((RoutingTarget)preferredEntry.Name!)
                 ? preferredEntry.Name!
                 : null;
+            string? resolvedPreferredRelay = null;
+            string? disabledPreferredRelay = null;
             if (preferredName is not null && !string.IsNullOrWhiteSpace(preferredEntry!.Url))
             {
                 candidates.Add((RoutingTarget.Cloud, preferredEntry));
-                logger.LogDebug("Cloud relay resolved to preferred target {Target}.", preferredName);
+                resolvedPreferredRelay = preferredName;
             }
             else if (preferredEntry is not null)
             {
-                logger.LogWarning(
-                    "Preferred cloud relay {Target} is disabled; falling back to online fleet nodes.", preferred);
+                disabledPreferredRelay = preferred;
             }
 
             foreach (var t in effectiveTargets)
@@ -2228,6 +2251,8 @@ public sealed class OllamaRoutingMiddleware(
                     candidates.Add((RoutingTarget.Cloud, t));
                 }
             }
+
+            return (resolvedPreferredRelay, disabledPreferredRelay);
         }
 
     // ─── Task #61: dual-path (YARP / converter) dispatch engine ───────────────────────────────

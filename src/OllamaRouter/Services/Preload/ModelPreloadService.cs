@@ -155,7 +155,7 @@ public sealed class ModelPreloadService : IModelPreloadService
                 && _recommendations is not null
                 && _recommendations.TryGetNodeUseMmap(selectedName, resolvedName);
             // The bounded load call rides the dedicated "PreloadLoad" client (timeout =
-            // OllamaRouterOptions.PreloadLoadTimeoutSeconds, default 20 s, LIVE); a load that
+            // OllamaRouterOptions.PreloadLoadTimeoutSeconds, default 120 s, LIVE); a load that
             // misses the bound fails soft into outcome.Error below.
             var outcome = await _catalogClient.PreloadModelAsync(selected.Url, resolvedName, appliedKeepAlive, appliedNumCtx, preloadUseMmap ? true : null, cancellationToken).ConfigureAwait(false);
             durationMs = Environment.TickCount64 - started;
