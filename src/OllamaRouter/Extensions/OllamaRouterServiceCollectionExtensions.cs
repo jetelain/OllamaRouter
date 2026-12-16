@@ -29,6 +29,7 @@ using Pmad.LocalApi.Security;
 using OllamaRouter.Services.Clients;
 using OllamaRouter.Services.Hardware;
 using OllamaRouter.Services.Recommendations;
+using OllamaRouter.Services.Wallets;
 using Yarp.ReverseProxy;
 using MsOptions = Microsoft.Extensions.Options.Options;
 
@@ -635,6 +636,21 @@ public static class OllamaRouterServiceCollectionExtensions
             Path.Combine(effectiveStateDirectory, "agent-statistics.json"),
             sp.GetService<IHostApplicationLifetime>() ?? NullHostApplicationLifetime.Instance,
             sp.GetRequiredService<ILogger<AgentStatisticsService>>()));
+        // Per-agent Virtual Wallet domain (task #197): evaluates the agent's paid-cloud spend
+        // (success-only agent statistics × IModelPricingService, gated by the shared
+        // IsPaidCloudTarget rule) against the LIVE OllamaRouter:Wallets policies (cumulative
+        // global cap + rolling temporal cap), exposes the durable operator adjustments/resets
+        // (<state>/wallets.json — atomic, fail-open; policies stay in config, adjustments in
+        // state) and an in-flight reservation ledger so parallel pre-flight estimates cannot
+        // overdraft a remaining cap. Registered after IModelPricingService (~L330) and
+        // IAgentStatisticsService above — dependency order satisfied, no cycles.
+        services.AddSingleton<IAgentWalletService>(sp => new AgentWalletService(
+            sp.GetRequiredService<IOptionsMonitor<OllamaRouterOptions>>(),
+            sp.GetRequiredService<IModelPricingService>(),
+            sp.GetRequiredService<IAgentStatisticsService>(),
+            Path.Combine(effectiveStateDirectory, "wallets.json"),
+            sp.GetService<IHostApplicationLifetime>() ?? NullHostApplicationLifetime.Instance,
+            sp.GetRequiredService<ILogger<AgentWalletService>>()));
         services.AddSingleton<ITargetAvailabilityService>(sp =>
             new TargetAvailabilityService(
                 Path.Combine(effectiveStateDirectory, "targets.json"),

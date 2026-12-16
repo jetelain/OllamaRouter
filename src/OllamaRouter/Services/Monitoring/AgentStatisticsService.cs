@@ -275,6 +275,68 @@ public class AgentStatisticsService : IAgentStatisticsService
         }
     }
 
+    /// <inheritdoc/>
+    public IReadOnlyList<AgentUsageTargetModels>? TryGetAgentWindowTargetModels(string agentId, DateOnly? from, DateOnly? to)
+    {
+        var key = AgentIdentity.KeyOf(agentId);
+        lock (gate)
+        {
+            EnsureLoaded();
+            if (FindStoredKey(key) is null)
+            {
+                return null; // unknown agent (an EMPTY list is reserved for KNOWN agents)
+            }
+
+            // Merge the per-(target, model) counters of every matching day. The target level
+            // uses the default comparer (RoutingTarget's own case-insensitive Equals/GetHashCode,
+            // mirroring TryGetAgent); the model level is case-SENSITIVE Ordinal (the stored
+            // ModelUsage.KeyOf contract).
+            var merged = new Dictionary<RoutingTarget, Dictionary<string, AgentUsageTotals>>();
+            foreach (var day in all)
+            {
+                var dayDate = DateOnly.FromDateTime(day.Date);
+                if (from is { } lower && dayDate < lower)
+                {
+                    continue;
+                }
+
+                if (to is { } upper && dayDate > upper)
+                {
+                    continue;
+                }
+
+                if (!day.Agents.TryGetValue(key, out var agentEntry))
+                {
+                    continue;
+                }
+
+                foreach (var (target, counters) in agentEntry.Targets)
+                {
+                    if (!merged.TryGetValue(target, out var models))
+                    {
+                        models = new Dictionary<string, AgentUsageTotals>(StringComparer.Ordinal);
+                        merged[target] = models;
+                    }
+
+                    foreach (var (model, modelCounters) in counters.Models)
+                    {
+                        var current = models.TryGetValue(model, out var found) ? found : ZeroTotals;
+                        models[model] = AddTotals(current, CountersToTotals(modelCounters));
+                    }
+                }
+            }
+
+            // Deterministic ordering (mirrors TryGetAgent): target name OrdinalIgnoreCase,
+            // then model key Ordinal.
+            return merged
+                .OrderBy(pair => pair.Key.Value, StringComparer.OrdinalIgnoreCase)
+                .SelectMany(pair => pair.Value
+                    .OrderBy(model => model.Key, StringComparer.Ordinal)
+                    .Select(model => new AgentUsageTargetModels(pair.Key, model.Key, model.Value)))
+                .ToList();
+        }
+    }
+
     /// <summary>
     /// Persists all day buckets (raw counters only) to the state file (creating the directory
     /// when necessary) via an atomic same-directory temp-file write (the

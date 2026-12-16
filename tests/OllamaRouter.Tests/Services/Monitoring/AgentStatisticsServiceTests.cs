@@ -314,6 +314,161 @@ public class AgentStatisticsServiceTests : IDisposable
         Assert.True(detail.LastSeenAt >= DateTimeOffset.UtcNow.AddHours(-2));
     }
 
+    [Fact]
+    public void TryGetAgent_DaysWithoutTheAgent_Skipped_MergesTheRest()
+    {
+        // Day iteration SKIPS stored days the agent does not appear in (the per-day
+        // TryGetValue-miss continue) and merges only the days it actually used.
+        var today = DateTime.Now.Date;
+        SeedFile(new[]
+        {
+            SeedDay(today.AddDays(-3), "agent-other", 2, 20, 2),
+            SeedDay(today.AddDays(-1), "agent-a", 5, 50, 5),
+        });
+
+        var sut = CreateSut();
+
+        var detail = sut.TryGetAgent("agent-a")!;
+        var day = Assert.Single(detail.Days);
+        Assert.Equal(today.AddDays(-1), day.Date);
+        Assert.Equal(new AgentUsageTotals(5, 50, 0, 5, 0), day.Totals);
+    }
+
+    // ------------------------------------------------------------------
+    //  TryGetAgentWindowTargetModels (task #197: windowed per-(target, model) wallet read)
+    // ------------------------------------------------------------------
+
+    [Fact]
+    public void TryGetAgentWindowTargetModels_UnknownAgentReturnsNull_KnownAgentOutsideWindowReturnsEmpty()
+    {
+        var today = DateTime.Now.Date;
+        SeedFile(new[] { SeedDayRows(today, ("agent-a", RoutingTarget.Local, "llama3", 100, 0, 10)) });
+
+        var sut = CreateSut();
+
+        // Unknown agent ⇒ null (an EMPTY list is reserved for KNOWN agents).
+        Assert.Null(sut.TryGetAgentWindowTargetModels("no-such-agent", null, null));
+
+        // Known agent, but no stored day inside [tomorrow..] ⇒ empty.
+        Assert.Empty(sut.TryGetAgentWindowTargetModels("agent-a", DateOnly.FromDateTime(today.AddDays(1)), null)!);
+        Assert.Empty(sut.TryGetAgentWindowTargetModels("agent-a", null, DateOnly.FromDateTime(today.AddDays(-1)))!);
+    }
+
+    [Fact]
+    public void TryGetAgentWindowTargetModels_InclusiveBounds_MergesMatchingDays_NullsAreUnbounded_InvertedIsEmpty()
+    {
+        var today = DateTime.Now.Date;
+        SeedFile(new[]
+        {
+            SeedDayRows(today.AddDays(-3), ("agent-a", RoutingTarget.Local, "llama3", 100, 0, 10)),
+            SeedDayRows(today.AddDays(-2), ("agent-a", RoutingTarget.Local, "llama3", 200, 50, 20)),
+            SeedDayRows(today.AddDays(-1), ("agent-a", RoutingTarget.Local, "llama3", 300, 0, 30)),
+        });
+
+        var sut = CreateSut();
+
+        // [today-3 .. today-1]: all three days INSIDE (inclusive bounds), merged into ONE row.
+        var all = sut.TryGetAgentWindowTargetModels(
+            "agent-a", DateOnly.FromDateTime(today.AddDays(-3)), DateOnly.FromDateTime(today.AddDays(-1)))!;
+        var row = Assert.Single(all);
+        Assert.Equal(RoutingTarget.Local, row.Target);
+        Assert.Equal("llama3", row.Model);
+        Assert.Equal(new AgentUsageTotals(3, 600, 50, 60, 0), row.Totals);
+
+        // from = today-2 (inclusive), to = null (unbounded): the -3 day is EXCLUDED.
+        var fromLower = sut.TryGetAgentWindowTargetModels("agent-a", DateOnly.FromDateTime(today.AddDays(-2)), null)!;
+        Assert.Equal(new AgentUsageTotals(2, 500, 50, 50, 0), Assert.Single(fromLower).Totals);
+
+        // from = null (unbounded), to = today-2 (inclusive): the -1 day is EXCLUDED.
+        var toUpper = sut.TryGetAgentWindowTargetModels("agent-a", null, DateOnly.FromDateTime(today.AddDays(-2)))!;
+        Assert.Equal(new AgentUsageTotals(2, 300, 50, 30, 0), Assert.Single(toUpper).Totals);
+
+        // Both null = ALL stored days.
+        var unbounded = sut.TryGetAgentWindowTargetModels("agent-a", null, null)!;
+        Assert.Equal(new AgentUsageTotals(3, 600, 50, 60, 0), Assert.Single(unbounded).Totals);
+
+        // from > to (both non-null) ⇒ naturally empty (KNOWN agent).
+        Assert.Empty(sut.TryGetAgentWindowTargetModels(
+            "agent-a", DateOnly.FromDateTime(today.AddDays(-1)), DateOnly.FromDateTime(today.AddDays(-3)))!);
+    }
+
+    [Fact]
+    public void TryGetAgentWindowTargetModels_AgentKeyIsCaseInsensitive_StatisticsStoredCasingUnchanged()
+    {
+        var today = DateTime.Now.Date;
+        SeedFile(new[] { SeedDayRows(today, ("Agent-A", RoutingTarget.Local, "llama3", 10, 0, 1)) });
+
+        var sut = CreateSut();
+
+        // The lookup is case-insensitive (AgentIdentity.KeyOf keying) — any casing hits.
+        var row = Assert.Single(sut.TryGetAgentWindowTargetModels("aGEnT-a", null, null)!);
+        Assert.Equal(new AgentUsageTotals(1, 10, 0, 1, 0), row.Totals);
+        Assert.Single(sut.TryGetAgentWindowTargetModels("AGENT-A", null, null)!);
+    }
+
+    [Fact]
+    public void TryGetAgentWindowTargetModels_TargetCaseVariantsMerge_DeterministicTargetThenModelOrder()
+    {
+        var today = DateTime.Now.Date;
+        SeedFile(new[]
+        {
+            // Case-variant targets of the SAME day merge case-insensitively (first-seen casing
+            // of the first matching day is emitted); model keys sort Ordinal within a target.
+            SeedDayRows(
+                today,
+                ("agent-a", new RoutingTarget("CLOUD"), "m-b", 5, 0, 5),
+                ("agent-a", new RoutingTarget("cloud"), "m-a", 7, 0, 7)),
+            // Multiple targets sort by name OrdinalIgnoreCase; within one target, models sort
+            // Ordinal ("m1" < "m10" < "m2" — NOT numeric).
+            SeedDayRows(
+                today.AddDays(-1),
+                ("agent-a", new RoutingTarget("zeta"), "m2", 1, 0, 1),
+                ("agent-a", new RoutingTarget("Alpha"), "m10", 1, 0, 1),
+                ("agent-a", new RoutingTarget("alpha"), "m1", 1, 0, 1)),
+        });
+
+        var sut = CreateSut();
+
+        var rows = sut.TryGetAgentWindowTargetModels("agent-a", null, null)!;
+
+        // Target order (OrdinalIgnoreCase): "Alpha" (merged with "alpha"), "CLOUD" (merged with
+        // "cloud"), "zeta"; model order within each target is Ordinal.
+        Assert.Equal(
+            new[] { "Alpha", "CLOUD", "zeta" },
+            rows.Select(r => r.Target.Value).Distinct(StringComparer.OrdinalIgnoreCase).ToArray());
+        Assert.Equal("CLOUD", rows.First(r => r.Target.Value.Equals("CLOUD", StringComparison.OrdinalIgnoreCase)).Target.Value);
+
+        var alpha = rows.Where(r => r.Target.Value.Equals("Alpha", StringComparison.OrdinalIgnoreCase)).ToList();
+        Assert.Equal(new[] { "m1", "m10" }, alpha.Select(r => r.Model).ToArray());
+        Assert.All(alpha, r => Assert.Equal(new AgentUsageTotals(1, 1, 0, 1, 0), r.Totals));
+
+        var cloud = rows.Where(r => r.Target.Value.Equals("CLOUD", StringComparison.OrdinalIgnoreCase)).ToList();
+        Assert.Equal(new[] { "m-a", "m-b" }, cloud.Select(r => r.Model).ToArray());
+        Assert.Equal(new AgentUsageTotals(1, 7, 0, 7, 0), cloud.Single(r => r.Model == "m-a").Totals);
+        Assert.Equal(new AgentUsageTotals(1, 5, 0, 5, 0), cloud.Single(r => r.Model == "m-b").Totals);
+
+        Assert.Single(rows, r => r.Target.Value.Equals("zeta", StringComparison.OrdinalIgnoreCase));
+    }
+
+    [Fact]
+    public void TryGetAgentWindowTargetModels_CrossDaySameTargetModel_MergesAcrossDays()
+    {
+        var today = DateTime.Now.Date;
+        SeedFile(new[]
+        {
+            SeedDayRows(
+                today.AddDays(-2),
+                ("agent-a", RoutingTarget.Cloud, "gpt-oss:20b", 1000, 250, 200),
+                ("agent-a", RoutingTarget.Cloud, "gpt-oss:20b", 500, 0, 100)), // same (target, model), same day
+            SeedDayRows(today, ("agent-a", RoutingTarget.Cloud, "gpt-oss:20b", 250, 0, 50)),
+        });
+
+        var sut = CreateSut();
+
+        var row = Assert.Single(sut.TryGetAgentWindowTargetModels("agent-a", null, null)!);
+        Assert.Equal(new AgentUsageTotals(3, 1750, 250, 350, 0), row.Totals);
+    }
+
     // ------------------------------------------------------------------
     //  Multi-day rollover + persistence round-trip (survives restarts)
     // ------------------------------------------------------------------
@@ -401,6 +556,20 @@ public class AgentStatisticsServiceTests : IDisposable
     }
 
     [Fact]
+    public void Load_NullJsonDocument_StartsEmpty_NoThrow()
+    {
+        // A valid JSON document that deserializes to null (the literal "null") is treated
+        // like an empty store (fail open — never thrown, never blocks startup).
+        File.WriteAllText(stateFilePath, "null");
+
+        var sut = CreateSut();
+
+        Assert.Empty(sut.GetSnapshot().Agents);
+        sut.Add(Entry("agent-a", RoutingTarget.Local, 10, 5)); // still usable
+        Assert.Single(sut.GetSnapshot().Agents);
+    }
+
+    [Fact]
     public void Load_MissingFile_IsASilentFirstRun()
     {
         var sut = CreateSut();
@@ -419,6 +588,21 @@ public class AgentStatisticsServiceTests : IDisposable
 
         Assert.Empty(Directory.GetFiles(tempDirectory));
         Assert.Single(sut.GetSnapshot().Agents); // the data lives on in memory
+    }
+
+    [Fact]
+    public void Save_StateFileIsDirectory_TempCleanedUp_NoThrow()
+    {
+        // A DIRECTORY at the state-file path makes the atomic File.Move fail (the same-directory
+        // temp write succeeds): the finally branch deletes the temp residue and the outer catch
+        // swallows the I/O error (Save never throws — the shutdown flush must not crash hosts).
+        Directory.CreateDirectory(stateFilePath);
+
+        var sut = CreateSut();
+        sut.Save();
+
+        Assert.Empty(Directory.GetFiles(tempDirectory, "agent-statistics.json.tmp-*")); // temp cleaned
+        Assert.True(Directory.Exists(stateFilePath)); // the blocker is untouched
     }
 
     // ------------------------------------------------------------------
@@ -544,6 +728,46 @@ public class AgentStatisticsServiceTests : IDisposable
 
     private void SeedFile(IEnumerable<AgentStatisticsDate> days) =>
         File.WriteAllText(stateFilePath, JsonSerializer.Serialize(days.ToList(), OllamaRouter.Serialization.OllamaRouterJsonSerializerContext.Default.ListAgentStatisticsDate));
+
+    // Task #197: flexible per-(agent, target, model) day seeding for the windowed read-model
+    // tests (SeedDay is fixed to Local/llama3). Rows sharing (agent, target) MERGE into one
+    // target entry; rows sharing (agent, target, model) ACCUMULATE (mirroring Add's counter
+    // semantics). Elapsed stays 0 (the window read model is token-driven).
+    private static AgentStatisticsDate SeedDayRows(
+        DateTime date,
+        params (string Agent, RoutingTarget Target, string Model, int Input, int Cached, int Output)[] rows)
+    {
+        var day = new AgentStatisticsDate { Date = date };
+        foreach (var (agent, target, model, input, cached, output) in rows)
+        {
+            var agentEntry = day.Agents.GetOrAdd(agent, _ => new AgentStatisticsEntry
+            {
+                LastSeenUtc = new DateTimeOffset(DateTime.SpecifyKind(date, DateTimeKind.Utc), TimeSpan.Zero)
+            });
+            var counters = agentEntry.Targets.GetOrAdd(target, _ => new AgentStatisticsCounters { TotalRequests = 1 });
+
+            if (counters.Models.TryGetValue(model, out var existing))
+            {
+                existing.TotalRequests++;
+                existing.TotalInputTokens += input;
+                existing.TotalCachedInputTokens += cached;
+                existing.TotalOutputTokens += output;
+            }
+            else
+            {
+                counters.Models[model] = new AgentStatisticsCounters
+                {
+                    TotalRequests = 1,
+                    TotalInputTokens = input,
+                    TotalCachedInputTokens = cached,
+                    TotalOutputTokens = output,
+                    TotalElapsedMilliseconds = 0
+                };
+            }
+        }
+
+        return day;
+    }
 
     // Gives fire-and-forget saves (Task.Run) time to finish so the state file is stable to read.
     private static void WaitForPendingSaves() => Thread.Sleep(250);

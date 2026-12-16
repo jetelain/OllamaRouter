@@ -1,3 +1,5 @@
+using OllamaRouter.Services.Routing;
+
 namespace OllamaRouter.Services.Monitoring;
 
 /// <summary>
@@ -43,6 +45,19 @@ public interface IAgentStatisticsService
     /// a zero-totals record when the agent is known but no stored day falls inside the window.
     /// </summary>
     AgentUsageTotals? TryGetAgentTotals(string agentId, DateOnly from, DateOnly to);
+
+    /// <summary>
+    /// FAST in-memory windowed per-<c>(Target, Model)</c> read (no disk I/O; task #197) for the
+    /// Virtual Wallet evaluator: the agent's raw counters summed per target/model pair over the
+    /// INCLUSIVE calendar-day window <paramref name="from"/>…<paramref name="to"/> (a <c>null</c>
+    /// bound is unbounded on that side; both <c>null</c> = ALL stored days; <c>from</c> &gt;
+    /// <c>to</c> is naturally empty). The <c>agentId</c> is resolved CASE-INSENSITIVELY (the
+    /// shared <see cref="AgentIdentity.KeyOf"/> keying). <c>null</c> when the agent is UNKNOWN;
+    /// an EMPTY list when the agent is known but no stored day falls inside the window. Rows are
+    /// merged across all matching days and deterministically ordered by target name
+    /// (OrdinalIgnoreCase) then model key (Ordinal).
+    /// </summary>
+    IReadOnlyList<AgentUsageTargetModels>? TryGetAgentWindowTargetModels(string agentId, DateOnly? from, DateOnly? to);
 }
 
 /// <summary>
@@ -89,6 +104,16 @@ public sealed record AgentUsageDay(DateTime Date, AgentUsageTotals Totals);
 /// lifetime raw counters. Raw counters only (no cost figures — D3).
 /// </summary>
 public sealed record AgentUsageModel(string Model, AgentUsageTotals Totals);
+
+/// <summary>
+/// One <c>(Target, Model)</c> row of an agent's windowed raw counters (task #197, the read
+/// model of <see cref="IAgentStatisticsService.TryGetAgentWindowTargetModels"/>): the stored
+/// target (first-seen casing of the first matching day; case-insensitive grouping), the stored
+/// model key (raw trimmed name; <see cref="ModelUsage.FallbackKey"/> for model-less data) and
+/// the counters summed across ALL matching days. Raw counters only (no cost figures — the
+/// wallet evaluator prices the rows at read time through <c>IModelPricingService</c>).
+/// </summary>
+public sealed record AgentUsageTargetModels(RoutingTarget Target, string Model, AgentUsageTotals Totals);
 
 /// <summary>
 /// One target of one agent's LIFETIME breakdown (task #179): the stored target name, the

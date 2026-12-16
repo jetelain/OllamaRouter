@@ -361,6 +361,20 @@ public sealed class OllamaRouterOptions
     public ModelCatalogOptions ModelCatalog { get; set; } = new();
 
     /// <summary>
+    /// Per-agent Virtual Wallet configuration (task #197): per-agent (and optional <c>"*"</c>
+    /// wildcard) paid-cloud budget policies — a cumulative <c>GlobalLimitUsd</c> cap plus a
+    /// rolling <c>WindowLimitUsd</c> per <c>WindowDays</c> days temporal cap — and the wallet-GLOBAL
+    /// <see cref="WalletOptions.EstimatedOutputTokens"/> pre-flight estimate. Agents with no
+    /// explicit policy and no matching <c>"*"</c> wildcard are UNLIMITED (no gate, no wallet
+    /// telemetry — enforced by the consumers, task #199). LIVE: the wallet evaluator reads
+    /// <c>IOptionsMonitor&lt;OllamaRouterOptions&gt;.CurrentValue.Wallets</c> per evaluation, so a
+    /// <c>config/config.json</c> change (<c>OllamaRouter:Wallets</c>) applies without a restart.
+    /// Durable per-agent adjustments/resets are NOT config — they live in <c>state/wallets.json</c>
+    /// (<see cref="Services.Wallets.IAgentWalletService"/>).
+    /// </summary>
+    public WalletOptions Wallets { get; set; } = new();
+
+    /// <summary>
     /// Returns the effective fleet target list: the configured <see cref="Targets"/> in order
     /// (skipping invalid entries with a null/empty <c>Name</c> or <c>Url</c>, logging a warning
     /// for each skipped entry), or — when no targets are configured — a synthesized legacy list
@@ -567,6 +581,8 @@ public sealed class OllamaRouterOptions
         ApiSecurity.Normalize();
         ModelCatalog ??= new();
         ModelCatalog.Normalize();
+        Wallets ??= new();
+        Wallets.Normalize();
     }
 }
 
@@ -1408,5 +1424,178 @@ public sealed class ModelCatalogOptions
         {
             HttpTimeoutSeconds = MaxHttpTimeoutSeconds;
         }
+    }
+}
+
+/// <summary>
+/// Enforcement level of a Virtual Wallet policy (task #197). <see cref="Warn"/> is the
+/// DEFAULT (a policy with an unspecified <c>Enforcement</c> normalizes to it): over-limit
+/// evaluations surface a warning status but NEVER block traffic (cost visibility only).
+/// <see cref="BlockCloud"/> and <see cref="StrictBlock"/> reject over-budget cloud estimates
+/// (the routing middleware, task #199, maps the two blocking levels onto its dispatch
+/// behaviour); both are indistinguishable to the wallet evaluator itself.
+/// </summary>
+public enum WalletEnforcement
+{
+    /// <summary>Cost visibility only: over-limit requests are evaluated as <c>warn</c>, never blocked.</summary>
+    Warn = 0,
+
+    /// <summary>Over-budget cloud estimates are blocked (the default blocking level).</summary>
+    BlockCloud = 1,
+
+    /// <summary>Strict blocking level (reserved for the stricter consumer semantics of task #199).</summary>
+    StrictBlock = 2,
+}
+
+/// <summary>
+/// Per-agent Virtual Wallet configuration (<c>OllamaRouter:Wallets</c>, task #197): the
+/// per-agent budget policies plus the wallet-GLOBAL pre-flight output-token estimate. The
+/// <see cref="Agents"/> dictionary is re-keyed with an OrdinalIgnoreCase comparer by
+/// <see cref="Normalize"/> (the config binder creates a case-SENSITIVE instance); the reserved
+/// <c>"*"</c> key is the wildcard default policy applied to agents without an explicit entry.
+/// Normalization is idempotent and never throws (the same contract as the other option
+/// clamps); <see cref="OllamaRouterOptionsNormalizer"/> re-applies it on every bind/reload, so
+/// the rules are live through <c>IOptionsMonitor&lt;OllamaRouterOptions&gt;</c>.
+/// </summary>
+public sealed class WalletOptions
+{
+    /// <summary>
+    /// The wallet-GLOBAL assumed output-token count (default 1024) used by callers (the task
+    /// #199 routing middleware and the image-routing gate) for pre-flight cost estimation when
+    /// reserving budget: the real prompt-token estimate comes from the buffered request body,
+    /// the OUTPUT side is unknown before dispatch.
+    /// </summary>
+    public const int DefaultEstimatedOutputTokens = 1024;
+
+    /// <summary>
+    /// The reserved wildcard key: the policy applied to every agent WITHOUT an explicit entry
+    /// in <see cref="Agents"/> (matched only when no exact key matches; <see cref="Normalize"/>
+    /// preserves it verbatim — an agent key can never collide with it). The template key itself
+    /// is not an agent and is excluded from <see cref="Services.Wallets.IAgentWalletService.GetAllStatuses"/>.
+    /// </summary>
+    public const string WildcardKey = "*";
+
+    /// <summary>
+    /// Per-agent budget policies, keyed by the agent identity (case-INSENSITIVE after
+    /// <see cref="Normalize"/> re-keying; keys pass through <see cref="AgentIdentity.KeyOf"/> —
+    /// trimmed, 256-char truncated — so policy keys align with the statistics keys; blank
+    /// keys are DROPPED, never mapped to <c>"_unattributed"</c>). The optional <c>"*"</c>
+    /// entry is the wildcard default for agents without an explicit policy.
+    /// </summary>
+    public Dictionary<string, AgentWalletPolicyOptions> Agents { get; set; } = new(StringComparer.OrdinalIgnoreCase);
+
+    /// <summary>
+    /// Wallet-GLOBAL assumed OUTPUT-token count for pre-flight cost estimation (see
+    /// <see cref="DefaultEstimatedOutputTokens"/>). Non-positive values normalize to the
+    /// default. LIVE: consumers read it per pre-flight from <c>IOptionsMonitor</c>.
+    /// </summary>
+    public int EstimatedOutputTokens { get; set; } = DefaultEstimatedOutputTokens;
+
+    /// <summary>
+    /// Normalizes the section after config binding (idempotent, never throws): re-keys
+    /// <see cref="Agents"/> case-insensitively via <see cref="AgentIdentity.KeyOf"/> (dropping
+    /// blank keys, preserving <c>"*"</c>), clamps each policy through
+    /// <see cref="AgentWalletPolicyOptions.Normalize"/> and resets a non-positive
+    /// <see cref="EstimatedOutputTokens"/> to <see cref="DefaultEstimatedOutputTokens"/>.
+    /// </summary>
+    public void Normalize()
+    {
+        if (EstimatedOutputTokens <= 0)
+        {
+            EstimatedOutputTokens = DefaultEstimatedOutputTokens;
+        }
+
+        if (Agents is { Count: > 0 })
+        {
+            var normalized = new Dictionary<string, AgentWalletPolicyOptions>(StringComparer.OrdinalIgnoreCase);
+            foreach (var (rawKey, policy) in Agents)
+            {
+                if (policy is null)
+                {
+                    continue;
+                }
+
+                // A blank key is INVALID (dropped) — it must never become the well-known
+                // "_unattributed" statistics row via KeyOf; a literal "_unattributed" key is
+                // unaffected. "*" passes through KeyOf unchanged (non-blank, within the cap).
+                if (string.IsNullOrWhiteSpace(rawKey))
+                {
+                    continue;
+                }
+
+                var key = AgentIdentity.KeyOf(rawKey);
+                policy.Normalize();
+                normalized[key] = policy;
+            }
+
+            Agents = normalized;
+        }
+    }
+}
+
+/// <summary>
+/// One agent's Virtual Wallet budget policy (task #197; <c>OllamaRouter:Wallets:Agents:{agent}</c>).
+/// Both caps are OPTIONAL and can be active simultaneously — the tighter remaining budget
+/// governs (<c>min(globalRemaining, windowRemaining)</c>). A policy with no caps at all is a
+/// valid "policy exists but budget is unlimited" shape (enforcement/telemetry still applies).
+/// An agent with NO policy (and no <c>"*"</c> wildcard) has no gate at all — unlimited.
+/// </summary>
+public sealed class AgentWalletPolicyOptions
+{
+    /// <summary>
+    /// Cumulative paid-cloud spend limit in USD (null = no global cap). The effective budget is
+    /// <c>GlobalLimitUsd + CreditAdjustmentUsd</c> where the adjustment is the operator's durable
+    /// top-up from <c>state/wallets.json</c> (may be negative — an operator debit is legal);
+    /// consumption is the agent's paid-cloud spend since <c>GlobalResetDate ?? start-of-time</c>
+    /// (a reset only moves the measurement start point — the top-up SURVIVES it until changed
+    /// or the wallet is cleared).
+    /// </summary>
+    public double? GlobalLimitUsd { get; set; }
+
+    /// <summary>
+    /// Rolling temporal spend limit in USD (null = no window cap). ACTIVE only together with a
+    /// non-null <see cref="WindowDays"/> (evaluator-side conjunction; the fields stay independent
+    /// so normalization remains idempotent): the spend over the inclusive window
+    /// <c>[today.AddDays(-(WindowDays - 1)) .. today]</c> is compared against this limit.
+    /// </summary>
+    public double? WindowLimitUsd { get; set; }
+
+    /// <summary>
+    /// The rolling window length in days (null = no window cap). Must be &gt;= 1; values &lt; 1
+    /// normalize to null (cap disabled).
+    /// </summary>
+    public int? WindowDays { get; set; }
+
+    /// <summary>
+    /// Enforcement level; <c>null</c> (unspecified) normalizes to <see cref="WalletEnforcement.Warn"/>
+    /// — a policy never blocks traffic unless blocking is explicitly configured.
+    /// </summary>
+    public WalletEnforcement? Enforcement { get; set; }
+
+    /// <summary>
+    /// Normalizes one policy after config binding (idempotent, never throws): non-finite or
+    /// negative <see cref="GlobalLimitUsd"/>/<see cref="WindowLimitUsd"/> reset to null (cap
+    /// disabled — mirrors the <c>PricingOptions.ClampRate</c> invalid→null convention),
+    /// <see cref="WindowDays"/> &lt; 1 resets to null and an unspecified <see cref="Enforcement"/>
+    /// defaults to <see cref="WalletEnforcement.Warn"/>.
+    /// </summary>
+    public void Normalize()
+    {
+        if (GlobalLimitUsd is { } global && (!double.IsFinite(global) || global < 0))
+        {
+            GlobalLimitUsd = null;
+        }
+
+        if (WindowLimitUsd is { } window && (!double.IsFinite(window) || window < 0))
+        {
+            WindowLimitUsd = null;
+        }
+
+        if (WindowDays is { } days && days < 1)
+        {
+            WindowDays = null;
+        }
+
+        Enforcement ??= WalletEnforcement.Warn;
     }
 }

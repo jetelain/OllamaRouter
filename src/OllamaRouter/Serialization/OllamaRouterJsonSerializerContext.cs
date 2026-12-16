@@ -24,11 +24,15 @@ using OllamaRouter.Services.Models;
 using OllamaRouter.Services.Benchmarking;
 using OllamaRouter.Services.Hardware;
 using OllamaRouter.Services.Recommendations;
+using OllamaRouter.Services.Wallets;
 
 namespace OllamaRouter.Serialization;
 
 [JsonSourceGenerationOptions(WriteIndented = true, PropertyNameCaseInsensitive = true)]
 [JsonSerializable(typeof(Dictionary<string, bool>))]
+// Task #197: durable wallet adjustments (state/wallets.json) — agent key → top-up/reset entry
+// (STJ handles DateOnly? natively; source-generated = Native AOT-safe).
+[JsonSerializable(typeof(Dictionary<string, WalletStateEntry>))]
 [JsonSerializable(typeof(Dictionary<string, ActivityStatisticsTotals>))]
 [JsonSerializable(typeof(List<ActivityStatisticsDate>))]
 [JsonSerializable(typeof(OllamaErrorResponse))]

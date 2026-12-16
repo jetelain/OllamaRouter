@@ -988,6 +988,241 @@ public class OllamaRouterOptionsTests
         Assert.Equal(["Local", "AIServer1", "Cloud"], withoutCloudResult.Select(t => t.Value).ToList());
     }
 
+    // ------------------------------------------------------------------
+    //  Task #197: Wallets normalization (OllamaRouter:Wallets)
+    // ------------------------------------------------------------------
+
+    [Fact]
+    public void Normalize_Wallets_EnforcementUnspecifiedDefaultsToWarn_ExplicitValuesPreserved()
+    {
+        var options = new OllamaRouterOptions
+        {
+            Wallets =
+            {
+                Agents =
+                {
+                    ["warn-agent"] = new AgentWalletPolicyOptions { GlobalLimitUsd = 5 },
+                    ["block-agent"] = new AgentWalletPolicyOptions { Enforcement = WalletEnforcement.BlockCloud },
+                    ["strict-agent"] = new AgentWalletPolicyOptions { Enforcement = WalletEnforcement.StrictBlock }
+                }
+            }
+        };
+
+        options.Normalize();
+
+        Assert.Equal(WalletEnforcement.Warn, options.Wallets.Agents["warn-agent"].Enforcement);
+        Assert.Equal(WalletEnforcement.BlockCloud, options.Wallets.Agents["block-agent"].Enforcement);
+        Assert.Equal(WalletEnforcement.StrictBlock, options.Wallets.Agents["strict-agent"].Enforcement);
+    }
+
+    [Fact]
+    public void Normalize_Wallets_EstimatedOutputTokens_NonPositiveResetsToDefault_PositiveKept()
+    {
+        var zero = new OllamaRouterOptions { Wallets = { EstimatedOutputTokens = 0 } };
+        var negative = new OllamaRouterOptions { Wallets = { EstimatedOutputTokens = -5 } };
+        var positive = new OllamaRouterOptions { Wallets = { EstimatedOutputTokens = 2048 } };
+
+        zero.Normalize();
+        negative.Normalize();
+        positive.Normalize();
+
+        Assert.Equal(WalletOptions.DefaultEstimatedOutputTokens, zero.Wallets.EstimatedOutputTokens);
+        Assert.Equal(WalletOptions.DefaultEstimatedOutputTokens, negative.Wallets.EstimatedOutputTokens);
+        Assert.Equal(2048, positive.Wallets.EstimatedOutputTokens);
+        Assert.Equal(1024, WalletOptions.DefaultEstimatedOutputTokens);
+    }
+
+    [Fact]
+    public void Normalize_Wallets_Limits_NonFiniteOrNegativeResetToNull_ZeroAndPositiveKept()
+    {
+        var options = new OllamaRouterOptions
+        {
+            Wallets =
+            {
+                Agents =
+                {
+                    ["bad"] = new AgentWalletPolicyOptions
+                    {
+                        GlobalLimitUsd = double.NaN,
+                        WindowLimitUsd = -0.01
+                    },
+                    ["infinite"] = new AgentWalletPolicyOptions
+                    {
+                        GlobalLimitUsd = double.PositiveInfinity,
+                        WindowLimitUsd = double.NegativeInfinity
+                    },
+                    ["valid"] = new AgentWalletPolicyOptions
+                    {
+                        GlobalLimitUsd = 0, // a zero cap is legal (blocks everything immediately)
+                        WindowLimitUsd = 12.5
+                    }
+                }
+            }
+        };
+
+        options.Normalize();
+
+        Assert.Null(options.Wallets.Agents["bad"].GlobalLimitUsd);
+        Assert.Null(options.Wallets.Agents["bad"].WindowLimitUsd);
+        Assert.Null(options.Wallets.Agents["infinite"].GlobalLimitUsd);
+        Assert.Null(options.Wallets.Agents["infinite"].WindowLimitUsd);
+        Assert.Equal(0, options.Wallets.Agents["valid"].GlobalLimitUsd);
+        Assert.Equal(12.5, options.Wallets.Agents["valid"].WindowLimitUsd);
+    }
+
+    [Fact]
+    public void Normalize_Wallets_WindowDays_LessThanOneResetsToNull_ValidKept()
+    {
+        var options = new OllamaRouterOptions
+        {
+            Wallets =
+            {
+                Agents =
+                {
+                    ["zero-days"] = new AgentWalletPolicyOptions { WindowLimitUsd = 5, WindowDays = 0 },
+                    ["neg-days"] = new AgentWalletPolicyOptions { WindowLimitUsd = 5, WindowDays = -3 },
+                    ["one-day"] = new AgentWalletPolicyOptions { WindowLimitUsd = 5, WindowDays = 1 },
+                    ["week"] = new AgentWalletPolicyOptions { WindowLimitUsd = 5, WindowDays = 7 }
+                }
+            }
+        };
+
+        options.Normalize();
+
+        Assert.Null(options.Wallets.Agents["zero-days"].WindowDays);
+        Assert.Null(options.Wallets.Agents["neg-days"].WindowDays);
+        Assert.Equal(1, options.Wallets.Agents["one-day"].WindowDays);
+        Assert.Equal(7, options.Wallets.Agents["week"].WindowDays);
+        // The limit fields stay independent (the cap is ACTIVE only when BOTH are set —
+        // an evaluator-side conjunction that keeps normalization idempotent).
+        Assert.Equal(5, options.Wallets.Agents["zero-days"].WindowLimitUsd);
+    }
+
+    [Fact]
+    public void Normalize_Wallets_AgentKeys_ReKeyedCaseInsensitive_LongTruncated_BlankDropped_WildcardPreserved()
+    {
+        var longKey = new string('x', 300);
+        var options = new OllamaRouterOptions
+        {
+            Wallets =
+            {
+                Agents =
+                {
+                    ["  MixedCase  "] = new AgentWalletPolicyOptions { GlobalLimitUsd = 1 },
+                    [longKey] = new AgentWalletPolicyOptions { GlobalLimitUsd = 2 },
+                    ["   "] = new AgentWalletPolicyOptions { GlobalLimitUsd = 3 }, // blank ⇒ DROPPED
+                    [WalletOptions.WildcardKey] = new AgentWalletPolicyOptions { GlobalLimitUsd = 4 }
+                }
+            }
+        };
+
+        options.Normalize();
+
+        // Keys are trimmed, case-insensitively keyed and (for long keys) truncated to the
+        // AgentIdentity.KeyOf 256-char cap so policy keys align with statistics keys.
+        Assert.Equal(StringComparer.OrdinalIgnoreCase, options.Wallets.Agents.Comparer);
+        Assert.True(options.Wallets.Agents.ContainsKey("mixedcase"));
+        Assert.True(options.Wallets.Agents.ContainsKey("MIXEDCASE"));
+        Assert.True(options.Wallets.Agents.ContainsKey(longKey[..256]));
+        Assert.False(options.Wallets.Agents.ContainsKey("_unattributed")); // a blank key NEVER becomes the well-known row
+        Assert.Equal(3, options.Wallets.Agents.Count); // mixedcase + truncated + "*"
+
+        // The wildcard template survives verbatim.
+        Assert.Equal(4, options.Wallets.Agents[WalletOptions.WildcardKey].GlobalLimitUsd);
+        Assert.Equal(1, options.Wallets.Agents["MixedCase"].GlobalLimitUsd);
+        Assert.Equal(2, options.Wallets.Agents[longKey[..256]].GlobalLimitUsd);
+    }
+
+    [Fact]
+    public void Normalize_Wallets_DoubleNormalizeIsIdempotent()
+    {
+        var options = new OllamaRouterOptions
+        {
+            Wallets =
+            {
+                EstimatedOutputTokens = -1,
+                Agents =
+                {
+                    [" agent-a "] = new AgentWalletPolicyOptions
+                    {
+                        GlobalLimitUsd = -5,
+                        WindowLimitUsd = double.NaN,
+                        WindowDays = 0,
+                        Enforcement = null
+                    },
+                    [WalletOptions.WildcardKey] = new AgentWalletPolicyOptions { GlobalLimitUsd = 9 }
+                }
+            }
+        };
+
+        options.Normalize();
+        var first = CloneSnapshot(options);
+        options.Normalize();
+        var second = CloneSnapshot(options);
+
+        Assert.Equal(first, second);
+        Assert.Equal(WalletOptions.DefaultEstimatedOutputTokens, options.Wallets.EstimatedOutputTokens);
+        Assert.Single(options.Wallets.Agents, pair => pair.Key != WalletOptions.WildcardKey);
+        var policy = options.Wallets.Agents["agent-a"];
+        Assert.Null(policy.GlobalLimitUsd);
+        Assert.Null(policy.WindowLimitUsd);
+        Assert.Null(policy.WindowDays);
+        Assert.Equal(WalletEnforcement.Warn, policy.Enforcement);
+        Assert.Equal(9, options.Wallets.Agents[WalletOptions.WildcardKey].GlobalLimitUsd);
+    }
+
+    [Fact]
+    public void Normalize_Wallets_NullPolicyEntry_Dropped_ValidEntriesKept()
+    {
+        // An explicitly null policy entry (e.g. a JSON "agent": null) is DROPPED — Normalize
+        // must never NRE on it; valid entries survive with their defaults applied.
+        var options = new OllamaRouterOptions
+        {
+            Wallets =
+            {
+                Agents =
+                {
+                    ["null-agent"] = null!,
+                    ["valid-agent"] = new AgentWalletPolicyOptions { GlobalLimitUsd = 3 }
+                }
+            }
+        };
+
+        options.Normalize();
+
+        Assert.False(options.Wallets.Agents.ContainsKey("null-agent"));
+        Assert.Equal(3, options.Wallets.Agents["valid-agent"].GlobalLimitUsd);
+        Assert.Equal(WalletEnforcement.Warn, options.Wallets.Agents["valid-agent"].Enforcement);
+    }
+
+    [Fact]
+    public void Normalize_ApiSecurity_KeyRotationHours_NonPositiveResetsToDefault_PositiveKept()
+    {
+        var zero = new OllamaRouterOptions { ApiSecurity = { DefaultKeyRotationHours = 0 } };
+        var negative = new OllamaRouterOptions { ApiSecurity = { DefaultKeyRotationHours = -3 } };
+        var positive = new OllamaRouterOptions { ApiSecurity = { DefaultKeyRotationHours = 48 } };
+
+        zero.Normalize();
+        negative.Normalize();
+        positive.Normalize();
+
+        Assert.Equal(24, zero.ApiSecurity.DefaultKeyRotationHours);
+        Assert.Equal(24, negative.ApiSecurity.DefaultKeyRotationHours);
+        Assert.Equal(48, positive.ApiSecurity.DefaultKeyRotationHours);
+    }
+
+    private static (int EstimatedOutputTokens, string Keys, string Payload) CloneSnapshot(OllamaRouterOptions options)
+    {
+        var wallets = options.Wallets;
+        var keys = string.Join(",", wallets.Agents.Keys.OrderBy(k => k, StringComparer.Ordinal));
+        var payload = string.Join(",", wallets.Agents.Keys.OrderBy(k => k, StringComparer.Ordinal).Select(k =>
+        {
+            var policy = wallets.Agents[k];
+            return $"{policy.GlobalLimitUsd}|{policy.WindowLimitUsd}|{policy.WindowDays}|{policy.Enforcement}";
+        }));
+        return (wallets.EstimatedOutputTokens, keys, payload);
+    }
+
     private sealed class CapturingLogger : ILogger
     {
         private readonly List<string> warnings;
