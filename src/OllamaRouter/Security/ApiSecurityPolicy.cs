@@ -28,6 +28,12 @@ namespace OllamaRouter.Security;
 /// explicit hardware probe (task #143: <c>POST /api/router/fleet/hardware/{targetName}/probe</c>
 /// — like the hardware PUT it is an admin operation, with the extra property that it
 /// launches an outbound ssh to a remote target, so it must never be reachable keyless).
+/// The Virtual Wallet management surface (task #200): the exact collection route
+/// <c>/api/router/wallets</c> (PUT/POST/DELETE — POST defensive; only GET is mapped there)
+/// and the slash-tolerant prefix <c>/api/router/wallets/{tail}</c> (PUT/POST/DELETE — the
+/// catch-all accepts multi-segment ids and the terminal <c>{tail}</c> adjust shape; POST is
+/// protected UNCONDITIONALLY so the emitted OpenAPI template <c>/api/router/wallets/{tail}</c>
+/// matches the rule). The GET reads (list + single) stay keyless like the other monitor reads.
 /// </para>
 /// <para>
 /// Explicitly NOT in the default set: <c>POST /targets</c> (monitor availability toggle —
@@ -137,6 +143,24 @@ public static class ApiSecurityPolicy
             return method == "POST";
         }
 
+        // Virtual Wallet management (task #200): the mutating surface requires an API key;
+        // the GET reads (list + single) stay keyless like the other monitor reads. The exact
+        // collection route — PUT/POST/DELETE protected (POST defensive; only GET is mapped).
+        if (string.Equals(path, "/api/router/wallets", StringComparison.OrdinalIgnoreCase))
+        {
+            return method is "PUT" or "POST" or "DELETE";
+        }
+
+        // Per-agent wallet routes: slash-TOLERANT prefix + ONE-OR-MORE segments — the
+        // catch-all routes match multi-segment ids (AgentIdentity.KeyOf imposes no slash
+        // constraint) and the adjust action arrives as .../{tail}/adjust. POST is protected
+        // UNCONDITIONALLY (its only mapped surface is the adjust action; the emitted
+        // OpenAPI template /api/router/wallets/{tail} must match the same rule).
+        if (IsWalletAgentPath(path))
+        {
+            return method is "PUT" or "POST" or "DELETE";
+        }
+
         // ---- Template routes (fixed prefix + exactly one non-empty segment) ----
         if (TryGetSingleSegment(path, "/api/router/targets/", out _))
         {
@@ -172,6 +196,19 @@ public static class ApiSecurityPolicy
         }
 
         return false;
+    }
+
+    /// <summary>
+    /// True when <paramref name="path"/> starts with <c>/api/router/wallets/</c>
+    /// (case-insensitive) followed by ONE-OR-MORE segments (slash-tolerant — the wallet
+    /// catch-all routes accept multi-segment agent ids and the trailing <c>/adjust</c>
+    /// shape; task #200).
+    /// </summary>
+    private static bool IsWalletAgentPath(string path)
+    {
+        const string prefix = "/api/router/wallets/";
+        return path.Length > prefix.Length &&
+               path.StartsWith(prefix, StringComparison.OrdinalIgnoreCase);
     }
 
     /// <summary>

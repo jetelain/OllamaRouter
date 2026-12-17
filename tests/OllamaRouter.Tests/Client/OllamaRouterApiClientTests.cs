@@ -19,6 +19,7 @@ using OllamaRouter.Endpoints.RouterApi.SessionAffinity;
 using OllamaRouter.Endpoints.RouterApi.Sessions;
 using OllamaRouter.Endpoints.RouterApi.Targets;
 using OllamaRouter.Endpoints.RouterApi.Vram;
+using OllamaRouter.Endpoints.RouterApi.Wallets;
 using OllamaRouter.Options;
 using OllamaRouter.Security;
 using OllamaRouter.Services.Benchmarking;
@@ -245,6 +246,21 @@ public sealed class OllamaRouterApiClientTests : IDisposable
         Assert.Equal(HttpStatusCode.NotFound, exception.Status);
         Assert.Equal("model not found: nope", exception.Error);
         Assert.Equal("/api/router/models/uninstall", Assert.Single(handler.Requests).PathAndQuery);
+    }
+
+    [Fact]
+    public async Task GetWalletAsync_404UnknownAgent_SurfacesOllamaRouterApiException()
+    {
+        var handler = new FakeHttpMessageHandler(_ => JsonResponse(HttpStatusCode.NotFound,
+            """{"error":"wallet not found: ghost"}"""));
+        using var client = CreateClient(handler);
+
+        var exception = await Assert.ThrowsAsync<OllamaRouterApiException>(() =>
+            client.GetWalletAsync("ghost"));
+
+        Assert.Equal(HttpStatusCode.NotFound, exception.Status);
+        Assert.Equal("wallet not found: ghost", exception.Error);
+        Assert.Equal("/api/router/wallets/ghost", Assert.Single(handler.Requests).PathAndQuery);
     }
 
     [Fact]
@@ -502,6 +518,11 @@ public sealed class OllamaRouterApiClientTests : IDisposable
     [InlineData("ReleaseSessionAffinityAsync")]
     [InlineData("GetAgentsAsync")]
     [InlineData("GetAgentDetailAsync")]
+    [InlineData("GetWalletsAsync")]
+    [InlineData("GetWalletAsync")]
+    [InlineData("SetWalletPolicyAsync")]
+    [InlineData("AdjustWalletAsync")]
+    [InlineData("DeleteWalletPolicyAsync")]
     [InlineData("GetApiKeysAsync")]
     [InlineData("CreateApiKeyAsync")]
     [InlineData("DeleteApiKeyAsync")]
@@ -1095,6 +1116,66 @@ public sealed class OllamaRouterApiClientTests : IDisposable
                 Assert.Equal("Local", target.Target);
                 Assert.Equal(8192, target.MaxContextCeiling);
             }),
+
+        // Virtual Wallet management API (task #200): route-table round-trips (exact wire
+        // paths, bodies and response parsing; slashes in agent ids survive as literal slashes —
+        // the client-side EscapeDataSegment contract, catch-all compatible).
+        ["GetWalletsAsync"] = new(
+            "GET", "/api/router/wallets", null, null, HttpStatusCode.OK, WalletListJson,
+            async client => await client.GetWalletsAsync(),
+            result =>
+            {
+                var r = (RouterWalletListResponse)result!;
+                Assert.Equal(1, r.Count);
+                Assert.Equal("team/alpha", r.Wallets[0].AgentId);
+                Assert.Equal("blocked", r.Wallets[0].Status);
+                Assert.Equal("block-cloud", r.Wallets[0].Policy!.Enforcement);
+            }),
+
+        ["GetWalletAsync"] = new(
+            "GET", "/api/router/wallets/team/alpha", null, null, HttpStatusCode.OK, WalletItemJson,
+            async client => await client.GetWalletAsync("team/alpha"),
+            result =>
+            {
+                var r = (RouterWalletItem)result!;
+                Assert.Equal("team/alpha", r.AgentId);
+                Assert.Equal("2026-12-01", r.GlobalResetDate!.Value.ToString("yyyy-MM-dd"));
+                Assert.Equal(4.5, r.GlobalRemainingUsd);
+            }),
+
+        ["SetWalletPolicyAsync"] = new(
+            "PUT", "/api/router/wallets/team/alpha",
+            """{"globalLimitUsd":10,"windowLimitUsd":5,"windowDays":7,"enforcement":"strict-block"}""",
+            null, HttpStatusCode.OK, WalletMutationJson,
+            async client => await client.SetWalletPolicyAsync("team/alpha", new SetWalletPolicyRequest
+            {
+                GlobalLimitUsd = 10,
+                WindowLimitUsd = 5,
+                WindowDays = 7,
+                Enforcement = "strict-block"
+            }),
+            result =>
+            {
+                var r = (RouterWalletMutationResponse)result!;
+                Assert.True(r.Success);
+                Assert.Equal("team/alpha", r.Wallet!.AgentId);
+            }),
+
+        ["AdjustWalletAsync"] = new(
+            "POST", "/api/router/wallets/team/alpha/adjust",
+            """{"addUsd":-2.5,"setAdjustmentUsd":null,"resetGlobal":true}""",
+            null, HttpStatusCode.OK, WalletMutationJson,
+            async client => await client.AdjustWalletAsync("team/alpha", new AdjustWalletRequest
+            {
+                AddUsd = -2.5,
+                ResetGlobal = true
+            }),
+            result => Assert.True(((RouterWalletMutationResponse)result!).Success)),
+
+        ["DeleteWalletPolicyAsync"] = new(
+            "DELETE", "/api/router/wallets/team/alpha", null, null, HttpStatusCode.OK, WalletMutationJson,
+            async client => await client.DeleteWalletPolicyAsync("team/alpha"),
+            result => Assert.True(((RouterWalletMutationResponse)result!).Success)),
     };
 
     // ------------------------------------------------------------------ canned JSON
@@ -1358,6 +1439,28 @@ public sealed class OllamaRouterApiClientTests : IDisposable
     private const string RecommendationsAppliedJson = """
         {"applied":true,"generatedAt":"2026-11-10T12:00:00.000Z",
          "targets":[{"target":"Local","models":2,"maxContextCeiling":8192}]}
+        """;
+
+    // Virtual Wallet wire fixtures (task #200): camelCase wire names, null-omitted optional
+    // fields and the 4-decimal rounding convention.
+    private const string WalletListJson = """
+        {"count":1,
+         "wallets":[{"agentId":"team/alpha","status":"blocked",
+          "policy":{"globalLimitUsd":10,"windowLimitUsd":5,"windowDays":7,"enforcement":"block-cloud","isWildcard":false},
+          "cloudSpendUsd":5.5,"windowSpendUsd":1.25,"inFlightUsd":0,"creditAdjustmentUsd":0,
+          "globalRemainingUsd":0,"windowRemainingUsd":0,"remainingUsd":0}]}
+        """;
+
+    private const string WalletItemJson = """
+        {"agentId":"team/alpha","status":"ok",
+         "policy":{"globalLimitUsd":10,"enforcement":"warn","isWildcard":true},
+         "cloudSpendUsd":5.5,"windowSpendUsd":0,"inFlightUsd":0,"creditAdjustmentUsd":0,
+         "globalResetDate":"2026-12-01","globalRemainingUsd":4.5,"remainingUsd":4.5}
+        """;
+
+    private const string WalletMutationJson = """
+        {"success":true,"message":"done",
+         "wallet":{"agentId":"team/alpha","status":"ok","cloudSpendUsd":0,"windowSpendUsd":0,"inFlightUsd":0,"creditAdjustmentUsd":0}}
         """;
 
     private const string SessionsJson = """

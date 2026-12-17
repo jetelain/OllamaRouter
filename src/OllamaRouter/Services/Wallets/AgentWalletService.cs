@@ -117,8 +117,10 @@ public sealed class AgentWalletService : IAgentWalletService
         var snapshot = statistics.GetSnapshot();
 
         // Union of (a) the explicit policy keys — the "*" TEMPLATE key is excluded (it is not
-        // an agent) — and (b) the agents known to the statistics store; deduplicated
-        // case-insensitively with the statistics-stored casing preferred when known.
+        // an agent) — (b) the agents known to the statistics store and (c) the agents with a
+        // durable wallets.json entry (task #200 decision 2: a top-up-only agent must appear
+        // immediately; the "*" template key is excluded here too, consistent with (a));
+        // deduplicated case-insensitively with the statistics-stored casing preferred.
         var byKey = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
         foreach (var agent in snapshot.Agents)
         {
@@ -136,10 +138,35 @@ public sealed class AgentWalletService : IAgentWalletService
             byKey.TryAdd(key, key);
         }
 
+        lock (stateGate)
+        {
+            EnsureAdjustmentsLoaded();
+            foreach (var stateKey in adjustments!.Keys)
+            {
+                if (string.Equals(stateKey, WalletOptions.WildcardKey, StringComparison.Ordinal))
+                {
+                    continue;
+                }
+
+                byKey.TryAdd(AgentIdentity.KeyOf(stateKey), AgentIdentity.KeyOf(stateKey));
+            }
+        }
+
         return byKey
             .OrderBy(pair => pair.Key, StringComparer.OrdinalIgnoreCase)
             .Select(pair => BuildStatus(pair.Key, pair.Value))
             .ToList();
+    }
+
+    /// <inheritdoc/>
+    public bool HasWalletState(string agentId)
+    {
+        var agentKey = AgentIdentity.KeyOf(agentId);
+        lock (stateGate)
+        {
+            EnsureAdjustmentsLoaded();
+            return adjustments!.ContainsKey(agentKey);
+        }
     }
 
     /// <inheritdoc/>

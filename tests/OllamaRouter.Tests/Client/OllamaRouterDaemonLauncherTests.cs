@@ -18,6 +18,7 @@ using OllamaRouter.Endpoints.RouterApi.Preload;
 using OllamaRouter.Endpoints.RouterApi.Recommendations;
 using OllamaRouter.Endpoints.RouterApi.SessionAffinity;
 using OllamaRouter.Endpoints.RouterApi.Sessions;
+using OllamaRouter.Endpoints.RouterApi.Wallets;
 using OllamaRouter.Endpoints.RouterApi.Targets;
 using OllamaRouter.Endpoints.RouterApi.Vram;
 using OllamaRouter.Security;
@@ -987,6 +988,16 @@ public sealed class OllamaRouterDaemonLauncherTests : IDisposable
             => Unavailable<RouterAgentUsageListResponse>();
         public Task<RouterAgentUsageDetailResponse> GetAgentDetailAsync(string agentId, CancellationToken ct = default)
             => Unavailable<RouterAgentUsageDetailResponse>();
+        public Task<RouterWalletListResponse> GetWalletsAsync(CancellationToken ct = default)
+            => Unavailable<RouterWalletListResponse>();
+        public Task<RouterWalletItem> GetWalletAsync(string agentId, CancellationToken ct = default)
+            => Unavailable<RouterWalletItem>();
+        public Task<RouterWalletMutationResponse> SetWalletPolicyAsync(string agentId, SetWalletPolicyRequest request, CancellationToken ct = default)
+            => Unavailable<RouterWalletMutationResponse>();
+        public Task<RouterWalletMutationResponse> AdjustWalletAsync(string agentId, AdjustWalletRequest request, CancellationToken ct = default)
+            => Unavailable<RouterWalletMutationResponse>();
+        public Task<RouterWalletMutationResponse> DeleteWalletPolicyAsync(string agentId, CancellationToken ct = default)
+            => Unavailable<RouterWalletMutationResponse>();
         public Task<ApiKeysListResponse> GetApiKeysAsync(CancellationToken ct = default) => Unavailable<ApiKeysListResponse>();
         public Task<ApiKeyCreatedResponse> CreateApiKeyAsync(ApiKeyCreateRequest request, CancellationToken ct = default) => Unavailable<ApiKeyCreatedResponse>();
         public Task<ApiKeyDeletedResponse> DeleteApiKeyAsync(string name, CancellationToken ct = default) => Unavailable<ApiKeyDeletedResponse>();

@@ -13,6 +13,7 @@ using OllamaRouter.Endpoints.RouterApi.Preload;
 using OllamaRouter.Endpoints.RouterApi.Recommendations;
 using OllamaRouter.Endpoints.RouterApi.SessionAffinity;
 using OllamaRouter.Endpoints.RouterApi.Sessions;
+using OllamaRouter.Endpoints.RouterApi.Wallets;
 using OllamaRouter.Endpoints.RouterApi.Targets;
 using OllamaRouter.Endpoints.RouterApi.Vram;
 using OllamaRouter.Services.Hardware;
@@ -955,6 +956,21 @@ internal sealed class FakeRouterApiClient : IOllamaRouterApiClient, IDisposable
     /// <inheritdoc />
     public Task<RouterAgentUsageDetailResponse> GetAgentDetailAsync(string agentId, CancellationToken ct = default) =>
         NotImplemented<RouterAgentUsageDetailResponse>(nameof(GetAgentDetailAsync));
+
+    public Task<RouterWalletListResponse> GetWalletsAsync(CancellationToken ct = default) =>
+        NotImplemented<RouterWalletListResponse>(nameof(GetWalletsAsync));
+
+    public Task<RouterWalletItem> GetWalletAsync(string agentId, CancellationToken ct = default) =>
+        NotImplemented<RouterWalletItem>(nameof(GetWalletAsync));
+
+    public Task<RouterWalletMutationResponse> SetWalletPolicyAsync(string agentId, SetWalletPolicyRequest request, CancellationToken ct = default) =>
+        NotImplemented<RouterWalletMutationResponse>(nameof(SetWalletPolicyAsync));
+
+    public Task<RouterWalletMutationResponse> AdjustWalletAsync(string agentId, AdjustWalletRequest request, CancellationToken ct = default) =>
+        NotImplemented<RouterWalletMutationResponse>(nameof(AdjustWalletAsync));
+
+    public Task<RouterWalletMutationResponse> DeleteWalletPolicyAsync(string agentId, CancellationToken ct = default) =>
+        NotImplemented<RouterWalletMutationResponse>(nameof(DeleteWalletPolicyAsync));
 
     /// <inheritdoc />
     public Task<ApiKeysListResponse> GetApiKeysAsync(CancellationToken ct = default)

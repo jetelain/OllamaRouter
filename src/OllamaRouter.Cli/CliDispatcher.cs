@@ -38,6 +38,7 @@ internal static class CliDispatcher
             new VramCommand(),
             new PreloadCommand(),
             new TargetCommand(),
+            new WalletCommand(),
             new BenchmarkCommand(),
             new HelpCommand(),
         };

@@ -17,6 +17,7 @@ using OllamaRouter.Endpoints.RouterApi.Sessions;
 using OllamaRouter.Endpoints.RouterApi.SessionAffinity;
 using OllamaRouter.Endpoints.RouterApi.Targets;
 using OllamaRouter.Endpoints.RouterApi.Vram;
+using OllamaRouter.Endpoints.RouterApi.Wallets;
 using OllamaRouter.Middleware;
 using OllamaRouter.Options;
 using OllamaRouter.Services.Monitoring;
@@ -210,6 +211,14 @@ namespace OllamaRouter.Serialization;
  [JsonSerializable(typeof(OllamaCloudPricingTable))]
  [JsonSerializable(typeof(OllamaCloudModelPricing))]
  [JsonSerializable(typeof(Dictionary<string, OllamaCloudModelPricing>))]
-public partial class OllamaRouterJsonSerializerContext : JsonSerializerContext
+ // Virtual Wallet management API wire DTOs (task #200): shared with the client SDK assembly
+ // (link-shared; the DTOs live in OllamaRouter.Client but this context references them fine).
+ [JsonSerializable(typeof(RouterWalletListResponse))]
+ [JsonSerializable(typeof(RouterWalletItem))]
+ [JsonSerializable(typeof(RouterWalletPolicyDto))]
+ [JsonSerializable(typeof(SetWalletPolicyRequest))]
+ [JsonSerializable(typeof(AdjustWalletRequest))]
+ [JsonSerializable(typeof(RouterWalletMutationResponse))]
+ public partial class OllamaRouterJsonSerializerContext : JsonSerializerContext
 {
 }

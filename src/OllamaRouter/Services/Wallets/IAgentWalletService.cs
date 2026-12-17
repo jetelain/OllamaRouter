@@ -190,12 +190,23 @@ public interface IAgentWalletService
     WalletStatus GetStatus(string? agentId);
 
     /// <summary>
-    /// The wallet state of EVERY relevant agent: the union of the explicit policy keys (the
-    /// <c>"*"</c> template key itself is EXCLUDED — it is not an agent) and the agents known
-    /// to the statistics store, deduplicated case-insensitively (statistics-stored casing
+    /// The wallet state of EVERY relevant agent: the union of the EXPLICIT policy keys (the
+    /// <c>"*"</c> template key itself is EXCLUDED — it is not an agent), the agents known
+    /// to the statistics store and the agents with a DURABLE wallet entry in
+    /// <c>state/wallets.json</c> (task #200 decision 2 — a top-up-only agent must be visible
+    /// immediately; the <c>"*"</c> template key is excluded here too, consistent with the
+    /// policy-key rule), deduplicated case-insensitively (statistics-stored casing
     /// preferred) and sorted by agent id (OrdinalIgnoreCase).
     /// </summary>
     IReadOnlyList<WalletStatus> GetAllStatuses();
+
+    /// <summary>
+    /// True when the agent has a DURABLE wallet entry in <c>state/wallets.json</c> (a stored
+    /// top-up and/or reset baseline — task #200). Needed because <see cref="GetStatus"/>
+    /// cannot distinguish "no stored entry" from "zero-valued entry"; backs the management
+    /// API's known-agent rule for GET-single/DELETE (decision 2).
+    /// </summary>
+    bool HasWalletState(string agentId);
 
     /// <summary>
     /// Applies a durable adjustment to the agent's wallet: a non-null

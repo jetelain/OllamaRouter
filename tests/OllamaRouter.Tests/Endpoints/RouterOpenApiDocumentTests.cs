@@ -18,6 +18,7 @@ using OllamaRouter.Endpoints.RouterApi.Models;
 using OllamaRouter.Endpoints.RouterApi.Preload;
 using OllamaRouter.Endpoints.RouterApi.Targets;
 using OllamaRouter.Endpoints.RouterApi.Vram;
+using OllamaRouter.Endpoints.RouterApi.Wallets;
 using OllamaRouter.Extensions;
 using OllamaRouter.Options;
 using OllamaRouter.Security;
@@ -117,7 +118,7 @@ public class RouterOpenApiDocumentTests
     }
 
     /// <summary>
-    /// The approved 41 router operations: (method, document path) pairs — 37 path items.
+    /// The approved 46 router operations: (method, document path) pairs — 40 path items.
     /// NOTE: the generator emits the catch-all templates with the leading <c>*</c> stripped
     /// (the framework's documented template normalization: the registered
     /// <c>/api/router/models/{*modelName}</c> / <c>POST /api/router/models/{*tail}</c> /
@@ -165,6 +166,11 @@ public class RouterOpenApiDocumentTests
         ("GET", "/api/router/monitor/sessions/{sessionId}"),
         ("GET", "/api/router/monitor/agents"),
         ("GET", "/api/router/monitor/agents/{agentId}"),
+        ("GET", "/api/router/wallets"),
+        ("GET", "/api/router/wallets/{agentId}"),
+        ("PUT", "/api/router/wallets/{agentId}"),
+        ("POST", "/api/router/wallets/{tail}"),
+        ("DELETE", "/api/router/wallets/{agentId}"),
         ("POST", "/api/router/sessions/affinity/release"),
         ("GET", "/api/router/recommendations"),
         ("POST", "/api/router/recommendations/generate"),
@@ -172,7 +178,7 @@ public class RouterOpenApiDocumentTests
         ("POST", "/api/router/admin/shutdown")
     ];
 
-    /// <summary>The eleven functional tag groups (the complete tag set of the document).</summary>
+    /// <summary>The thirteen functional tag groups (the complete tag set of the document).</summary>
     private static readonly string[] ApprovedTags =
     [
         "Identity & Fleet",
@@ -184,6 +190,7 @@ public class RouterOpenApiDocumentTests
         "API Key Security",
         "Session Usage & Savings",
         "Agent Usage & Savings",
+        "Virtual Wallets",
         "Session Affinity",
         "Admin & Lifecycle",
         "Recommendations"
@@ -231,6 +238,11 @@ public class RouterOpenApiDocumentTests
             { ("GET", "/api/router/monitor/sessions/{sessionId}"), "GetRouterSessionUsageDetail" },
             { ("GET", "/api/router/monitor/agents"), "GetRouterAgentUsageList" },
             { ("GET", "/api/router/monitor/agents/{agentId}"), "GetRouterAgentUsageDetail" },
+            { ("GET", "/api/router/wallets"), "GetRouterWallets" },
+            { ("GET", "/api/router/wallets/{agentId}"), "GetRouterWallet" },
+            { ("PUT", "/api/router/wallets/{agentId}"), "SetRouterWalletPolicy" },
+            { ("POST", "/api/router/wallets/{tail}"), "AdjustRouterWallet" },
+            { ("DELETE", "/api/router/wallets/{agentId}"), "DeleteRouterWalletPolicy" },
             { ("POST", "/api/router/sessions/affinity/release"), "PostRouterSessionAffinityRelease" },
             { ("GET", "/api/router/recommendations"), "GetRouterRecommendations" },
             { ("POST", "/api/router/recommendations/generate"), "PostRouterRecommendationsGenerate" },
@@ -305,6 +317,15 @@ public class RouterOpenApiDocumentTests
             { ("GET", "/api/router/monitor/agents"), [("200", "RouterAgentUsageListResponse")] },
             { ("GET", "/api/router/monitor/agents/{agentId}"),
                 [("200", "RouterAgentUsageDetailResponse"), ("404", "OllamaErrorResponse")] },
+            { ("GET", "/api/router/wallets"), [("200", "RouterWalletListResponse")] },
+            { ("GET", "/api/router/wallets/{agentId}"),
+                [("200", "RouterWalletItem"), ("404", "OllamaErrorResponse")] },
+            { ("PUT", "/api/router/wallets/{agentId}"),
+                [("200", "RouterWalletMutationResponse"), ("400", "RouterWalletMutationResponse"), ("500", "RouterWalletMutationResponse")] },
+            { ("POST", "/api/router/wallets/{tail}"),
+                [("200", "RouterWalletMutationResponse"), ("400", "RouterWalletMutationResponse"), ("404", "OllamaErrorResponse")] },
+            { ("DELETE", "/api/router/wallets/{agentId}"),
+                [("200", "RouterWalletMutationResponse"), ("404", "OllamaErrorResponse"), ("500", "RouterWalletMutationResponse")] },
             { ("POST", "/api/router/sessions/affinity/release"),
                 [("200", "RouterSessionAffinityReleaseResponse"), ("400", "OllamaErrorResponse")] },
             { ("GET", "/api/router/recommendations"), [("200", "FleetRecommendations")] },
@@ -340,7 +361,11 @@ public class RouterOpenApiDocumentTests
             { ("POST", "/api/router/targets/{name}/reset-streak"), [("name", "string")] },
             { ("DELETE", "/api/router/api-keys/{name}"), [("name", "string")] },
             { ("GET", "/api/router/monitor/sessions/{sessionId}"), [("sessionId", "string")] },
-            { ("GET", "/api/router/monitor/agents/{agentId}"), [("agentId", "string")] }
+            { ("GET", "/api/router/monitor/agents/{agentId}"), [("agentId", "string")] },
+            { ("GET", "/api/router/wallets/{agentId}"), [("agentId", "string")] },
+            { ("PUT", "/api/router/wallets/{agentId}"), [("agentId", "string")] },
+            { ("POST", "/api/router/wallets/{tail}"), [("tail", "string")] },
+            { ("DELETE", "/api/router/wallets/{agentId}"), [("agentId", "string")] }
         };
 
     private static string[] JsonObjectKeys(JsonObject obj) =>
@@ -418,14 +443,14 @@ public class RouterOpenApiDocumentTests
     }
 
     [Fact]
-    public async Task Document_ContainsExactlyThe41RouterOperations_AndExcludesEverythingElse()
+    public async Task Document_ContainsExactlyThe46RouterOperations_AndExcludesEverythingElse()
     {
         await using var harness = await DocHarness.StartAsync(requireKeyForAllEndpoints: false);
         var document = await FetchDocumentAsync(harness);
         var paths = (JsonObject)document["paths"]!;
 
-        // Exactly the 41 approved (method, path) pairs (37 path items).
-        Assert.Equal(37, paths.Count);
+        // Exactly the 46 approved (method, path) pairs (40 path items).
+        Assert.Equal(40, paths.Count);
         var pathKeys = JsonObjectKeys(paths);
         var actualOperations = pathKeys
             .Select(path => (Path: path, Item: (JsonObject)paths[path]!))
@@ -573,14 +598,17 @@ public class RouterOpenApiDocumentTests
             { ("PUT", "/api/router/config"), (typeof(UpdateRouterConfigRequest), true) },
             { ("POST", "/api/router/targets"), (typeof(AddTargetRequest), true) },
             { ("PUT", "/api/router/targets/{name}"), (typeof(UpdateTargetRequest), true) },
-            { ("POST", "/api/router/api-keys"), (typeof(ApiKeyCreateRequest), true) }
+            { ("POST", "/api/router/api-keys"), (typeof(ApiKeyCreateRequest), true) },
+            { ("PUT", "/api/router/wallets/{agentId}"), (typeof(SetWalletPolicyRequest), true) },
+            { ("POST", "/api/router/wallets/{tail}"), (typeof(AdjustWalletRequest), true) }
         };
 
         await using var harness = await DocHarness.StartAsync(requireKeyForAllEndpoints: false);
         var document = await FetchDocumentAsync(harness);
 
-        // The body-accepting endpoints carry the typed request body; the other 29 do not
-        // (the plan's body list plus POST /api/router/api-keys from task #50 and the #125 pull).
+        // The body-accepting endpoints carry the typed request body; the other 32 do not
+        // (the plan's body list plus POST /api/router/api-keys from task #50, the #125 pull
+        // and the task-#200 wallet policy/adjust endpoints).
         foreach (var (method, path) in ApprovedOperations)
         {
             var operation = GetOperation(document, method, path);
@@ -620,7 +648,7 @@ public class RouterOpenApiDocumentTests
         Assert.False(string.IsNullOrWhiteSpace(scheme["description"]?.GetValue<string>()));
 
         // The requirement is applied to EXACTLY the operations the production policy protects
-        // (20 of the 41), each with a documented 401 OllamaErrorResponse.
+        // (23 of the 46), each with a documented 401 OllamaErrorResponse.
         var protectedCount = 0;
         foreach (var (method, path) in ApprovedOperations)
         {
@@ -651,9 +679,9 @@ public class RouterOpenApiDocumentTests
 
         // The #50 default protected set (incl. the #99 admin shutdown route, the #66
         // recommendation writes, the two #95 failure-streak reset admin actions, the #125
-        // model pull route, the #126 destructive model uninstall and the #143 daemon-side
-        // hardware probe) is exactly 20 operations.
-        Assert.Equal(20, protectedCount);
+        // model pull route, the #126 destructive model uninstall, the #143 daemon-side
+        // hardware probe and the three task-#200 wallet writes) is exactly 23 operations.
+        Assert.Equal(23, protectedCount);
     }
 
     [Fact]

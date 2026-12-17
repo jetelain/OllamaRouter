@@ -19,6 +19,7 @@ using OllamaRouter.Endpoints.RouterApi.SessionAffinity;
 using OllamaRouter.Endpoints.RouterApi.Sessions;
 using OllamaRouter.Endpoints.RouterApi.Targets;
 using OllamaRouter.Endpoints.RouterApi.Vram;
+using OllamaRouter.Endpoints.RouterApi.Wallets;
 using OllamaRouter.Middleware;
 using Pmad.LocalApi.Security;
 using OllamaRouter.Services.Hardware;
@@ -257,6 +258,52 @@ public interface IOllamaRouterApiClient
     /// Unknown agent → <see cref="OllamaRouterApiException"/> (404, parsed <c>Error</c>).
     /// </summary>
     Task<RouterAgentUsageDetailResponse> GetAgentDetailAsync(string agentId, CancellationToken ct = default);
+
+    // ------------------------------------------------------------------
+    //  Virtual Wallets (task #200)
+    // ------------------------------------------------------------------
+
+    /// <summary>
+    /// <c>GET /api/router/wallets</c> (task #200): every relevant agent's Virtual Wallet
+    /// (the union of the explicit policy keys, the statistics-known agents and the durable
+    /// top-up keys; the <c>"*"</c> template row is excluded), sorted by agent id. Keyless in
+    /// default mode.
+    /// </summary>
+    Task<RouterWalletListResponse> GetWalletsAsync(CancellationToken ct = default);
+
+    /// <summary>
+    /// <c>GET /api/router/wallets/{*agentId}</c> (task #200): one agent's full wallet state.
+    /// The segment is escaped per part (<see cref="Uri.EscapeDataSegment"/>), so agent IDs
+    /// containing slashes resolve against the server's catch-all route; the lookup itself is
+    /// case-insensitive. Unknown agent → <see cref="OllamaRouterApiException"/> (404, parsed
+    /// <c>Error</c>). Keyless in default mode.
+    /// </summary>
+    Task<RouterWalletItem> GetWalletAsync(string agentId, CancellationToken ct = default);
+
+    /// <summary>
+    /// <c>PUT /api/router/wallets/{*agentId}</c> (task #200): create/update (upsert) the
+    /// agent's FULL wallet policy — full replace (an absent field disables the cap; absent
+    /// enforcement normalizes to <c>warn</c>). The literal <c>"*"</c> agent id manages the
+    /// fleet-wide wildcard default policy. API-key protected in default mode; validation →
+    /// <see cref="OllamaRouterApiException"/> (400), persistence failure → (500).
+    /// </summary>
+    Task<RouterWalletMutationResponse> SetWalletPolicyAsync(string agentId, SetWalletPolicyRequest request, CancellationToken ct = default);
+
+    /// <summary>
+    /// <c>POST /api/router/wallets/{agentId}/adjust</c> (task #200): durable credit top-up
+    /// (delta), absolute adjustment or global-baseline reset. Unknown agents are allowed
+    /// (pre-provisioned credits). API-key protected in default mode; validation →
+    /// <see cref="OllamaRouterApiException"/> (400), an invalid path shape → (404).
+    /// </summary>
+    Task<RouterWalletMutationResponse> AdjustWalletAsync(string agentId, AdjustWalletRequest request, CancellationToken ct = default);
+
+    /// <summary>
+    /// <c>DELETE /api/router/wallets/{*agentId}</c> (task #200): clean slate — removes the
+    /// agent's explicit policy from <c>config/config.json</c> first, then clears the durable
+    /// adjustment state. Unknown agent → <see cref="OllamaRouterApiException"/> (404).
+    /// API-key protected in default mode.
+    /// </summary>
+    Task<RouterWalletMutationResponse> DeleteWalletPolicyAsync(string agentId, CancellationToken ct = default);
 
     // ------------------------------------------------------------------
     //  API keys
@@ -785,6 +832,43 @@ public sealed class OllamaRouterApiClient : IOllamaRouterApiClient, IDisposable
     public Task<RouterAgentUsageDetailResponse> GetAgentDetailAsync(string agentId, CancellationToken ct = default) =>
         SendAsync(HttpMethod.Get, BuildPath("api/router/monitor/agents", agentId),
             OllamaRouterClientJsonContext.Default.RouterAgentUsageDetailResponse, ct);
+
+    // ------------------------------------------------------------------
+    //  IOllamaRouterApiClient — Virtual Wallets (task #200)
+    // ------------------------------------------------------------------
+
+    /// <inheritdoc />
+    public Task<RouterWalletListResponse> GetWalletsAsync(CancellationToken ct = default) =>
+        SendAsync(HttpMethod.Get, "api/router/wallets",
+            OllamaRouterClientJsonContext.Default.RouterWalletListResponse, ct);
+
+    /// <inheritdoc />
+    public Task<RouterWalletItem> GetWalletAsync(string agentId, CancellationToken ct = default) =>
+        SendAsync(HttpMethod.Get, BuildPath("api/router/wallets", agentId),
+            OllamaRouterClientJsonContext.Default.RouterWalletItem, ct);
+
+    /// <inheritdoc />
+    public Task<RouterWalletMutationResponse> SetWalletPolicyAsync(string agentId, SetWalletPolicyRequest request, CancellationToken ct = default) =>
+        SendWithBodyAsync(
+            HttpMethod.Put, BuildPath("api/router/wallets", agentId),
+            request,
+            OllamaRouterClientJsonContext.Default.SetWalletPolicyRequest,
+            OllamaRouterClientJsonContext.Default.RouterWalletMutationResponse,
+            ct);
+
+    /// <inheritdoc />
+    public Task<RouterWalletMutationResponse> AdjustWalletAsync(string agentId, AdjustWalletRequest request, CancellationToken ct = default) =>
+        SendWithBodyAsync(
+            HttpMethod.Post, BuildPath("api/router/wallets", agentId, "adjust"),
+            request,
+            OllamaRouterClientJsonContext.Default.AdjustWalletRequest,
+            OllamaRouterClientJsonContext.Default.RouterWalletMutationResponse,
+            ct);
+
+    /// <inheritdoc />
+    public Task<RouterWalletMutationResponse> DeleteWalletPolicyAsync(string agentId, CancellationToken ct = default) =>
+        SendAsync(HttpMethod.Delete, BuildPath("api/router/wallets", agentId),
+            OllamaRouterClientJsonContext.Default.RouterWalletMutationResponse, ct);
 
     // ------------------------------------------------------------------
     //  IOllamaRouterApiClient — API keys

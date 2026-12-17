@@ -332,6 +332,159 @@ public class RouterConfigPersistenceTests
         return new Harness(persistence, options, store, contentRoot);
     }
 
+    // ------------------------------------------------------------------
+    //  PersistWalletPolicyAsync (task #200)
+    // ------------------------------------------------------------------
+
+    [Fact]
+    public async Task PersistWalletPolicy_Upsert_WritesModeledFieldsAndAppliesInMemory()
+    {
+        await using var harness = await CreateHarnessAsync(new FakeCredentialStore { IsAvailable = false });
+
+        var result = await harness.Persistence.PersistWalletPolicyAsync("nightcode", new AgentWalletPolicyOptions
+        {
+            GlobalLimitUsd = 10,
+            WindowLimitUsd = 5,
+            WindowDays = 7,
+            Enforcement = WalletEnforcement.BlockCloud
+        });
+
+        Assert.True(result.Success, result.Error);
+
+        // File: only the modeled non-null fields + the enum NAME are written.
+        var node = WalletAgentNode(harness.Persistence, "nightcode");
+        Assert.NotNull(node);
+        Assert.Equal(10, node["GlobalLimitUsd"]!.GetValue<double>());
+        Assert.Equal(5, node["WindowLimitUsd"]!.GetValue<double>());
+        Assert.Equal(7, node["WindowDays"]!.GetValue<int>());
+        Assert.Equal("BlockCloud", node["Enforcement"]!.GetValue<string>());
+
+        // In-memory: reference-swapped dictionary, already normalized (enforcement kept).
+        var policy = harness.Options.CurrentValue.Wallets.Agents["nightcode"];
+        Assert.Equal(10, policy.GlobalLimitUsd);
+        Assert.Equal(WalletEnforcement.BlockCloud, policy.Enforcement);
+    }
+
+    [Fact]
+    public async Task PersistWalletPolicy_FullReplace_AbsentCapsAreOmittedFromTheFile()
+    {
+        await using var harness = await CreateHarnessAsync(new FakeCredentialStore { IsAvailable = false });
+
+        await harness.Persistence.PersistWalletPolicyAsync("nightcode", new AgentWalletPolicyOptions
+        {
+            GlobalLimitUsd = 10,
+            WindowLimitUsd = 5,
+            WindowDays = 7
+        });
+
+        // A second PUT without caps replaces the policy wholesale (absent = disabled).
+        var second = await harness.Persistence.PersistWalletPolicyAsync("nightcode", new AgentWalletPolicyOptions());
+        Assert.True(second.Success, second.Error);
+
+        var node = WalletAgentNode(harness.Persistence, "nightcode")!;
+        Assert.False(node.ContainsKey("GlobalLimitUsd"));
+        Assert.False(node.ContainsKey("WindowLimitUsd"));
+        Assert.False(node.ContainsKey("WindowDays"));
+        Assert.Equal("Warn", node["Enforcement"]!.GetValue<string>());
+        Assert.Null(harness.Options.CurrentValue.Wallets.Agents["nightcode"].GlobalLimitUsd);
+    }
+
+    [Fact]
+    public async Task PersistWalletPolicy_PreservesSiblingKeysAndOtherAgents()
+    {
+        await using var harness = await CreateHarnessAsync(new FakeCredentialStore { IsAvailable = false });
+
+        await harness.Persistence.PersistWalletPolicyAsync("other", new AgentWalletPolicyOptions { GlobalLimitUsd = 1 });
+
+        // A sibling Wallets key + an EstimatedOutputTokens value hand-added on disk must
+        // survive every wallet write (key-wise merge).
+        Directory.CreateDirectory(Path.GetDirectoryName(harness.Persistence.ConfigFilePath)!);
+        var root = (JsonObject)JsonNode.Parse(File.ReadAllText(harness.Persistence.ConfigFilePath))!;
+        ((JsonObject)root["OllamaRouter"]!["Wallets"]!)["EstimatedOutputTokens"] = 2048;
+        File.WriteAllText(harness.Persistence.ConfigFilePath, root.ToJsonString());
+
+        var result = await harness.Persistence.PersistWalletPolicyAsync("mine", new AgentWalletPolicyOptions { GlobalLimitUsd = 2 });
+        Assert.True(result.Success, result.Error);
+
+        root = (JsonObject)JsonNode.Parse(File.ReadAllText(harness.Persistence.ConfigFilePath))!;
+        var wallets = (JsonObject)root["OllamaRouter"]!["Wallets"]!;
+        Assert.Equal(2048, wallets["EstimatedOutputTokens"]!.GetValue<int>());
+        Assert.NotNull(((JsonObject)wallets["Agents"]!)["other"]); // every other agent survives
+        Assert.NotNull(wallets["Agents"]!["mine"]);
+    }
+
+    [Fact]
+    public async Task PersistWalletPolicy_NullRemovesTheKey_Idempotently()
+    {
+        await using var harness = await CreateHarnessAsync(new FakeCredentialStore { IsAvailable = false });
+        await harness.Persistence.PersistWalletPolicyAsync("ghost", new AgentWalletPolicyOptions { GlobalLimitUsd = 3 });
+
+        var remove = await harness.Persistence.PersistWalletPolicyAsync("ghost", null);
+        Assert.True(remove.Success, remove.Error);
+        Assert.Null(WalletAgentNode(harness.Persistence, "ghost"));
+        Assert.False(harness.Options.CurrentValue.Wallets.Agents.ContainsKey("ghost"));
+
+        // A second removal is an idempotent no-op.
+        var again = await harness.Persistence.PersistWalletPolicyAsync("ghost", null);
+        Assert.True(again.Success, again.Error);
+    }
+
+    [Fact]
+    public async Task PersistWalletPolicy_WriteFailure_ReturnsFailureWithoutInMemoryChange()
+    {
+        await using var harness = await CreateHarnessAsync(new FakeCredentialStore { IsAvailable = false });
+        await harness.Persistence.PersistWalletPolicyAsync("kept", new AgentWalletPolicyOptions { GlobalLimitUsd = 1 });
+
+        // SAVE-FAILURE recipe: a DIRECTORY at the config file path breaks the atomic write
+        // (File.Move onto an existing directory fails).
+        File.Delete(harness.Persistence.ConfigFilePath);
+        Directory.CreateDirectory(harness.Persistence.ConfigFilePath);
+
+        var result = await harness.Persistence.PersistWalletPolicyAsync("fresh", new AgentWalletPolicyOptions { GlobalLimitUsd = 9 });
+
+        Assert.False(result.Success);
+        // NO in-memory change (file-first ordering).
+        Assert.False(harness.Options.CurrentValue.Wallets.Agents.ContainsKey("fresh"));
+        Assert.True(harness.Options.CurrentValue.Wallets.Agents.ContainsKey("kept"));
+    }
+
+    [Fact]
+    public async Task PersistWalletPolicy_CorruptFile_BlocksSaveWithActionableError()
+    {
+        await using var harness = await CreateHarnessAsync(new FakeCredentialStore { IsAvailable = false });
+        Directory.CreateDirectory(Path.GetDirectoryName(harness.Persistence.ConfigFilePath)!);
+        File.WriteAllText(harness.Persistence.ConfigFilePath, "{ this is not json");
+
+        var result = await harness.Persistence.PersistWalletPolicyAsync("nightcode", new AgentWalletPolicyOptions());
+
+        Assert.False(result.Success);
+        Assert.Contains("not valid JSON", result.Error);
+        Assert.Empty(harness.Options.CurrentValue.Wallets.Agents);
+    }
+
+    [Fact]
+    public async Task PersistWalletPolicy_BlankAgentKey_IsRejected()
+    {
+        await using var harness = await CreateHarnessAsync(new FakeCredentialStore { IsAvailable = false });
+
+        var result = await harness.Persistence.PersistWalletPolicyAsync("   ", new AgentWalletPolicyOptions());
+
+        Assert.False(result.Success);
+    }
+
+    private static JsonObject? WalletAgentNode(IRouterConfigPersistence persistence, string agentKey)
+    {
+        if (!File.Exists(persistence.ConfigFilePath))
+        {
+            return null;
+        }
+
+        var root = (JsonObject)JsonNode.Parse(File.ReadAllText(persistence.ConfigFilePath))!;
+        return (root["OllamaRouter"] as JsonObject)?["Wallets"] is JsonObject wallets
+            ? (wallets["Agents"] as JsonObject)?[agentKey] as JsonObject
+            : null;
+    }
+
     private sealed class OllamaTargetOptionsComparer : IEqualityComparer<OllamaTargetOptions>
     {
         public bool Equals(OllamaTargetOptions? x, OllamaTargetOptions? y) =>

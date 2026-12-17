@@ -907,4 +907,72 @@ public class AgentWalletServiceTests : IDisposable
         Assert.True(Directory.Exists(walletFile)); // the blocker is untouched
         Assert.Equal(4.0, sut.GetStatus("agent-a").CreditAdjustmentUsd); // in-memory store intact
     }
+
+    // ------------------------------------------------------------------
+    //  Task #200 additive changes: the durable-key union + HasWalletState
+    // ------------------------------------------------------------------
+
+    [Fact]
+    public void GetAllStatuses_UnionsDurableWalletKeys_TopUpOnlyAgentsVisible_WildcardExcluded()
+    {
+        var statistics = CreateStatistics(Day(DateTime.Now.Date, ("Stats-Only", RoutingTarget.Cloud, "m1", 0, 0, 0)));
+
+        var options = new OllamaRouterOptions();
+        options.Wallets.Agents[WalletOptions.WildcardKey] = Policy(globalLimitUsd: 5);
+        var sut = CreateWalletSut(MonitorOf(options), statistics: statistics, stateFile: walletFile);
+
+        // Decision 2: a top-up for an agent that NEVER called the router and has NO policy
+        // must be visible immediately (the durable wallets.json key joins the union).
+        sut.AdjustWallet("Ghost-Agent", 5, null);
+
+        var statuses = sut.GetAllStatuses();
+
+        // Sorted OrdinalIgnoreCase; the "*" template key never appears (policy OR state side).
+        Assert.Equal(
+            new[] { "Ghost-Agent", "Stats-Only" },
+            statuses.Select(status => status.AgentId).ToArray());
+
+        // The top-up-only row carries its durable adjustment; the configured "*" fallback
+        // applies to it (isWildcard = true — the agent has no explicit policy).
+        var ghost = statuses.Single(status => status.AgentId == "Ghost-Agent");
+        Assert.Equal(5.0, ghost.CreditAdjustmentUsd);
+        Assert.True(ghost.Policy!.IsWildcard); // the configured "*" fallback applies to it
+    }
+
+    [Fact]
+    public void GetAllStatuses_DurableWildcardKey_IsNeverAddedAsAnAgent()
+    {
+        // A hand-edited wallets.json "*" entry must never surface as an agent row (the same
+        // exclusion rule as the policy-side wildcard key).
+        Directory.CreateDirectory(Path.GetDirectoryName(walletFile)!);
+        File.WriteAllText(walletFile, """
+            { "*": { "CreditAdjustmentUsd": 1, "GlobalResetDate": null } }
+            """);
+
+        var sut = CreateWalletSut(MonitorOf(new OllamaRouterOptions()), stateFile: walletFile);
+
+        Assert.Empty(sut.GetAllStatuses());
+        // The state probe still sees the raw key (it is a state-level probe, not an agent rule).
+        Assert.True(sut.HasWalletState("*"));
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void HasWalletState_MirrorsTheDurableStore_WithoutZeroValueAmbiguity(bool preProvisioned)
+    {
+        var sut = CreateWalletSut(MonitorOf(new OllamaRouterOptions()), stateFile: walletFile);
+
+        Assert.False(sut.HasWalletState("agent-a"));
+
+        if (preProvisioned)
+        {
+            sut.AdjustWallet("agent-a", 0, null); // a ZERO-valued entry still counts as state
+        }
+
+        Assert.True(preProvisioned == sut.HasWalletState("agent-a"));
+
+        sut.ClearWallet("agent-a");
+        Assert.False(sut.HasWalletState("agent-a"));
+    }
 }

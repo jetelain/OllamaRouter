@@ -16,6 +16,7 @@ using OllamaRouter.Endpoints.RouterApi.SessionAffinity;
 using OllamaRouter.Endpoints.RouterApi.Sessions;
 using OllamaRouter.Endpoints.RouterApi.Targets;
 using OllamaRouter.Endpoints.RouterApi.Vram;
+using OllamaRouter.Endpoints.RouterApi.Wallets;
 using OllamaRouter.Middleware;
 using OllamaRouter.Options;
 using OllamaRouter.Services.Benchmarking;
@@ -173,6 +174,13 @@ namespace OllamaRouter.Client;
 [JsonSerializable(typeof(OllamaErrorResponse))]
 [JsonSerializable(typeof(AllOfflineDiagnostics))]
 [JsonSerializable(typeof(OfflineTargetInfo))]
+// Virtual Wallet management API (task #200).
+[JsonSerializable(typeof(RouterWalletListResponse))]
+[JsonSerializable(typeof(RouterWalletItem))]
+[JsonSerializable(typeof(RouterWalletPolicyDto))]
+[JsonSerializable(typeof(SetWalletPolicyRequest))]
+[JsonSerializable(typeof(AdjustWalletRequest))]
+[JsonSerializable(typeof(RouterWalletMutationResponse))]
 public partial class OllamaRouterClientJsonContext : JsonSerializerContext
 {
 }

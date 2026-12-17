@@ -402,6 +402,8 @@ public class OllamaRoutingMiddlewareWalletTests
 
         public IReadOnlyList<WalletStatus> GetAllStatuses() => [Status];
 
+        public bool HasWalletState(string agentId) => false;
+
         public void AdjustWallet(string agentId, double? adjustmentDeltaUsd, DateOnly? globalResetDate)
         {
         }

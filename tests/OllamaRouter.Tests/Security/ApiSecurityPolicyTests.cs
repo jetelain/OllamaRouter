@@ -86,6 +86,52 @@ public class ApiSecurityPolicyTests
     }
 
     // ------------------------------------------------------------------
+    //  Virtual Wallet management surface (task #200)
+    // ------------------------------------------------------------------
+
+    [Theory]
+    [InlineData("PUT", "/api/router/wallets")]
+    [InlineData("POST", "/api/router/wallets")] // defensive: only GET is mapped on the collection
+    [InlineData("DELETE", "/api/router/wallets")]
+    [InlineData("PUT", "/api/router/wallets/nightcode")]
+    [InlineData("POST", "/api/router/wallets/nightcode/adjust")]
+    [InlineData("DELETE", "/api/router/wallets/nightcode")]
+    // Slash-tolerant prefix: multi-segment ids + the emitted OpenAPI templates.
+    [InlineData("PUT", "/api/router/wallets/team/a/b")]
+    [InlineData("POST", "/api/router/wallets/team/a/b/adjust")]
+    [InlineData("DELETE", "/api/router/wallets/{agentId}")]
+    [InlineData("PUT", "/api/router/wallets/{agentId}")]
+    [InlineData("POST", "/api/router/wallets/{tail}")]
+    public void IsProtectedRoute_WalletWrites_AreProtected(string method, string path)
+    {
+        Assert.True(ApiSecurityPolicy.IsProtectedRoute(method, path), $"{method} {path} must be protected");
+    }
+
+    [Theory]
+    [InlineData("GET", "/api/router/wallets")]
+    [InlineData("GET", "/api/router/wallets/nightcode")]
+    [InlineData("GET", "/api/router/wallets/nightcode/adjust")]
+    [InlineData("GET", "/api/router/wallets/{agentId}")]
+    [InlineData("PATCH", "/api/router/wallets")]
+    [InlineData("PATCH", "/api/router/wallets/nightcode")]
+    [InlineData("PUT", "/api/router/wallet/")]
+    public void IsProtectedRoute_WalletReadsAndNearMisses_AreOpen(string method, string path)
+    {
+        // GETs stay keyless (read-only); PATCH is not a mapped wallet verb; the singular
+        // "/api/router/wallet/" is an unrelated path.
+        Assert.False(ApiSecurityPolicy.IsProtectedRoute(method, path), $"{method} {path} must stay open");
+    }
+
+    [Theory]
+    [InlineData("PUT", "/Api/Router/Wallets/NightCode")]
+    [InlineData("post", "/api/router/WALLETS/nightcode/ADJUST")]
+    [InlineData("DELETE", "/api/router/wallets/nightcode/")] // trailing slash
+    public void IsProtectedRoute_WalletWrites_MatchCaseInsensitivelyAndTrailingSlashes(string method, string path)
+    {
+        Assert.True(ApiSecurityPolicy.IsProtectedRoute(method, path), $"{method} {path} must be protected");
+    }
+
+    // ------------------------------------------------------------------
     //  Excludes (default mode)
     // ------------------------------------------------------------------
 

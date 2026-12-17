@@ -92,6 +92,26 @@ public sealed record RouterConfigPersistResult(bool Success, string? Error = nul
     Task<RouterConfigPersistResult> PersistConfigAsync(
         UpdateRouterConfigRequest request,
         CancellationToken cancellationToken = default);
+
+    /// <summary>
+    /// Full-replace (or removal of) one agent's Virtual Wallet policy under
+    /// <c>OllamaRouter:Wallets:Agents:{agentKey}</c> in <c>config/config.json</c> (task #200):
+    /// a non-null <paramref name="policy"/> writes only the modeled non-null fields
+    /// (<c>GlobalLimitUsd</c> / <c>WindowLimitUsd</c> / <c>WindowDays</c> — absent key = cap
+    /// disabled) plus <c>Enforcement</c> (the enum name; the caller passes an already-normalized
+    /// policy); a null <paramref name="policy"/> removes the agent's key (idempotent when
+    /// absent). Sibling keys (<c>Wallets:EstimatedOutputTokens</c>) and every OTHER agent's
+    /// entry are preserved (key-wise merge). Same failure contract as the siblings (JSONC-
+    /// tolerant load, corrupt-file block, atomic write, never throws, failure ⇒ NO in-memory
+    /// change); on success the in-memory apply swaps the <c>Wallets.Agents</c> dictionary by
+    /// reference + <c>Normalize()</c> + best-effort configuration reload.
+    /// </summary>
+    /// <param name="agentKey">The normalized agent key (<c>AgentIdentity.KeyOf</c>); the literal <c>"*"</c> is the wildcard template entry.</param>
+    /// <param name="policy">The full replacement policy, or null to remove the agent's entry.</param>
+    Task<RouterConfigPersistResult> PersistWalletPolicyAsync(
+        string agentKey,
+        AgentWalletPolicyOptions? policy,
+        CancellationToken cancellationToken = default);
 }
 
 /// <inheritdoc />
@@ -576,6 +596,108 @@ public sealed class RouterConfigPersistence : IRouterConfigPersistence
         {
             _writeGate.Release();
         }
+    }
+
+    /// <inheritdoc />
+    public async Task<RouterConfigPersistResult> PersistWalletPolicyAsync(
+        string agentKey,
+        AgentWalletPolicyOptions? policy,
+        CancellationToken cancellationToken = default)
+    {
+        if (string.IsNullOrWhiteSpace(agentKey))
+        {
+            return Failure("the wallet policy requires a non-blank agent key");
+        }
+
+        await _writeGate.WaitAsync(cancellationToken).ConfigureAwait(false);
+        try
+        {
+            var (error, root) = await LoadOrCreateRootAsync(cancellationToken).ConfigureAwait(false);
+            if (error is not null)
+            {
+                return Failure(error);
+            }
+
+            var wallets = EnsureObjectNode(EnsureSection(root!), "Wallets");
+            var agents = wallets["Agents"] is JsonObject agentsNode ? agentsNode : null;
+            // Key-wise merge: this method touches ONLY the one agent's key — sibling keys
+            // (Wallets:EstimatedOutputTokens) and every other agent's entry survive untouched.
+            if (policy is null)
+            {
+                agents?.Remove(agentKey); // idempotent no-op when the key is absent
+            }
+            else
+            {
+                agents ??= EnsureObjectNode(wallets, "Agents");
+                var entry = new JsonObject();
+                // Full replace of the modeled fields: only NON-NULL caps are written (an
+                // absent key = cap disabled); enforcement is written as the enum NAME (the
+                // caller passes an already-normalized policy — enforcement is never null).
+                if (policy.GlobalLimitUsd is { } globalLimit)
+                {
+                    entry["GlobalLimitUsd"] = globalLimit;
+                }
+
+                if (policy.WindowLimitUsd is { } windowLimit)
+                {
+                    entry["WindowLimitUsd"] = windowLimit;
+                }
+
+                if (policy.WindowDays is { } windowDays)
+                {
+                    entry["WindowDays"] = windowDays;
+                }
+
+                entry["Enforcement"] = (policy.Enforcement ?? WalletEnforcement.Warn).ToString();
+                agents[agentKey] = entry;
+            }
+
+            var writeResult = await AtomicWriteAsync(root!, cancellationToken).ConfigureAwait(false);
+            if (!writeResult.Success)
+            {
+                return writeResult;
+            }
+
+            ApplyWalletPolicyInMemory(agentKey, policy);
+            ReloadConfigurationBestEffort();
+            return new RouterConfigPersistResult(true);
+        }
+        catch (Exception ex)
+        {
+            return Failure(ex.Message);
+        }
+        finally
+        {
+            _writeGate.Release();
+        }
+    }
+
+    /// <summary>
+    /// Applies the wallet policy change to the live options instance by ASSIGNING A NEW
+    /// <c>Wallets.Agents</c> dictionary reference (the existing dictionary is never mutated
+    /// in place — concurrent enumeration keeps seeing a stable snapshot), then
+    /// <c>Normalize()</c> (idempotent; re-normalizes the wallets section).
+    /// </summary>
+    private void ApplyWalletPolicyInMemory(string agentKey, AgentWalletPolicyOptions? policy)
+    {
+        var current = _options.CurrentValue;
+        var updated = new Dictionary<string, AgentWalletPolicyOptions>(current.Wallets.Agents, StringComparer.OrdinalIgnoreCase);
+        if (policy is null)
+        {
+            updated.Remove(agentKey);
+        }
+        else
+        {
+            updated[agentKey] = policy;
+        }
+
+        current.Wallets.Agents = updated;
+        current.Normalize();
+        _logger?.LogInformation(
+            "OllamaRouter: {Action} wallet policy for agent '{AgentKey}' (persistence: {Path}).",
+            policy is null ? "removed" : "applied",
+            agentKey,
+            ConfigFilePath);
     }
 
     /// <summary>

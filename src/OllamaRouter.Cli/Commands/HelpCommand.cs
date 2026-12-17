@@ -56,6 +56,16 @@ public sealed class HelpCommand : IRouterCommand
             writer.WriteLine("                           [--api-key <key>] [--power-watts <watts>]");
             writer.WriteLine("                           | remove <name> | enable <name> | disable");
             writer.WriteLine("                           <name> | reset-streak <name> | reset-streak --all");
+            writer.WriteLine("  wallet <sub>          Manage per-agent Virtual Wallets:");
+            writer.WriteLine("                           list [--json] | show <agentId> [--json]");
+            writer.WriteLine("                           | set <agentId> [--global <usd>] [--window");
+            writer.WriteLine("                           <usd>/<days>d] [--mode warn|block-cloud|");
+            writer.WriteLine("                           strict-block] [--clear-global] [--clear-window]");
+            writer.WriteLine("                           [--json] (fetch-merge: setting one field never");
+            writer.WriteLine("                           clobbers the others) | add <agentId> <usd>");
+            writer.WriteLine("                           [--json] (delta top-up; negative = debit)");
+            writer.WriteLine("                           | reset <agentId> [--json] (global baseline only;");
+            writer.WriteLine("                           the top-up survives) | remove <agentId> [--json]");
             writer.WriteLine("  benchmark <sub>        Micro-benchmark viability matrix:");
             writer.WriteLine("                           run [--target <name>] [--model <name>] [--wait]");
             writer.WriteLine("                           status [--json] | clear [--json]");

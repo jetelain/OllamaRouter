@@ -15,6 +15,7 @@ using OllamaRouter.Endpoints.RouterApi.Sessions;
 using OllamaRouter.Endpoints.RouterApi.SessionAffinity;
 using OllamaRouter.Endpoints.RouterApi.Targets;
 using OllamaRouter.Endpoints.RouterApi.Vram;
+using OllamaRouter.Endpoints.RouterApi.Wallets;
 using OllamaRouter.Middleware;
 using OllamaRouter.Security;
 using OllamaRouter.Services.Hardware;
@@ -30,11 +31,11 @@ namespace OllamaRouter.Endpoints;
 /// <c>HttpJsonOptions</c>) and is served at exactly <c>GET /api/router/openapi.json</c>
 /// (document name <see cref="DocumentName"/> + the <c>{documentName}</c> route parameter).
 /// <para>
-/// Scope: the 39 <c>/api/router/*</c> management operations ONLY (monitor, Ollama-compatible
+/// Scope: the 46 <c>/api/router/*</c> management operations ONLY (monitor, Ollama-compatible
 /// hybrid and YARP routes are excluded via <see cref="OpenApiOptions.ShouldInclude"/>, and the
 /// document endpoint's own template route is dropped). The security requirement is derived by
 /// calling the production <see cref="ApiSecurityPolicy.IsProtectedRoute"/> on each route
-/// template, so the document can never drift from the enforced set (20 protected operations
+/// template, so the document can never drift from the enforced set (23 protected operations
 /// in default mode; <c>ApiSecurity.RequireKeyForAllEndpoints: true</c> protects every route).
 /// </para>
 /// <para>
@@ -237,7 +238,7 @@ internal static class RouterOpenApiDocumentTransformer
         }
 
         // Security: derived from the PRODUCTION policy called with the route template (the
-        // single- and two-segment logic match their templates; exactly 20 of the 39 operations
+        // single- and two-segment logic match their templates; exactly 23 of the 46 operations
         // match). A 401 response is documented on exactly those operations.
         if (ApiSecurityPolicy.IsProtectedRoute(method, path))
         {
@@ -613,6 +614,56 @@ internal static class RouterOpenApiDocumentTransformer
                 [
                     ("200", typeof(RouterAgentUsageDetailResponse), "The agent's lifetime totals (token totals always present) and lifetime cost figures (all stored days, computed at read time: currency/cloudValue/electricityCost/savings omitted when no usable pricing source is configured; actualCloudCost = the paid-cloud rows' token value, 0.0 when none; cost = actualCloudCost + electricityCost), plus the per-day breakdown (all stored days, ascending) and the NESTED per-target → per-model breakdown (configured fleet order, Cloud last, historical targets appended after; the per-target rows carry cloudValue/electricityCost/savings and the nested model rows carry raw counters only; the Cloud target row carries electricityCost 0 and savings 0)."),
                     ("404", typeof(OllamaErrorResponse), "agent not found: {agentId}")
+                ]),
+
+            ["GET /api/router/wallets"] = new(typeof(RouterWalletListResponse),
+                [("200", typeof(RouterWalletListResponse), "Every relevant agent's Virtual Wallet (the union of the explicit policy keys, the statistics-known agents and the durable top-up keys; the \"*\" template row is excluded), sorted by agent id. All USD figures are rounded to 4 decimals; a null policy means the agent is unlimited.")]),
+
+            ["GET /api/router/wallets/*"] = new(typeof(RouterWalletItem),
+                responses:
+                [
+                    ("200", typeof(RouterWalletItem), "The agent's full wallet state (policy with the isWildcard flag when the \"*\" fallback applies, caps, spend, in-flight, durable credit adjustment, reset baseline, remaining budgets; USD rounded to 4 decimals)."),
+                    ("404", typeof(OllamaErrorResponse), "wallet not found: {agentId} (unknown agent: no statistics row, no explicit policy, no durable wallet state and no configured \"*\" wildcard)")
+                ]),
+
+            ["PUT /api/router/wallets/*"] = new(requestBodyType: typeof(SetWalletPolicyRequest),
+                requestRequired: true,
+                requestDescription:
+                    "Required: FULL policy replace — absent fields disable the corresponding cap " +
+                    "and an absent enforcement normalizes to \"warn\" (matching " +
+                    "AgentWalletPolicyOptions.Normalize). Persisted to config/config.json under " +
+                    "OllamaRouter:Wallets:Agents:{agentKey} before the in-memory apply. The " +
+                    "literal \"*\" agent id manages the fleet-wide wildcard default policy.",
+                responses:
+                [
+                    ("200", typeof(RouterWalletMutationResponse), "Success echo with the post-operation wallet."),
+                    ("400", typeof(RouterWalletMutationResponse), "Validation failure (negative/non-finite caps, windowDays < 1, unknown enforcement value, blank agent id; success:false)."),
+                    ("500", typeof(RouterWalletMutationResponse), "Persistence failure (success:false, NO in-memory change).")
+                ]),
+
+            ["POST /api/router/wallets/*"] = new(requestBodyType: typeof(AdjustWalletRequest),
+                requestRequired: true,
+                requestDescription:
+                    "Required: the ADJUST action, registered as the terminal catch-all " +
+                    "/api/router/wallets/{tail} with the mandatory trailing \"/adjust\" suffix " +
+                    "(missing suffix → 404). 'addUsd' = delta top-up (a negative delta is a " +
+                    "legal operator debit); 'setAdjustmentUsd' = absolute cumulative top-up " +
+                    "(mutually exclusive with 'addUsd'); 'resetGlobal' = move the global " +
+                    "measurement start point to today (the top-up SURVIVES). At least one field " +
+                    "is required; unknown agents are allowed (pre-provisioned credits).",
+                responses:
+                [
+                    ("200", typeof(RouterWalletMutationResponse), "Success echo with the post-operation wallet."),
+                    ("400", typeof(RouterWalletMutationResponse), "Validation failure (all-absent, addUsd + setAdjustmentUsd together, non-finite values; success:false)."),
+                    ("404", typeof(OllamaErrorResponse), "invalid wallet adjust path: the trailing \"/adjust\" suffix is missing.")
+                ]),
+
+            ["DELETE /api/router/wallets/*"] = new(typeof(RouterWalletMutationResponse),
+                responses:
+                [
+                    ("200", typeof(RouterWalletMutationResponse), "Clean slate: the explicit policy is removed from config/config.json FIRST, then the durable adjustment state is cleared (echo = the post-delete wallet status, typically \"unlimited\"; success:true)."),
+                    ("404", typeof(OllamaErrorResponse), "wallet not found: {agentId} (unknown agent — checked BEFORE any mutation)."),
+                    ("500", typeof(RouterWalletMutationResponse), "Persistence failure (success:false, state/wallets.json UNTOUCHED — the config write happens first).")
                 ]),
 
             ["POST /api/router/sessions/affinity/release"] = new(typeof(RouterSessionAffinityReleaseResponse),
