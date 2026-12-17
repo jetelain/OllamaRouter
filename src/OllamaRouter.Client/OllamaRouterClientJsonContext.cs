@@ -40,6 +40,7 @@ namespace OllamaRouter.Client;
 [JsonSerializable(typeof(Dictionary<string, bool>))]
 [JsonSerializable(typeof(ReclaimVramResponse))]
 [JsonSerializable(typeof(MonitorCostStatus))]
+[JsonSerializable(typeof(MonitorAgentWalletRow))]
 [JsonSerializable(typeof(MonitorFleetTargetItem))]
 [JsonSerializable(typeof(MonitorStateResponse))]
 [JsonSerializable(typeof(MonitorStatisticsStatus))]

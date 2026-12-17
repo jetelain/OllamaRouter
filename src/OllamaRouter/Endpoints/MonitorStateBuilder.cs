@@ -1,11 +1,13 @@
 using Microsoft.Extensions.Options;
 using OllamaRouter.Endpoints.RouterApi.Shared;
+using OllamaRouter.Endpoints.RouterApi.Wallets;
 using OllamaRouter.Options;
 using OllamaRouter.Services.Catalog;
 using OllamaRouter.Services.Monitoring;
 using OllamaRouter.Services.Preload;
 using OllamaRouter.Services.Routing;
 using OllamaRouter.Services.Hardware;
+using OllamaRouter.Services.Wallets;
 
 namespace OllamaRouter.Endpoints;
 
@@ -23,7 +25,8 @@ public static partial class MonitorEndpointsExtensions
         ITargetExecutionTracker? executionTracker = null,
         IFleetHardwareService? fleetHardware = null,
         ITargetFailureStreakService? streakService = null,
-        IModelPricingService? modelPricing = null)
+        IModelPricingService? modelPricing = null,
+        IAgentWalletService? agentWallet = null)
     {
         var snapshot = activityMonitor.GetSnapshot();
         var statistics = activityStatistics.GetSnapshot();
@@ -176,6 +179,30 @@ public static partial class MonitorEndpointsExtensions
             }
         }
 
+        // Task #204: the Virtual Wallet summary block — present ONLY when at least one agent
+        // has an EFFECTIVE policy (explicit or "*" wildcard-resolved). Each row is mapped
+        // through the SAME RouterWalletEndpoints.ToWalletItem projection (single source of the
+        // wire vocabulary: ok/warn/blocked status strings + 4-decimal USD rounding); unlimited
+        // agents are excluded (no gate, no telemetry to show).
+        IReadOnlyList<MonitorAgentWalletRow>? wallets = null;
+        if (agentWallet is { } walletService)
+        {
+            var walletRows = walletService.GetAllStatuses()
+                .Select(RouterWalletEndpoints.ToWalletItem)
+                .Where(item => item.Status != "unlimited")
+                .Select(item => new MonitorAgentWalletRow(
+                    item.AgentId,
+                    item.Status,
+                    item.Policy?.Enforcement ?? "warn",
+                    item.Policy?.GlobalLimitUsd,
+                    item.Policy?.WindowLimitUsd,
+                    item.Policy?.WindowDays,
+                    item.CloudSpendUsd,
+                    item.RemainingUsd))
+                .ToList();
+            wallets = walletRows.Count > 0 ? walletRows : null;
+        }
+
         return new MonitorStateResponse(
             cloudEnabled,
             fleet,
@@ -206,7 +233,8 @@ public static partial class MonitorEndpointsExtensions
             CalculateCostStatus(perModelUsage, options.CurrentValue.Pricing, effectiveTargets, modelPricing),
             includeOverhead
                 ? CalculateOverheadStatus(snapshot.RecentRequests, options.CurrentValue.TokenEstimationOverheadFactor, options.CurrentValue.TokenEstimator)
-                : null);
+                : null,
+            wallets);
     }
 
     /// <summary>
@@ -480,6 +508,43 @@ public static partial class MonitorEndpointsExtensions
         IReadOnlyList<OllamaTargetOptions>? targets,
         PricingOptions? pricing,
         IModelPricingService? modelPricing)
+        => ComputeTargetCostDetailed(target, usage, targets, pricing, modelPricing).Cost;
+
+    /// <summary>
+    /// One model's RAW (unrounded) cloud value inside a target (task #204): the per-model
+    /// contribution to the target's <c>Σ raw</c> under the target's rate resolution cascade.
+    /// The wire convention (4-decimal rounding, null when no pricing source is usable) is the
+    /// CALLER's concern — this is the raw cell value.
+    /// </summary>
+    /// <param name="Model">The stored model key (same key as the <see cref="TargetModelUsage"/> entry).</param>
+    /// <param name="RawCloudValue">The unrounded per-1M-token valuation of the model's counters.</param>
+    internal readonly record struct ModelCloudValue(string Model, double RawCloudValue);
+
+    /// <summary>
+    /// The full per-target cost computation result (task #204): the (unchanged)
+    /// <see cref="TargetCost"/> PLUS the RAW per-model cloud values in
+    /// <see cref="TargetModelUsage.ByModel"/> iteration order (the wire rounds each value to
+    /// 4 decimals individually — their sum may differ from the target's
+    /// <c>round(Σ raw, 4)</c> by ≤ 0.0001 per model).
+    /// </summary>
+    internal readonly record struct TargetCostBreakdown(TargetCost Cost, IReadOnlyList<ModelCloudValue> PerModel);
+
+    /// <summary>
+    /// THE shared per-target cost computation WITH per-model exposure (task #204 — extracted
+    /// from <see cref="ComputeTargetCost"/>; that method now delegates here, so the monitor /
+    /// session / agent hot paths keep the identical code path): same rate cascade
+    /// (paid cloud: <c>ResolveModel</c> — target-agnostic for the Cloud pseudo-target,
+    /// target-scoped for configured targets; local/remote: <c>ResolveCloudBaseline</c>;
+    /// no pricing service: global rates) and same electricity/savings math — additionally
+    /// returning each model's RAW cloud value so the agent detail endpoint can emit the
+    /// per-model <c>cloudValue</c> wire field without re-implementing the cascade.
+    /// </summary>
+    internal static TargetCostBreakdown ComputeTargetCostDetailed(
+        RoutingTarget target,
+        TargetModelUsage usage,
+        IReadOnlyList<OllamaTargetOptions>? targets,
+        PricingOptions? pricing,
+        IModelPricingService? modelPricing)
     {
         var effectivePricing = pricing ?? new PricingOptions();
         var paid = IsPaidCloudTarget(target, targets);
@@ -490,6 +555,7 @@ public static partial class MonitorEndpointsExtensions
         var globalRates = modelPricing is null ? EffectiveRates(effectivePricing) : default;
 
         var raw = 0.0;
+        var perModel = new List<ModelCloudValue>(usage.ByModel.Count);
         foreach (var (model, counters) in usage.ByModel)
         {
             ModelPricingRates rates = modelPricing is null
@@ -499,19 +565,21 @@ public static partial class MonitorEndpointsExtensions
                         ? modelPricing.ResolveModel(null, model)
                         : modelPricing.ResolveModel(target.Value, model))
                     : baselineRates!;
-            raw += TokenCostCore(
+            var modelRaw = TokenCostCore(
                 counters.InputTokens,
                 counters.CachedInputTokens,
                 counters.OutputTokens,
                 rates.Input,
                 rates.Cached,
                 rates.Output);
+            perModel.Add(new ModelCloudValue(model, modelRaw));
+            raw += modelRaw;
         }
 
         var cloudValue = Math.Round(raw, 4);
         if (paid)
         {
-            return new TargetCost(true, cloudValue, 0, 0);
+            return new TargetCostBreakdown(new TargetCost(true, cloudValue, 0, 0), perModel);
         }
 
         var elapsedMs = usage.ByModel.Values.Sum(c => (double)c.ElapsedMilliseconds);
@@ -521,7 +589,9 @@ public static partial class MonitorEndpointsExtensions
             effectivePricing.GetEffectiveElectricityPricePerKwh());
         // Never clamped: negative savings (electricity exceeding the cloud value) are
         // reported as-is.
-        return new TargetCost(false, cloudValue, electricity, Math.Round(cloudValue - electricity, 4));
+        return new TargetCostBreakdown(
+            new TargetCost(false, cloudValue, electricity, Math.Round(cloudValue - electricity, 4)),
+            perModel);
     }
 
     /// <summary>

@@ -105,7 +105,89 @@
         </StackPanel>
       </Border>
 
-      <!-- 3. SESSION DETAIL (per-target breakdown of the selected session) -->
+      <!-- 3. AGENT WALLETS & SPENDING (task #204): the agent-keyed wallet management card
+           (GET /api/router/wallets joined with the selected period's agent-usage spend; ALL
+           wallet rows including Unlimited — decision D4). The session table above stays
+           untouched: session-id and agent-id are different identity dimensions. -->
+      <Border Theme="{DynamicResource CardBorder}" Padding="14">
+        <StackPanel Spacing="10">
+          <Grid ColumnDefinitions="*,auto" ColumnSpacing="12">
+            <TextBlock Grid.Column="0" Text="Agent Wallets &amp; Spending" FontWeight="Bold" FontSize="16" VerticalAlignment="Center"/>
+            <StackPanel Grid.Column="1" Orientation="Horizontal" Spacing="8">
+              <TextBlock Text="PERIOD" Foreground="{DynamicResource SemiColorText2}" FontSize="11" FontWeight="SemiBold" VerticalAlignment="Center"/>
+              <ComboBox ItemsSource="{Binding WalletPeriodOptions}"
+                        SelectedItem="{Binding SelectedWalletPeriod}"
+                        MinWidth="130"/>
+            </StackPanel>
+          </Grid>
+
+          <TextBlock Text="{Binding WalletSectionError}" Foreground="{DynamicResource NightCodeAccentCrimsonLightText}" TextWrapping="Wrap"
+                     IsVisible="{Binding WalletSectionError, Converter={x:Static dialogs:NotNullToBoolConverter.Instance}}"/>
+
+          <Grid ColumnSpacing="8" ColumnDefinitions="*,80,170,110,100,84" Margin="0,0,0,4">
+            <TextBlock Grid.Column="0" Text="AGENT" Foreground="{DynamicResource SemiColorText2}" FontSize="11" FontWeight="SemiBold"/>
+            <TextBlock Grid.Column="1" Text="STATUS" Foreground="{DynamicResource SemiColorText2}" FontSize="11" FontWeight="SemiBold"/>
+            <TextBlock Grid.Column="2" Text="WALLET LIMIT" Foreground="{DynamicResource SemiColorText2}" FontSize="11" FontWeight="SemiBold"/>
+            <TextBlock Grid.Column="3" Text="REMAINING" Foreground="{DynamicResource SemiColorText2}" FontSize="11" FontWeight="SemiBold" TextAlignment="Right"/>
+            <TextBlock Grid.Column="4" Text="SPEND (PERIOD)" Foreground="{DynamicResource SemiColorText2}" FontSize="11" FontWeight="SemiBold" TextAlignment="Right"/>
+            <TextBlock Grid.Column="5" Text=" " FontSize="11"/>
+          </Grid>
+
+          <ListBox ItemsSource="{Binding WalletRows}"
+                   SelectedItem="{Binding SelectedWalletRow, Mode=TwoWay}">
+            <ListBox.Styles>
+              <Style Selector="ListBox > ListBoxItem">
+                <Setter Property="Padding" Value="0"/>
+              </Style>
+            </ListBox.Styles>
+            <ListBox.ItemTemplate>
+              <DataTemplate>
+                <Grid ColumnSpacing="8" ColumnDefinitions="*,80,170,110,100,84" Margin="0,2">
+                  <TextBlock Grid.Column="0" Text="{Binding AgentId}" FontWeight="SemiBold"
+                             TextTrimming="CharacterEllipsis" ToolTip.Tip="{Binding AgentId}" VerticalAlignment="Center"/>
+                  <TextBlock Grid.Column="1" Text="{Binding Status, Converter={x:Static converters:WalletStatusTextConverter.Instance}}"
+                             FontWeight="SemiBold" VerticalAlignment="Center"
+                             Foreground="{Binding Status, Converter={x:Static converters:WalletStatusToBrushConverter.Instance}}"/>
+                  <TextBlock Grid.Column="2" Text="{Binding FormattedLimit}" TextTrimming="CharacterEllipsis" VerticalAlignment="Center"/>
+                  <TextBlock Grid.Column="3" Text="{Binding FormattedRemaining}" VerticalAlignment="Center" TextAlignment="Right"/>
+                  <TextBlock Grid.Column="4" Text="{Binding FormattedSpend}" VerticalAlignment="Center" TextAlignment="Right"/>
+                  <Button Grid.Column="5" Content="Manage" Tag="{Binding}" Click="OnManageWalletClick"/>
+                </Grid>
+              </DataTemplate>
+            </ListBox.ItemTemplate>
+          </ListBox>
+
+          <TextBlock Text="No wallet rows — the router reports no known agents (explicit policies, usage history or durable top-ups)."
+                     FontSize="11" FontStyle="Italic" Foreground="{DynamicResource SemiColorText3}"
+                     IsVisible="{Binding HasWalletRows, Converter={x:Static converters:BoolNegateConverter.Instance}}"/>
+
+          <!-- Per-(Target, Model) spend drill-down of the selected wallet row (the selected
+               period's agent detail; 404 → the "no usage recorded" note). -->
+          <StackPanel Spacing="6"
+                      IsVisible="{Binding SelectedWalletRow, Converter={x:Static dialogs:NotNullToBoolConverter.Instance}}">
+            <TextBlock FontWeight="SemiBold" FontSize="12"
+                       Text="{Binding SelectedWalletRow.AgentId, StringFormat='Per-model spend — {0} (selected period)'}"/>
+            <TextBlock Text="{Binding WalletDetailError}" Foreground="{DynamicResource NightCodeAccentCrimsonLightText}" TextWrapping="Wrap"
+                       IsVisible="{Binding WalletDetailError, Converter={x:Static dialogs:NotNullToBoolConverter.Instance}}"/>
+            <TextBlock Text="{Binding WalletDetailNote}" FontSize="11" FontStyle="Italic" Foreground="{DynamicResource SemiColorText3}"
+                       IsVisible="{Binding WalletDetailNote, Converter={x:Static dialogs:NotNullToBoolConverter.Instance}}"/>
+            <ItemsControl ItemsSource="{Binding SelectedWalletModelRows}">
+              <ItemsControl.ItemTemplate>
+                <DataTemplate>
+                  <Grid ColumnSpacing="8" ColumnDefinitions="120,*,100,64" Margin="0,2">
+                    <TextBlock Grid.Column="0" Text="{Binding Target}" VerticalAlignment="Center"/>
+                    <TextBlock Grid.Column="1" Text="{Binding Model}" TextTrimming="CharacterEllipsis" VerticalAlignment="Center"/>
+                    <TextBlock Grid.Column="2" Text="{Binding FormattedSpend}" VerticalAlignment="Center" TextAlignment="Right"/>
+                    <TextBlock Grid.Column="3" Text="{Binding Requests}" VerticalAlignment="Center" TextAlignment="Right"/>
+                  </Grid>
+                </DataTemplate>
+              </ItemsControl.ItemTemplate>
+            </ItemsControl>
+          </StackPanel>
+        </StackPanel>
+      </Border>
+
+      <!-- 4. SESSION DETAIL (per-target breakdown of the selected session) -->
       <Border Theme="{DynamicResource CardBorder}" Padding="14"
               IsVisible="{Binding SelectedRow, Converter={x:Static dialogs:NotNullToBoolConverter.Instance}}">
         <StackPanel Spacing="10">

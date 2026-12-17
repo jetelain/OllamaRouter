@@ -17,6 +17,7 @@ using OllamaRouter.Services.Catalog;
 using OllamaRouter.Services.ContextSizing;
 using OllamaRouter.Services.Monitoring;
 using OllamaRouter.Services.Routing;
+using OllamaRouter.Services.Wallets;
 
 namespace OllamaRouter.Tests.Endpoints;
 
@@ -31,7 +32,8 @@ public class MonitorEndpointsExtensionsTests
         ITargetExecutionTracker? executionTracker = null,
         IContextAutoShrinkManager? contextShrinkManager = null,
         ITargetFailureStreakService? streakService = null,
-        IModelPricingService? modelPricing = null)
+        IModelPricingService? modelPricing = null,
+        IAgentWalletService? agentWallet = null)
     {
         var builder = WebApplication.CreateBuilder();
         builder.WebHost.UseUrls("http://127.0.0.1:0");
@@ -113,6 +115,11 @@ public class MonitorEndpointsExtensionsTests
         {
             builder.Services.AddSingleton(modelPricing);
         }
+        // Task #204: the wallet service (null = not registered — the wallets block is omitted).
+        if (agentWallet != null)
+        {
+            builder.Services.AddSingleton(agentWallet);
+        }
 
         var app = builder.Build();
         app.MapOllamaMonitorEndpoints();
@@ -127,6 +134,137 @@ public class MonitorEndpointsExtensionsTests
 
     private static Dictionary<string, bool> StringFlags(params (string Name, bool Value)[] entries) =>
         entries.ToDictionary(pair => pair.Name, pair => pair.Value, StringComparer.OrdinalIgnoreCase);
+
+    // ------------------------------------------------------------------
+    //  Task #204: the /monitor/api wallets block
+    // ------------------------------------------------------------------
+
+    private static WalletStatus WalletPolicyStatus(
+        string agentId,
+        WalletEvaluationStatus status,
+        WalletEnforcement enforcement,
+        double? globalLimit = null,
+        double? windowLimit = null,
+        int? windowDays = null,
+        double cloudSpend = 0.0,
+        double? remaining = null,
+        bool isWildcard = false) => new(
+        agentId,
+        false,
+        new WalletPolicySnapshot(isWildcard, enforcement, globalLimit, windowLimit, windowDays),
+        status,
+        cloudSpend,
+        0.0,
+        0.0,
+        globalLimit is null ? null : globalLimit - cloudSpend,
+        windowLimit is null ? null : windowLimit,
+        remaining,
+        0.0,
+        null);
+
+    [Fact]
+    public async Task GetMonitorApi_WithEffectiveWalletPolicy_CarriesWalletsBlock_WithoutUnlimited()
+    {
+        var walletService = new Mock<IAgentWalletService>();
+        walletService.Setup(w => w.GetAllStatuses()).Returns([
+            WalletPolicyStatus("agent-ok", WalletEvaluationStatus.Ok, WalletEnforcement.Warn,
+                globalLimit: 10.0, windowLimit: 2.5, windowDays: 7, cloudSpend: 1.23456, remaining: 8.7654),
+            WalletPolicyStatus("agent-blocked", WalletEvaluationStatus.Blocked, WalletEnforcement.StrictBlock,
+                globalLimit: 1.0, cloudSpend: 2.0, remaining: 0.0),
+            // The unlimited agent (and the "*" template row, never returned by the domain
+            // service) is EXCLUDED from the monitor block (decision D6).
+            new WalletStatus("agent-free", true, null, WalletEvaluationStatus.Ok, 0, 0, 0, null, null, null, 0, null),
+        ]);
+
+        var (app, client, _) = await CreateTestAppAsync(agentWallet: walletService.Object);
+        try
+        {
+            var response = await client.GetAsync("/monitor/api");
+            Assert.Equal(HttpStatusCode.OK, response.StatusCode);
+            var json = JsonNode.Parse(await response.Content.ReadAsStringAsync())!;
+
+            var wallets = json["wallets"]!.AsArray();
+            Assert.Equal(2, wallets.Count);
+
+            var ok = wallets[0]!.AsObject();
+            Assert.Equal("agent-ok", ok["agentId"]!.ToString());
+            Assert.Equal("ok", ok["status"]!.ToString());
+            Assert.Equal("warn", ok["enforcement"]!.ToString());
+            Assert.Equal(10.0, ok["globalLimitUsd"]!.GetValue<double>());
+            Assert.Equal(2.5, ok["windowLimitUsd"]!.GetValue<double>());
+            Assert.Equal(7, ok["windowDays"]!.GetValue<int>());
+            Assert.Equal(1.2346, ok["cloudSpendUsd"]!.GetValue<double>()); // 4-dec (ToWalletItem)
+            Assert.Equal(8.7654, ok["remainingUsd"]!.GetValue<double>());
+
+            var blocked = wallets[1]!.AsObject();
+            Assert.Equal("blocked", blocked["status"]!.ToString());
+            Assert.Equal("strict-block", blocked["enforcement"]!.ToString());
+        }
+        finally
+        {
+            await app.StopAsync();
+            await app.DisposeAsync();
+        }
+    }
+
+    [Fact]
+    public async Task GetMonitorApi_WithWildcardResolvedPolicy_RowCarriesWildcardPolicyEnforcement()
+    {
+        var walletService = new Mock<IAgentWalletService>();
+        walletService.Setup(w => w.GetAllStatuses()).Returns([
+            WalletPolicyStatus("agent-wild", WalletEvaluationStatus.Warn, WalletEnforcement.BlockCloud,
+                globalLimit: 5.0, remaining: 1.0, isWildcard: true),
+        ]);
+
+        var (app, client, _) = await CreateTestAppAsync(agentWallet: walletService.Object);
+        try
+        {
+            var json = JsonNode.Parse(await (await client.GetAsync("/monitor/api")).Content.ReadAsStringAsync())!;
+            var row = json["wallets"]!.AsArray()[0]!.AsObject();
+            Assert.Equal("warn", row["status"]!.ToString());
+            Assert.Equal("block-cloud", row["enforcement"]!.ToString());
+        }
+        finally
+        {
+            await app.StopAsync();
+            await app.DisposeAsync();
+        }
+    }
+
+    [Fact]
+    public async Task GetMonitorApi_NoWalletService_OrNoPolicies_OmitsWalletsBlock()
+    {
+        // (a) the service is not registered at all (minimal hosts / pre-#197 routers).
+        var (app, client, _) = await CreateTestAppAsync();
+        try
+        {
+            var json = JsonNode.Parse(await (await client.GetAsync("/monitor/api")).Content.ReadAsStringAsync())!;
+            Assert.Null(json["wallets"]);
+        }
+        finally
+        {
+            await app.StopAsync();
+            await app.DisposeAsync();
+        }
+
+        // (b) the service is registered but NO agent has an effective policy (all unlimited).
+        var walletService = new Mock<IAgentWalletService>();
+        walletService.Setup(w => w.GetAllStatuses()).Returns([
+            new WalletStatus("agent-free", true, null, WalletEvaluationStatus.Ok, 0, 0, 0, null, null, null, 0, null),
+        ]);
+
+        var (app2, client2, _) = await CreateTestAppAsync(agentWallet: walletService.Object);
+        try
+        {
+            var json = JsonNode.Parse(await (await client2.GetAsync("/monitor/api")).Content.ReadAsStringAsync())!;
+            Assert.Null(json["wallets"]);
+        }
+        finally
+        {
+            await app2.StopAsync();
+            await app2.DisposeAsync();
+        }
+    }
 
     private sealed record Mocks(
         Mock<IActivityMonitorService> ActivityMonitor,

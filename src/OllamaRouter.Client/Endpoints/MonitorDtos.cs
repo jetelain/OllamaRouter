@@ -143,6 +143,24 @@ public sealed record MonitorFleetTargetItem(
     [property: JsonPropertyName("circuitState")] string CircuitState = "Closed",
     [property: JsonPropertyName("cooldownRemainingSeconds")][property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] double? CooldownRemainingSeconds = null);
 
+/// <summary>
+/// One agent's Virtual Wallet row of the monitor state (task #204): the compact web-monitor /
+/// TUI projection of the <c>RouterWalletItem</c> wire shape (mapped through the SAME
+/// <c>RouterWalletEndpoints.ToWalletItem</c> vocabulary — status / enforcement wire strings and
+/// 4-decimal USD figures come from there). The block carries ONLY agents with an EFFECTIVE
+/// policy (<c>ok</c>/<c>warn</c>/<c>blocked</c>; unlimited agents are excluded) and the whole
+/// <c>wallets</c> array is omitted when no agent has a policy.
+/// </summary>
+public sealed record MonitorAgentWalletRow(
+    [property: JsonPropertyName("agentId")] string AgentId,
+    [property: JsonPropertyName("status")] string Status,
+    [property: JsonPropertyName("enforcement")] string Enforcement,
+    [property: JsonPropertyName("globalLimitUsd")][property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] double? GlobalLimitUsd = null,
+    [property: JsonPropertyName("windowLimitUsd")][property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] double? WindowLimitUsd = null,
+    [property: JsonPropertyName("windowDays")][property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] int? WindowDays = null,
+    [property: JsonPropertyName("cloudSpendUsd")] double CloudSpendUsd = 0.0,
+    [property: JsonPropertyName("remainingUsd")][property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] double? RemainingUsd = null);
+
 public sealed record MonitorStateResponse(
     [property: JsonPropertyName("cloudEnabled")] bool CloudEnabled,
     [property: JsonPropertyName("fleet")] IReadOnlyList<MonitorFleetTargetItem> Fleet,
@@ -150,7 +168,12 @@ public sealed record MonitorStateResponse(
     [property: JsonPropertyName("inProgress")] IReadOnlyList<MonitorInProgressItem> InProgress,
     [property: JsonPropertyName("requests")] IReadOnlyList<MonitorRecentRequestItem> Requests,
     [property: JsonPropertyName("cost")][property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] MonitorCostStatus? Cost = null,
-    [property: JsonPropertyName("overhead")][property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] MonitorOverheadStatus? Overhead = null);
+    [property: JsonPropertyName("overhead")][property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] MonitorOverheadStatus? Overhead = null,
+    // Task #204: the Virtual Wallet summary block — present ONLY when at least one agent has
+    // an effective wallet policy (explicit or "*" wildcard-resolved); unlimited agents and the
+    // "*" template row are excluded; absent (null → omitted) when no policy is configured or
+    // the wallet service is not registered.
+    [property: JsonPropertyName("wallets")][property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] IReadOnlyList<MonitorAgentWalletRow>? Wallets = null);
 
 /// <summary>
 /// Per-period usage statistics keyed by display target name, plus a reserved "total" key.

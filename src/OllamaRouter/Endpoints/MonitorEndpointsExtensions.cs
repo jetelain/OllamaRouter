@@ -9,6 +9,7 @@ using OllamaRouter.Services.Monitoring;
 using OllamaRouter.Services.Process;
 using OllamaRouter.Services.Routing;
 using OllamaRouter.Services.Hardware;
+using OllamaRouter.Services.Wallets;
 
 namespace OllamaRouter.Endpoints;
 
@@ -52,7 +53,10 @@ public static partial class MonitorEndpointsExtensions
                 streakService: serviceProvider.GetService<ITargetFailureStreakService>(),
                 // Task #178: the per-model pricing service (null-tolerant; minimal test hosts
                 // that do not register it keep the legacy global-rate cost math + gate).
-                modelPricing: serviceProvider.GetService<IModelPricingService>());
+                modelPricing: serviceProvider.GetService<IModelPricingService>(),
+                // Task #204: the wallet service (null-tolerant; the wallets block is omitted
+                // when the service is not registered or no agent has an effective policy).
+                agentWallet: serviceProvider.GetService<IAgentWalletService>());
 
             return Results.Json(monitorResponse, OllamaRouterJsonSerializerContext.Default.MonitorStateResponse);
         });

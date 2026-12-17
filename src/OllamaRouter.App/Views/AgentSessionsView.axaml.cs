@@ -1,18 +1,42 @@
 using Avalonia.Controls;
+using Avalonia.Interactivity;
 using OllamaRouter.App.ViewModels;
+using OllamaRouter.App.Views.Dialogs;
 
 namespace OllamaRouter.App.Views;
 
 /// <summary>
 /// The Agents &amp; Sessions tab view (task #124): the fleet-wide summary, the per-agent
 /// session table (selection drives the detail panel) and the per-target breakdown of the
-/// selected session.
+/// selected session. Task #204 adds the "Agent Wallets &amp; Spending" card whose per-row
+/// Manage button launches the <see cref="EditAgentWalletDialog"/> (the
+/// <see cref="FleetTargetsView"/> dialog-launcher precedent: the row comes from the clicked
+/// button's <c>DataContext</c>, the confirmation closure binds <see cref="Confirm.ShowAsync"/>
+/// to the owner window, and the wallet section refreshes after the dialog closes).
 /// </summary>
 public partial class AgentSessionsView : UserControl
 {
-    /// <summary>Creates the view (the DataContext is the <see cref="AgentSessionsViewModel"/>).</summary>
+    /// <summary>Creates the view (the DataContext is the <see cref="AgentSessionsViewModel" />).</summary>
     public AgentSessionsView()
     {
         InitializeComponent();
+    }
+
+    private AgentSessionsViewModel? ViewModel => DataContext as AgentSessionsViewModel;
+
+    private void OnManageWalletClick(object? sender, RoutedEventArgs e)
+    {
+        if (ViewModel is not { } viewModel ||
+            TopLevel.GetTopLevel(this) is not Window owner ||
+            sender is not Control { DataContext: AgentWalletRow row })
+        {
+            return;
+        }
+
+        var dialogViewModel = viewModel.CreateEditAgentWalletDialogViewModel(
+            row,
+            (message, title) => Confirm.ShowAsync(owner, message, title));
+        var dialog = new EditAgentWalletDialog(dialogViewModel);
+        _ = dialog.ShowDialog(owner);
     }
 }

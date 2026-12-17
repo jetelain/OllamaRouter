@@ -737,6 +737,109 @@ public class TerminalMonitorRendererTests
     //  Task #95 — failure-streak warning sub-line in the fleet table
     // ------------------------------------------------------------------
 
+    // ------------------------------------------------------------------
+    //  Task #204: the compact height-gated "AGENT WALLETS" section
+    // ------------------------------------------------------------------
+
+    private static MonitorStateResponse WalletState(params MonitorAgentWalletRow[] wallets) =>
+        CreateSampleState() with { Wallets = wallets.Length > 0 ? wallets : null };
+
+    private static MonitorAgentWalletRow WalletRow(
+        string agentId,
+        string status,
+        double? remaining = null,
+        double? globalLimit = null,
+        double? windowLimit = null,
+        int? windowDays = null,
+        double cloudSpend = 0.0) =>
+        new(agentId, status, "warn", globalLimit, windowLimit, windowDays, cloudSpend, remaining);
+
+    private static string[] RenderLines(MonitorStateResponse state, int width = 80, int height = 45, bool enableAnsi = false) =>
+        TerminalMonitorRenderer.Render(state, "http://localhost:11434/monitor", width, height, enableAnsi)
+            .Split(["\r\n", "\n"], StringSplitOptions.None);
+
+    [Fact]
+    public void Render_NoWalletBlock_EmitsNoWalletSection()
+    {
+        var output = string.Join("\n", RenderLines(WalletState()));
+        Assert.DoesNotContain("AGENT WALLETS", output);
+    }
+
+    [Fact]
+    public void Render_Wallets_BlockedWarnOkOrder_RemainingAscending_Cap6Rows()
+    {
+        var state = WalletState(
+            WalletRow("agent-ok", "ok", remaining: 5.0, globalLimit: 10.0),
+            WalletRow("agent-blocked", "blocked", remaining: 0.0, globalLimit: 1.0),
+            WalletRow("agent-warn", "warn", remaining: 2.0, windowLimit: 3.0, windowDays: 7),
+            WalletRow("agent-ok-2", "ok", remaining: 1.5, globalLimit: 2.0),
+            WalletRow("agent-ok-3", "ok", remaining: null), // no caps → last within "ok"
+            WalletRow("agent-warn-2", "warn", remaining: 0.5),
+            WalletRow("agent-blocked-2", "blocked", remaining: 0.25));
+
+        var lines = RenderLines(state);
+        var section = lines.SkipWhile(l => !l.Contains("AGENT WALLETS")).Skip(1)
+            .TakeWhile(l => !l.TrimStart().StartsWith("IN PROGRESS", StringComparison.Ordinal))
+            .ToList();
+
+        // The section is capped at 6 agent rows (7 rows exist; the no-caps "ok" row with the
+        // LAST ordering slot is dropped).
+        var rows = section.Where(l => l.TrimStart().Length > 0).ToList();
+        Assert.Equal(6, rows.Count);
+
+        // Ordering: blocked first, then warn, then ok; within a status remaining ascending
+        // (null = no caps last).
+        Assert.Contains("agent-blocked", rows[0]);
+        Assert.Contains("agent-blocked-2", rows[1]);
+        Assert.Contains("agent-warn-2", rows[2]);
+        Assert.Contains("agent-warn", rows[3]);
+        Assert.Contains("agent-ok-2", rows[4]);
+        Assert.Contains("agent-ok", rows[5]);
+
+        // The cap hint + remaining render on the rows (USD literals, $-domain).
+        Assert.Contains("$0.00 left", rows[0]);
+        Assert.Contains("(cap $1.00)", rows[0]);
+        Assert.Contains("$2.00 left", rows[3]);
+        Assert.Contains("(cap $3.00/7d)", rows[3]);
+
+        // Every wallet-section line stays within the 79-column display budget.
+        foreach (var line in lines.Where(l => section.Contains(l)))
+        {
+            Assert.True(TerminalMonitorRenderer.GetDisplayWidth(line) <= 79,
+                $"wallet line exceeds the width budget: '{line}'");
+        }
+    }
+
+    [Fact]
+    public void Render_Wallets_ShortTerminal_SkipsTheSection_AndAnsiGlyphsOnlyWhenEnabled()
+    {
+        var state = WalletState(WalletRow("agent-blocked", "blocked", remaining: 0.0, globalLimit: 1.0));
+
+        // height <= 24 → the section is dropped entirely ("when space permits").
+        Assert.DoesNotContain("AGENT WALLETS", string.Join("\n", RenderLines(state, height: 24)));
+        Assert.Contains("AGENT WALLETS", string.Join("\n", RenderLines(state, height: 25)));
+
+        // The status glyph/badge carries ANSI color ONLY when ANSI is enabled.
+        var ansi = string.Join("\n", RenderLines(state, enableAnsi: true));
+        Assert.Contains("\x1b[91m\u25cf BLOCKED", ansi);
+        var plain = string.Join("\n", RenderLines(state, enableAnsi: false));
+        Assert.DoesNotContain("\x1b[", plain.Split('\n').First(l => l.Contains("\u25cf BLOCKED")));
+        Assert.Contains("\u25cf BLOCKED", plain);
+    }
+
+    [Fact]
+    public void Render_Wallets_LongAgentId_TruncatesWithinWidthBudget()
+    {
+        var state = WalletState(WalletRow("agent-" + new string('x', 80), "blocked", remaining: 0.0));
+        var lines = RenderLines(state);
+        foreach (var line in lines.Where(l => l.Contains('\u25cf'))) // only the wallet rows carry the ● badge
+        {
+            Assert.True(TerminalMonitorRenderer.GetDisplayWidth(line) <= 79, $"'{line}'");
+        }
+
+        Assert.Contains("…", string.Join("\n", lines)); // the long id is ellipsis-truncated
+    }
+
     private static MonitorStateResponse StreakFleetState()
     {
         var fleet = new List<MonitorFleetTargetItem>

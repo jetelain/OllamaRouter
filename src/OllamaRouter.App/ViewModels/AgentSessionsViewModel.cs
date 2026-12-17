@@ -1,10 +1,103 @@
 using System.Collections.ObjectModel;
 using System.Globalization;
+using System.Net;
 using CommunityToolkit.Mvvm.ComponentModel;
 using OllamaRouter.Client;
+using OllamaRouter.Endpoints.RouterApi.Agents;
 using OllamaRouter.Endpoints.RouterApi.Sessions;
+using OllamaRouter.Endpoints.RouterApi.Wallets;
 
 namespace OllamaRouter.App.ViewModels;
+
+/// <summary>
+/// The spend-period selector of the Agents &amp; Sessions wallet card (task #204, decision
+/// D5): each option maps to the agent-usage <c>days</c> window parameter — <c>Today</c> →
+/// 1, <c>7d</c> → 7, <c>30d</c> → 30 and <c>All</c> → no <c>days</c> (lifetime; the server
+/// then returns the byte-identical lifetime figures).
+/// </summary>
+public enum AgentWalletPeriod
+{
+    Today,
+    Last7Days,
+    Last30Days,
+    All,
+}
+
+/// <summary>
+/// One period-selector entry of the wallet card (the ComboBox item; the label is what the
+/// view renders and <see cref="Days"/> is the wire <c>days</c> argument).
+/// </summary>
+public sealed record AgentWalletPeriodOption(AgentWalletPeriod Period, string Label)
+{
+    /// <summary>The wire <c>days</c> window value (null = lifetime / no window).</summary>
+    public int? Days => Period switch
+    {
+        AgentWalletPeriod.Today => 1,
+        AgentWalletPeriod.Last7Days => 7,
+        AgentWalletPeriod.Last30Days => 30,
+        _ => null,
+    };
+}
+
+/// <summary>
+/// One row of the Agents &amp; Sessions "Agent Wallets &amp; Spending" card (task #204):
+/// a <c>GET /api/router/wallets</c> wallet item joined (by agent id, case-insensitive) with
+/// the agent-usage item of the SELECTED period (<c>GET /api/router/monitor/agents?days=N</c>).
+/// Wallet figures use the literal "$" domain (USD-fixed); the period-spend column uses the
+/// usage response's currency. Usage-missing rows (durable-state/policy-only agents) render
+/// "-" in the spend column.
+/// </summary>
+public sealed record AgentWalletRow(
+    string AgentId,
+    RouterWalletItem Wallet,
+    RouterAgentUsageItem? Usage,
+    string? UsageCurrency)
+{
+    /// <summary>The wire status string (ok / warn / blocked / unlimited) → badge brush via
+    /// <c>WalletStatusToBrushConverter</c>.</summary>
+    public string Status => Wallet.Status;
+
+    /// <summary>The wallet limit text ("$X global · $Y/Dd"; "No caps" for a policy without
+    /// caps; "Unlimited" for an agent without a policy).</summary>
+    public string FormattedLimit => Wallet.Policy is not { } policy
+        ? "Unlimited"
+        : policy.GlobalLimitUsd is { } global || policy.WindowLimitUsd is { } window
+            ? string.Join(" · ",
+                policy.GlobalLimitUsd is { } g ? $"global {EditAgentWalletDialogViewModel.FormatUsd(g)}" : null,
+                policy.WindowLimitUsd is { } w
+                    ? $"window {EditAgentWalletDialogViewModel.FormatUsd(w)}/{policy.WindowDays?.ToString(CultureInfo.InvariantCulture) ?? "-"}d"
+                    : null) ?? string.Empty
+            : "No caps";
+
+    /// <summary>The governing remaining budget ("Unlimited" when null = no caps).</summary>
+    public string FormattedRemaining => Wallet.RemainingUsd is { } remaining
+        ? EditAgentWalletDialogViewModel.FormatUsd(remaining)
+        : "Unlimited";
+
+    /// <summary>The selected-period actual cloud spend (usage response currency; "-" when
+    /// no usage row / no pricing source).</summary>
+    public string FormattedSpend => Usage?.ActualCloudCost is { } spend
+        ? AgentSessionsViewModel.FormatCost(spend, UsageCurrency)
+        : "-";
+}
+
+/// <summary>
+/// One per-(Target, Model) drill-down row of the selected wallet card row (task #204): the
+/// nested <c>perTarget[].models[]</c> entries of the period-windowed agent detail (the
+/// per-model <c>cloudValue</c> spend in the usage response's currency).
+/// </summary>
+public sealed record AgentWalletModelSpendRow(
+    string Target,
+    string Model,
+    double? CloudValue,
+    int Requests,
+    string? Currency)
+{
+    /// <summary>The per-model spend formatted ("-" when no pricing source is usable).</summary>
+    public string FormattedSpend => CloudValue is { } value
+        ? AgentSessionsViewModel.FormatCost(value, Currency)
+        : "-";
+}
 
 /// <summary>
 /// One agent session row of the Agents &amp; Sessions tab (task #124, wire:
@@ -152,6 +245,56 @@ public sealed partial class AgentSessionsViewModel : RouterTabViewModel
     [ObservableProperty]
     private string? _selectedDetailError;
 
+    // ------------------------------------------------------------------
+    //  Task #204: the "Agent Wallets & Spending" section (agent-keyed; the session table
+    //  above stays untouched — session-id and agent-id are different identity dimensions)
+    // ------------------------------------------------------------------
+
+    /// <summary>The period-selector entries (Today / 7d / 30d / All; <c>Days</c> maps to the
+    /// agent-usage <c>days</c> parameter per decision D5).</summary>
+    public IReadOnlyList<AgentWalletPeriodOption> WalletPeriodOptions { get; } =
+    [
+        new(AgentWalletPeriod.Today, "Today"),
+        new(AgentWalletPeriod.Last7Days, "Last 7 days"),
+        new(AgentWalletPeriod.Last30Days, "Last 30 days"),
+        new(AgentWalletPeriod.All, "All"),
+    ];
+
+    /// <summary>The selected spend period (default: the last 7 days; changing it refetches
+    /// the wallet section IMMEDIATELY — not deferred to the next poll tick).</summary>
+    [ObservableProperty]
+    private AgentWalletPeriodOption _selectedWalletPeriod = new(AgentWalletPeriod.Last7Days, "Last 7 days");
+
+    /// <summary>The wallet rows in wire order (sorted by agent id — the wallet list's order;
+    /// UNLIMITED agents included, decision D4: the card is the management surface).</summary>
+    public ObservableCollection<AgentWalletRow> WalletRows { get; } = [];
+
+    /// <summary>Whether any wallet row is listed (false ⇒ the section's empty note shows).</summary>
+    [ObservableProperty]
+    private bool _hasWalletRows;
+
+    /// <summary>The selected wallet row (drives the per-(Target, Model) drill-down panel).</summary>
+    [ObservableProperty]
+    private AgentWalletRow? _selectedWalletRow;
+
+    /// <summary>The per-(Target, Model) spend rows of the selected wallet row within the
+    /// selected period.</summary>
+    public ObservableCollection<AgentWalletModelSpendRow> SelectedWalletModelRows { get; } = [];
+
+    /// <summary>The inline error of the wallet SECTION fetch (last-good rows are preserved;
+    /// the base-class banner is untouched — decision D8).</summary>
+    [ObservableProperty]
+    private string? _walletSectionError;
+
+    /// <summary>The inline error of the wallet DRILL-DOWN fetch.</summary>
+    [ObservableProperty]
+    private string? _walletDetailError;
+
+    /// <summary>The inline informational note of the drill-down ("No usage recorded for this
+    /// agent." on the period-window 404 — a policy-only agent).</summary>
+    [ObservableProperty]
+    private string? _walletDetailNote;
+
     /// <summary>
     /// Formats a SERVER-computed cost figure for display: <c>"{currency} {value:F2}"</c>
     /// (invariant culture; a missing currency symbol falls back to "$" like the Monitor tab);
@@ -228,41 +371,51 @@ public sealed partial class AgentSessionsViewModel : RouterTabViewModel
     /// <inheritdoc />
     protected override async Task RefreshCoreAsync(CancellationToken ct)
     {
-        var response = await ClientAccessor().GetSessionsAsync(ct).ConfigureAwait(false);
-        var previousAgentId = SelectedRow?.AgentId;
-
-        await RunOnUiAsync(() =>
+        try
         {
-            Sessions.Clear();
-            foreach (var item in response.Sessions)
-            {
-                Sessions.Add(new AgentSessionRow(
-                    item.SessionId, item.Requests, item.InputTokens, item.CachedInputTokens,
-                    item.OutputTokens, item.ElapsedMs, item.LastSeenAt, response.Currency,
-                    item.CloudValue, item.ElectricityCost, item.Savings,
-                    item.ActualCloudCost, item.Cost));
-            }
+            var response = await ClientAccessor().GetSessionsAsync(ct).ConfigureAwait(false);
+            var previousAgentId = SelectedRow?.AgentId;
 
-            HasSessions = Sessions.Count > 0;
-            Summary = BuildSummary(response.Sessions, response.Currency);
+            await RunOnUiAsync(() =>
+            {
+                Sessions.Clear();
+                foreach (var item in response.Sessions)
+                {
+                    Sessions.Add(new AgentSessionRow(
+                        item.SessionId, item.Requests, item.InputTokens, item.CachedInputTokens,
+                        item.OutputTokens, item.ElapsedMs, item.LastSeenAt, response.Currency,
+                        item.CloudValue, item.ElectricityCost, item.Savings,
+                        item.ActualCloudCost, item.Cost));
+                }
 
-            if (previousAgentId is null)
-            {
-                return;
-            }
+                HasSessions = Sessions.Count > 0;
+                Summary = BuildSummary(response.Sessions, response.Currency);
 
-            var stillPresent = Sessions.FirstOrDefault(r => r.AgentId == previousAgentId);
-            if (stillPresent is null)
-            {
-                // The selected session was evicted from the (LRU) store: clear the selection.
-                SelectedRow = null;
-            }
-            else if (!ReferenceEquals(stillPresent, SelectedRow))
-            {
-                // Re-point the selection at the refreshed row (fires the detail re-fetch).
-                SelectedRow = stillPresent;
-            }
-        });
+                if (previousAgentId is null)
+                {
+                    return;
+                }
+
+                var stillPresent = Sessions.FirstOrDefault(r => r.AgentId == previousAgentId);
+                if (stillPresent is null)
+                {
+                    // The selected session was evicted from the (LRU) store: clear the selection.
+                    SelectedRow = null;
+                }
+                else if (!ReferenceEquals(stillPresent, SelectedRow))
+                {
+                    // Re-point the selection at the refreshed row (fires the detail re-fetch).
+                    SelectedRow = stillPresent;
+                }
+            });
+        }
+        finally
+        {
+            // Task #204: the wallet section runs in its OWN try/catch (inline
+            // WalletSectionError; last-good rows preserved) — also when the session fetch
+            // above failed (the exception still propagates to the base-class banner).
+            await RefreshWalletSectionCoreAsync(ct).ConfigureAwait(false);
+        }
     }
 
     partial void OnSelectedRowChanged(AgentSessionRow? value)
@@ -275,6 +428,181 @@ public sealed partial class AgentSessionsViewModel : RouterTabViewModel
         }
 
         _ = LoadDetailAsync(value);
+    }
+
+    partial void OnSelectedWalletPeriodChanged(AgentWalletPeriodOption value)
+    {
+        // Changing the period refetches the wallet section IMMEDIATELY (decision D5; the
+        // default-assignment path is guarded: the field initialiser never fires this hook
+        // before the collection exists because the setter runs on the UI thread only when
+        // the value actually changes).
+        _ = RefreshWalletSectionCoreAsync(CancellationToken.None);
+    }
+
+    /// <summary>
+    /// Fetches the wallet section: the wallet list (<c>GET /api/router/wallets</c>) joined
+    /// with the selected period's agent-usage spend (<c>GET /api/router/monitor/agents?
+    /// days=N</c>) by agent id (case-insensitive). Failure semantics (decision D8): a 404
+    /// (router older than #200) degrades to the "Wallet API unavailable" inline note +
+    /// cleared rows; ANY other failure keeps the last-good rows and sets
+    /// <see cref="WalletSectionError"/>; the base-class banner is never raised from here.
+    /// </summary>
+    private async Task RefreshWalletSectionCoreAsync(CancellationToken ct)
+    {
+        RouterWalletListResponse wallets;
+        RouterAgentUsageListResponse usage;
+        try
+        {
+            wallets = await ClientAccessor().GetWalletsAsync(ct).ConfigureAwait(false);
+            usage = await ClientAccessor().GetAgentsAsync(SelectedWalletPeriod.Days, ct).ConfigureAwait(false);
+        }
+        catch (OllamaRouterApiException ex) when (ex.Status == HttpStatusCode.NotFound)
+        {
+            await RunOnUiAsync(() =>
+            {
+                WalletRows.Clear();
+                SelectedWalletRow = null;
+                HasWalletRows = false;
+                WalletSectionError = "Wallet API unavailable on the connected router.";
+            });
+            return;
+        }
+        catch (Exception ex)
+        {
+            await RunOnUiAsync(() => WalletSectionError = $"Wallet section unavailable: {ex.Message}");
+            return;
+        }
+
+        await RunOnUiAsync(() =>
+        {
+            var previousAgentId = SelectedWalletRow?.AgentId;
+
+            var usageById = new Dictionary<string, RouterAgentUsageItem>(StringComparer.OrdinalIgnoreCase);
+            foreach (var item in usage.Agents)
+            {
+                usageById[item.AgentId] = item;
+            }
+
+            WalletRows.Clear();
+            foreach (var item in wallets.Wallets)
+            {
+                WalletRows.Add(new AgentWalletRow(
+                    item.AgentId, item,
+                    usageById.GetValueOrDefault(item.AgentId), usage.Currency));
+            }
+
+            HasWalletRows = WalletRows.Count > 0;
+            WalletSectionError = null;
+
+            // Preserve the selection by agent id (the rebuild replaces the row instances).
+            SelectedWalletRow = previousAgentId is null
+                ? null
+                : WalletRows.FirstOrDefault(r => string.Equals(r.AgentId, previousAgentId, StringComparison.OrdinalIgnoreCase));
+        });
+    }
+
+    partial void OnSelectedWalletRowChanged(AgentWalletRow? value)
+    {
+        WalletDetailError = null;
+        WalletDetailNote = null;
+        if (value is null)
+        {
+            SelectedWalletModelRows.Clear();
+            return;
+        }
+
+        _ = LoadWalletDetailAsync(value);
+    }
+
+    /// <summary>
+    /// Fire-and-track fetch of the selected wallet row's per-(Target, Model) spend drill-down
+    /// for the selected period. The period-window 404 (agent unknown to the statistics store
+    /// — a policy-only / durable-state agent) renders the inline "No usage recorded for this
+    /// agent." note; other failures surface in <see cref="WalletDetailError"/>; a selection
+    /// that moved on before the fetch completes is dropped.
+    /// </summary>
+    private async Task LoadWalletDetailAsync(AgentWalletRow row)
+    {
+        try
+        {
+            var detail = await ClientAccessor()
+                .GetAgentDetailAsync(row.AgentId, SelectedWalletPeriod.Days, CancellationToken.None)
+                .ConfigureAwait(false);
+
+            await RunOnUiAsync(() =>
+            {
+                if (SelectedWalletRow?.AgentId != row.AgentId)
+                {
+                    return; // the selection moved on while the fetch was in flight
+                }
+
+                SelectedWalletModelRows.Clear();
+                foreach (var target in detail.PerTarget)
+                {
+                    foreach (var model in target.Models)
+                    {
+                        SelectedWalletModelRows.Add(new AgentWalletModelSpendRow(
+                            target.Target, model.Model, model.CloudValue, model.Requests, detail.Currency));
+                    }
+                }
+
+                WalletDetailError = null;
+                WalletDetailNote = SelectedWalletModelRows.Count == 0
+                    ? "No usage recorded for this agent."
+                    : null;
+            });
+        }
+        catch (OllamaRouterApiException ex) when (ex.Status == HttpStatusCode.NotFound)
+        {
+            await RunOnUiAsync(() =>
+            {
+                if (SelectedWalletRow?.AgentId != row.AgentId)
+                {
+                    return;
+                }
+
+                SelectedWalletModelRows.Clear();
+                WalletDetailError = null;
+                WalletDetailNote = "No usage recorded for this agent.";
+            });
+        }
+        catch (Exception ex)
+        {
+            await RunOnUiAsync(() =>
+            {
+                if (SelectedWalletRow?.AgentId != row.AgentId)
+                {
+                    return;
+                }
+
+                SelectedWalletModelRows.Clear();
+                WalletDetailNote = null;
+                WalletDetailError = $"Wallet usage unavailable: {ex.Message}";
+            });
+        }
+    }
+
+    /// <summary>
+    /// Creates the wallet-management dialog view model for one wallet card row (task #204;
+    /// the <c>FleetTargetsViewModel.CreateOllamaNodeEditForm</c> factory precedent): passes
+    /// the parent's <see cref="RouterTabViewModel.ClientAccessor"/>, the row's wallet +
+    /// usage items, the view-supplied confirmation closure and an <c>onMutated</c> hook that
+    /// refreshes this tab's wallet section after every successful dialog action.
+    /// </summary>
+    public EditAgentWalletDialogViewModel CreateEditAgentWalletDialogViewModel(
+        AgentWalletRow row,
+        Func<string, string, Task<bool>> confirmAsync)
+    {
+        ArgumentNullException.ThrowIfNull(row);
+        ArgumentNullException.ThrowIfNull(confirmAsync);
+
+        return new EditAgentWalletDialogViewModel(
+            row.Wallet,
+            row.Usage,
+            ClientAccessor,
+            confirmAsync,
+            onMutated: () => _ = RefreshWalletSectionCoreAsync(CancellationToken.None),
+            usageCurrency: row.UsageCurrency);
     }
 
     /// <summary>

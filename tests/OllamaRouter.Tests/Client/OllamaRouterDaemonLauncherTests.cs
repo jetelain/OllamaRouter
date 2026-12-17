@@ -984,9 +984,9 @@ public sealed class OllamaRouterDaemonLauncherTests : IDisposable
             => Unavailable<RouterSessionUsageDetailResponse>();
         public Task<RouterSessionAffinityReleaseResponse> ReleaseSessionAffinityAsync(string sessionId, CancellationToken ct = default)
             => Unavailable<RouterSessionAffinityReleaseResponse>();
-        public Task<RouterAgentUsageListResponse> GetAgentsAsync(CancellationToken ct = default)
+        public Task<RouterAgentUsageListResponse> GetAgentsAsync(int? days = null, CancellationToken ct = default)
             => Unavailable<RouterAgentUsageListResponse>();
-        public Task<RouterAgentUsageDetailResponse> GetAgentDetailAsync(string agentId, CancellationToken ct = default)
+        public Task<RouterAgentUsageDetailResponse> GetAgentDetailAsync(string agentId, int? days = null, CancellationToken ct = default)
             => Unavailable<RouterAgentUsageDetailResponse>();
         public Task<RouterWalletListResponse> GetWalletsAsync(CancellationToken ct = default)
             => Unavailable<RouterWalletListResponse>();

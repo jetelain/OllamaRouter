@@ -1,3 +1,4 @@
+using System.Globalization;
 using System.Net;
 using System.Net.Http;
 using System.Net.Http.Headers;
@@ -245,9 +246,11 @@ public interface IOllamaRouterApiClient
     /// today / last-7-days / lifetime raw-counter blocks and lifetime cost figures, most-
     /// recently-active first. The store is durable (<c>agent-statistics.json</c>), so the
     /// figures survive router restarts; cost is computed at read time from the current
-    /// pricing.
+    /// pricing. Task #204: <paramref name="days"/> (optional) computes the cost figures
+    /// over the INCLUSIVE trailing window <c>[today-(days-1)..today]</c> on the local date
+    /// instead of the lifetime; the counter blocks and the MRU ordering are unchanged.
     /// </summary>
-    Task<RouterAgentUsageListResponse> GetAgentsAsync(CancellationToken ct = default);
+    Task<RouterAgentUsageListResponse> GetAgentsAsync(int? days = null, CancellationToken ct = default);
 
     /// <summary>
     /// <c>GET /api/router/monitor/agents/{*agentId}</c> (task #179): one agent's detail —
@@ -256,8 +259,11 @@ public interface IOllamaRouterApiClient
     /// (<see cref="Uri.EscapeDataSegment"/>), so agent IDs containing slashes resolve
     /// against the server's catch-all route; the lookup itself is case-insensitive.
     /// Unknown agent → <see cref="OllamaRouterApiException"/> (404, parsed <c>Error</c>).
+    /// Task #204: <paramref name="days"/> (optional) windows the top-level cost figures and
+    /// the per-target rows over the inclusive trailing window (the per-day rows stay all
+    /// stored days); every nested model row carries its own rounded <c>CloudValue</c>.
     /// </summary>
-    Task<RouterAgentUsageDetailResponse> GetAgentDetailAsync(string agentId, CancellationToken ct = default);
+    Task<RouterAgentUsageDetailResponse> GetAgentDetailAsync(string agentId, int? days = null, CancellationToken ct = default);
 
     // ------------------------------------------------------------------
     //  Virtual Wallets (task #200)
@@ -824,14 +830,29 @@ public sealed class OllamaRouterApiClient : IOllamaRouterApiClient, IDisposable
     // ------------------------------------------------------------------
 
     /// <inheritdoc />
-    public Task<RouterAgentUsageListResponse> GetAgentsAsync(CancellationToken ct = default) =>
-        SendAsync(HttpMethod.Get, "api/router/monitor/agents",
+    public Task<RouterAgentUsageListResponse> GetAgentsAsync(int? days = null, CancellationToken ct = default)
+    {
+        // Task #204: the optional window parameter rides the preload-preview query pattern
+        // (appended only when present — absent days = byte-identical legacy URL).
+        var path = days is { } windowDays
+            ? $"api/router/monitor/agents?days={windowDays.ToString(CultureInfo.InvariantCulture)}"
+            : "api/router/monitor/agents";
+        return SendAsync(HttpMethod.Get, path,
             OllamaRouterClientJsonContext.Default.RouterAgentUsageListResponse, ct);
+    }
 
     /// <inheritdoc />
-    public Task<RouterAgentUsageDetailResponse> GetAgentDetailAsync(string agentId, CancellationToken ct = default) =>
-        SendAsync(HttpMethod.Get, BuildPath("api/router/monitor/agents", agentId),
+    public Task<RouterAgentUsageDetailResponse> GetAgentDetailAsync(string agentId, int? days = null, CancellationToken ct = default)
+    {
+        var path = BuildPath("api/router/monitor/agents", agentId);
+        if (days is { } windowDays)
+        {
+            path += $"?days={windowDays.ToString(CultureInfo.InvariantCulture)}";
+        }
+
+        return SendAsync(HttpMethod.Get, path,
             OllamaRouterClientJsonContext.Default.RouterAgentUsageDetailResponse, ct);
+    }
 
     // ------------------------------------------------------------------
     //  IOllamaRouterApiClient — Virtual Wallets (task #200)

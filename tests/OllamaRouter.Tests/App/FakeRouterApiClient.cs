@@ -947,30 +947,149 @@ internal sealed class FakeRouterApiClient : IOllamaRouterApiClient, IDisposable
         string sessionId, CancellationToken ct = default) =>
         NotImplemented<RouterSessionAffinityReleaseResponse>(nameof(ReleaseSessionAffinityAsync));
 
-    // Task #179: the per-agent usage endpoints are not exercised by the desktop-app view
-    // models — the interface completeness stubs only (no in-memory state).
-    /// <inheritdoc />
-    public Task<RouterAgentUsageListResponse> GetAgentsAsync(CancellationToken ct = default) =>
-        NotImplemented<RouterAgentUsageListResponse>(nameof(GetAgentsAsync));
+    // Task #204: the agent-usage + wallet members are SCRIPTABLE for the Agents & Sessions
+    // tab wallet-section tests (scripted responses / recorded calls / sticky failures; the
+    // default unscripted behavior keeps the "not exercised" stub).
+
+    /// <summary>The scripted <c>GET /api/router/monitor/agents</c> response (task #204);
+    /// null (default) keeps the unsupported stub.</summary>
+    public RouterAgentUsageListResponse? AgentsResponse { get; set; }
+
+    /// <summary>A sticky <c>GET /api/router/monitor/agents</c> failure (task #204 — the
+    /// wallet-section inline degradation test).</summary>
+    public OllamaRouterApiException? AgentsException { get; set; }
+
+    /// <summary>The ordered <c>days</c> arguments of every <c>GetAgentsAsync</c> call
+    /// (task #204 — the period-selection refetch assertions).</summary>
+    public List<int?> AgentsCalls { get; } = [];
+
+    /// <summary>The scripted <c>GET /api/router/monitor/agents/{id}</c> responses (task #204
+    /// — the drill-down); an agent NOT in the dictionary 404s like the server does.</summary>
+    public Dictionary<string, RouterAgentUsageDetailResponse> AgentDetails { get; } =
+        new(StringComparer.OrdinalIgnoreCase);
+
+    /// <summary>The ordered <c>(agentId, days)</c> arguments of every
+    /// <c>GetAgentDetailAsync</c> call (task #204).</summary>
+    public List<(string AgentId, int? Days)> AgentDetailCalls { get; } = [];
+
+    /// <summary>The scripted <c>GET /api/router/wallets</c> response (task #204); null
+    /// (default) keeps the unsupported stub.</summary>
+    public RouterWalletListResponse? WalletsResponse { get; set; }
+
+    /// <summary>A sticky <c>GET /api/router/wallets</c> failure (task #204 — the 404
+    /// "wallet API unavailable" degradation test).</summary>
+    public OllamaRouterApiException? WalletsException { get; set; }
+
+    /// <summary>The recorded <c>SetWalletPolicyAsync</c> calls (task #204 — the dialog PUT
+    /// body assertions).</summary>
+    public List<(string AgentId, SetWalletPolicyRequest Request)> SetWalletPolicyCalls { get; } = [];
+
+    /// <summary>The recorded <c>AdjustWalletAsync</c> calls (task #204 — the dialog adjust
+    /// body assertions).</summary>
+    public List<(string AgentId, AdjustWalletRequest Request)> AdjustWalletCalls { get; } = [];
+
+    /// <summary>The recorded <c>DeleteWalletPolicyAsync</c> agent ids (task #204 — the
+    /// delete-confirmation-gate assertions).</summary>
+    public List<string> DeleteWalletCalls { get; } = [];
+
+    /// <summary>The scripted wallet mutation response (task #204); null (default) → a plain
+    /// success with no wallet echo.</summary>
+    public RouterWalletMutationResponse? WalletMutationResult { get; set; }
+
+    /// <summary>A sticky wallet-mutation failure (task #204 — the dialog error path).</summary>
+    public OllamaRouterApiException? WalletMutationException { get; set; }
+
+    /// <summary>Optional gate awaited by every wallet mutation BEFORE it records/returns
+    /// (task #204 — the dialog busy-guard test holds a mutation in flight; assigned only by
+    /// tests that complete it — an unset gate is a no-op).</summary>
+    public TaskCompletionSource? WalletMutationGate { get; set; }
 
     /// <inheritdoc />
-    public Task<RouterAgentUsageDetailResponse> GetAgentDetailAsync(string agentId, CancellationToken ct = default) =>
-        NotImplemented<RouterAgentUsageDetailResponse>(nameof(GetAgentDetailAsync));
+    public Task<RouterAgentUsageListResponse> GetAgentsAsync(int? days = null, CancellationToken ct = default)
+    {
+        Log(nameof(GetAgentsAsync));
+        AgentsCalls.Add(days);
+        if (AgentsException is { } agentsException)
+        {
+            throw agentsException;
+        }
 
-    public Task<RouterWalletListResponse> GetWalletsAsync(CancellationToken ct = default) =>
-        NotImplemented<RouterWalletListResponse>(nameof(GetWalletsAsync));
+        return Task.FromResult(AgentsResponse ?? NotImplementedResult<RouterAgentUsageListResponse>(nameof(GetAgentsAsync)));
+    }
+
+    /// <inheritdoc />
+    public Task<RouterAgentUsageDetailResponse> GetAgentDetailAsync(string agentId, int? days = null, CancellationToken ct = default)
+    {
+        Log(nameof(GetAgentDetailAsync));
+        AgentDetailCalls.Add((agentId, days));
+        if (!AgentDetails.TryGetValue(agentId, out var detail))
+        {
+            throw new OllamaRouterApiException(
+                HttpStatusCode.NotFound, $"agent not found: {agentId}");
+        }
+
+        return Task.FromResult(detail);
+    }
+
+    public Task<RouterWalletListResponse> GetWalletsAsync(CancellationToken ct = default)
+    {
+        Log(nameof(GetWalletsAsync));
+        if (WalletsException is { } walletsException)
+        {
+            throw walletsException;
+        }
+
+        return Task.FromResult(WalletsResponse ?? NotImplementedResult<RouterWalletListResponse>(nameof(GetWalletsAsync)));
+    }
 
     public Task<RouterWalletItem> GetWalletAsync(string agentId, CancellationToken ct = default) =>
         NotImplemented<RouterWalletItem>(nameof(GetWalletAsync));
 
-    public Task<RouterWalletMutationResponse> SetWalletPolicyAsync(string agentId, SetWalletPolicyRequest request, CancellationToken ct = default) =>
-        NotImplemented<RouterWalletMutationResponse>(nameof(SetWalletPolicyAsync));
+    public async Task<RouterWalletMutationResponse> SetWalletPolicyAsync(string agentId, SetWalletPolicyRequest request, CancellationToken ct = default)
+    {
+        Log(nameof(SetWalletPolicyAsync));
+        if (WalletMutationException is { } mutationException)
+        {
+            throw mutationException;
+        }
 
-    public Task<RouterWalletMutationResponse> AdjustWalletAsync(string agentId, AdjustWalletRequest request, CancellationToken ct = default) =>
-        NotImplemented<RouterWalletMutationResponse>(nameof(AdjustWalletAsync));
+        SetWalletPolicyCalls.Add((agentId, request));
+        if (WalletMutationGate is { } gate)
+        {
+            await gate.Task;
+        }
 
-    public Task<RouterWalletMutationResponse> DeleteWalletPolicyAsync(string agentId, CancellationToken ct = default) =>
-        NotImplemented<RouterWalletMutationResponse>(nameof(DeleteWalletPolicyAsync));
+        return WalletMutationResult ?? new RouterWalletMutationResponse { Success = true, Message = "policy saved" };
+    }
+
+    public async Task<RouterWalletMutationResponse> AdjustWalletAsync(string agentId, AdjustWalletRequest request, CancellationToken ct = default)
+    {
+        Log(nameof(AdjustWalletAsync));
+        if (WalletMutationException is { } mutationException)
+        {
+            throw mutationException;
+        }
+
+        AdjustWalletCalls.Add((agentId, request));
+        return WalletMutationResult ?? new RouterWalletMutationResponse { Success = true, Message = "wallet adjusted" };
+    }
+
+    public async Task<RouterWalletMutationResponse> DeleteWalletPolicyAsync(string agentId, CancellationToken ct = default)
+    {
+        Log(nameof(DeleteWalletPolicyAsync));
+        if (WalletMutationException is { } mutationException)
+        {
+            throw mutationException;
+        }
+
+        DeleteWalletCalls.Add(agentId);
+        if (WalletMutationGate is { } gate)
+        {
+            await gate.Task;
+        }
+
+        return WalletMutationResult ?? new RouterWalletMutationResponse { Success = true, Message = "wallet deleted" };
+    }
 
     /// <inheritdoc />
     public Task<ApiKeysListResponse> GetApiKeysAsync(CancellationToken ct = default)
@@ -1105,4 +1224,11 @@ internal sealed class FakeRouterApiClient : IOllamaRouterApiClient, IDisposable
     private static Task<T> NotImplemented<T>(string method) =>
         Task.FromException<T>(new NotSupportedException(
             $"FakeRouterApiClient does not implement {method} (the app does not call it)."));
+
+    // Task #204: the non-generic companion of <see cref="NotImplemented{T}"/> for the
+    // scriptable members (the scripted response wins; the stub exception is only produced
+    // when nothing was scripted).
+    private static T NotImplementedResult<T>(string method) =>
+        throw new NotSupportedException(
+            $"FakeRouterApiClient does not implement {method} (the app does not call it).");
 }

@@ -66,9 +66,12 @@ public sealed record RouterAgentUsageDayItem(
 /// <summary>
 /// One row of the nested <c>models</c> array of a <c>perTarget</c> row (task #179, decision
 /// D3): the stored model key (raw trimmed name; <c>*</c> for model-less data) and the
-/// agent's lifetime raw counters for that (target, model) pair. RAW COUNTERS ONLY — the
-/// cost figures live on the per-target row (the model rows are priced through the shared
-/// monitor cost math into their target's figures at read time).
+/// agent's raw counters for that (target, model) pair (lifetime, or the task #204
+/// <c>?days=N</c> windowed counters). The cost figures live on the per-target row; task
+/// #204 additionally exposes this model's OWN <see cref="CloudValue"/> (4-decimal rounded
+/// under the SAME rate cascade as the target row — per-model values are rounded
+/// individually, so their sum may differ from the target's <c>cloudValue</c> by ≤ 0.0001
+/// per model); null-omitted when no pricing source is usable.
 /// </summary>
 public sealed record RouterAgentUsageModelItem(
     [property: JsonPropertyName("model")] string Model,
@@ -76,7 +79,8 @@ public sealed record RouterAgentUsageModelItem(
     [property: JsonPropertyName("inputTokens")] int InputTokens,
     [property: JsonPropertyName("cachedInputTokens")] int CachedInputTokens,
     [property: JsonPropertyName("outputTokens")] int OutputTokens,
-    [property: JsonPropertyName("elapsedMs")] double ElapsedMs);
+    [property: JsonPropertyName("elapsedMs")] double ElapsedMs,
+    [property: JsonPropertyName("cloudValue")][property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] double? CloudValue = null);
 
 /// <summary>
 /// One row of the <c>perTarget</c> breakdown of

@@ -1,0 +1,118 @@
+<Window xmlns="https://github.com/avaloniaui"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        xmlns:local="using:OllamaRouter.App.Views.Dialogs"
+        xmlns:converters="using:OllamaRouter.App.Converters"
+        xmlns:vm="using:OllamaRouter.App.ViewModels"
+        x:Class="OllamaRouter.App.Views.Dialogs.EditAgentWalletDialog"
+        x:DataType="vm:EditAgentWalletDialogViewModel"
+        Title="Agent Wallet"
+        Width="560" SizeToContent="Height"
+        MaxHeight="720"
+        WindowStartupLocation="CenterOwner">
+  <DockPanel Margin="16">
+    <StackPanel DockPanel.Dock="Top" Spacing="10">
+      <!-- Header: the managed agent + its status badge -->
+      <StackPanel Orientation="Horizontal" Spacing="10">
+        <TextBlock Text="{Binding AgentId}" FontWeight="Bold" FontSize="16" VerticalAlignment="Center"
+                   TextTrimming="CharacterEllipsis" MaxWidth="360" ToolTip.Tip="{Binding AgentId}" />
+        <TextBlock Text="{Binding Wallet.Status}" FontWeight="Bold" FontSize="14" VerticalAlignment="Center"
+                   Foreground="{Binding Wallet.Status, Converter={x:Static converters:WalletStatusToBrushConverter.Instance}}" />
+      </StackPanel>
+
+      <!-- Read-only wallet state (USD-fixed literals from the server's 4-dec figures) -->
+      <Border Padding="14" CornerRadius="8"
+              Background="{DynamicResource NightCodeBgSurface}"
+              BorderBrush="{DynamicResource SemiColorBorder}" BorderThickness="1">
+        <Grid ColumnDefinitions="170,*" RowDefinitions="Auto,Auto,Auto,Auto,Auto,Auto,Auto,Auto" ColumnSpacing="10" RowSpacing="3">
+          <TextBlock Grid.Row="0" Grid.Column="0" Text="CLOUD SPEND" Foreground="{DynamicResource SemiColorText2}" FontSize="11" FontWeight="SemiBold" />
+          <TextBlock Grid.Row="0" Grid.Column="1" Text="{Binding CloudSpendText}" />
+          <TextBlock Grid.Row="1" Grid.Column="0" Text="WINDOW SPEND" Foreground="{DynamicResource SemiColorText2}" FontSize="11" FontWeight="SemiBold" />
+          <TextBlock Grid.Row="1" Grid.Column="1" Text="{Binding WindowSpendText}" />
+          <TextBlock Grid.Row="2" Grid.Column="0" Text="IN-FLIGHT" Foreground="{DynamicResource SemiColorText2}" FontSize="11" FontWeight="SemiBold" />
+          <TextBlock Grid.Row="2" Grid.Column="1" Text="{Binding InFlightText}" />
+          <TextBlock Grid.Row="3" Grid.Column="0" Text="CREDIT ADJUSTMENT" Foreground="{DynamicResource SemiColorText2}" FontSize="11" FontWeight="SemiBold" />
+          <TextBlock Grid.Row="3" Grid.Column="1" Text="{Binding AdjustmentText}" />
+          <TextBlock Grid.Row="4" Grid.Column="0" Text="RESET BASELINE" Foreground="{DynamicResource SemiColorText2}" FontSize="11" FontWeight="SemiBold" />
+          <TextBlock Grid.Row="4" Grid.Column="1" Text="{Binding ResetBaselineText}" />
+          <TextBlock Grid.Row="5" Grid.Column="0" Text="REMAINING" Foreground="{DynamicResource SemiColorText2}" FontSize="11" FontWeight="SemiBold" />
+          <TextBlock Grid.Row="5" Grid.Column="1" Text="{Binding RemainingText}" FontWeight="SemiBold" />
+          <TextBlock Grid.Row="6" Grid.Column="0" Text="LIFETIME ACTUAL SPEND" Foreground="{DynamicResource SemiColorText2}" FontSize="11" FontWeight="SemiBold" />
+          <TextBlock Grid.Row="6" Grid.Column="1" Text="{Binding LifetimeSpendText}" />
+        </Grid>
+      </Border>
+
+      <!-- Policy editor (FULL-replace PUT: blank field = cap disabled) -->
+      <TextBlock Text="WALLET LIMITS" FontWeight="SemiBold" FontSize="12" Margin="0,4,0,0" />
+      <Grid ColumnDefinitions="*,*,*,140" ColumnSpacing="8">
+        <StackPanel Grid.Column="0" Spacing="2">
+          <TextBlock Text="GLOBAL LIMIT (USD)" Foreground="{DynamicResource SemiColorText2}" FontSize="11" />
+          <TextBox Text="{Binding GlobalLimitText}" PlaceholderText="none" IsEnabled="{Binding !IsBusy}" />
+        </StackPanel>
+        <StackPanel Grid.Column="1" Spacing="2">
+          <TextBlock Text="WINDOW LIMIT (USD)" Foreground="{DynamicResource SemiColorText2}" FontSize="11" />
+          <TextBox Text="{Binding WindowLimitText}" PlaceholderText="none" IsEnabled="{Binding !IsBusy}" />
+        </StackPanel>
+        <StackPanel Grid.Column="2" Spacing="2">
+          <TextBlock Text="WINDOW DAYS" Foreground="{DynamicResource SemiColorText2}" FontSize="11" />
+          <TextBox Text="{Binding WindowDaysText}" PlaceholderText="none" IsEnabled="{Binding !IsBusy}" />
+        </StackPanel>
+        <StackPanel Grid.Column="3" Spacing="2">
+          <TextBlock Text="ENFORCEMENT" Foreground="{DynamicResource SemiColorText2}" FontSize="11" />
+          <ComboBox ItemsSource="{Binding EnforcementOptions}" SelectedItem="{Binding SelectedEnforcement}"
+                    IsEnabled="{Binding !IsBusy}" />
+        </StackPanel>
+      </Grid>
+      <Button Content="Save Policy" Command="{Binding SavePolicyCommand}" HorizontalAlignment="Left" MinWidth="120" />
+
+      <!-- Credit adjustment (top-up and absolute adjustment are mutually exclusive) -->
+      <TextBlock Text="CREDIT ADJUSTMENT" FontWeight="SemiBold" FontSize="12" Margin="0,4,0,0" />
+      <Grid ColumnDefinitions="*,*" ColumnSpacing="8">
+        <StackPanel Grid.Column="0" Spacing="2">
+          <TextBlock Text="TOP-UP (USD; NEGATIVE = DEBIT)" Foreground="{DynamicResource SemiColorText2}" FontSize="11" />
+          <TextBox Text="{Binding AddUsdText}" PlaceholderText="0.00" IsEnabled="{Binding !IsBusy}" />
+        </StackPanel>
+        <StackPanel Grid.Column="1" Spacing="2">
+          <TextBlock Text="SET ADJUSTMENT TO (USD)" Foreground="{DynamicResource SemiColorText2}" FontSize="11" />
+          <TextBox Text="{Binding SetAdjustmentText}" PlaceholderText="0.00" IsEnabled="{Binding !IsBusy}" />
+        </StackPanel>
+      </Grid>
+      <StackPanel Orientation="Horizontal" Spacing="8">
+        <Button Content="Apply Top-Up" Command="{Binding TopUpCommand}" MinWidth="120" />
+        <Button Content="Set Adjustment" Command="{Binding SetAdjustmentCommand}" MinWidth="130" />
+      </StackPanel>
+
+      <!-- Global baseline reset (NOT confirmation-gated; the warning is always visible) -->
+      <Border Padding="10,8" CornerRadius="6"
+              Background="{DynamicResource SemiColorDangerLight}"
+              BorderBrush="{DynamicResource SemiColorDanger}" BorderThickness="1">
+        <StackPanel Spacing="6">
+          <TextBlock Text="Resetting moves the global measurement start to today: past cloud spend no longer counts toward the global cap, the top-up survives, and the reset cannot be undone through the API."
+                     FontSize="11" TextWrapping="Wrap"
+                     Foreground="{DynamicResource NightCodeAccentCrimsonLightText}" />
+          <Button Content="Reset Global Baseline" Command="{Binding ResetGlobalCommand}" HorizontalAlignment="Left" MinWidth="170" />
+        </StackPanel>
+      </Border>
+
+      <!-- Destructive clean-slate delete (confirmation-gated in code-behind) -->
+      <Button Content="Delete Wallet (Clean Slate)" Classes="Danger" Command="{Binding DeleteCommand}"
+              HorizontalAlignment="Left" MinWidth="220" />
+
+      <!-- Error / status surface -->
+      <Border Padding="10,8" CornerRadius="6"
+              Background="{DynamicResource SemiColorDangerLight}"
+              BorderBrush="{DynamicResource SemiColorDanger}" BorderThickness="1"
+              IsVisible="{Binding ErrorMessage, Converter={x:Static local:NotNullToBoolConverter.Instance}}">
+        <TextBlock Text="{Binding ErrorMessage}" FontSize="12" TextWrapping="Wrap"
+                   Foreground="{DynamicResource NightCodeAccentCrimsonLightText}" />
+      </Border>
+      <TextBlock Text="{Binding StatusMessage}" FontSize="12"
+                 Foreground="{DynamicResource SemiColorSuccess}"
+                 IsVisible="{Binding StatusMessage, Converter={x:Static local:NotNullToBoolConverter.Instance}}" />
+
+      <!-- Footer -->
+      <StackPanel Orientation="Horizontal" Spacing="8" HorizontalAlignment="Right" Margin="0,4,0,0">
+        <Button Content="Close" Click="OnCloseClick" MinWidth="90" />
+      </StackPanel>
+    </StackPanel>
+  </DockPanel>
+</Window>

@@ -560,6 +560,57 @@ public sealed class OllamaRouterApiClientTests : IDisposable
         route.Validate(result);
     }
 
+    // ------------------------------------------------------------------
+    //  Task #204: the optional ?days=N window query on the two agent endpoints
+    // ------------------------------------------------------------------
+
+    [Fact]
+    public async Task GetAgentsAsync_WithDays_AppendsDaysQuery_AndNullDaysKeepsTheLegacyUrl()
+    {
+        var handler = new FakeHttpMessageHandler(_ => JsonResponse(HttpStatusCode.OK, AgentUsageListJson));
+        WriteKeyFile(RouteTableKey);
+        using var client = CreateClient(handler, keyReader: KeyReader());
+
+        await client.GetAgentsAsync(days: 7);
+        await client.GetAgentsAsync();
+
+        Assert.Equal(2, handler.Requests.Count);
+        Assert.Equal("/api/router/monitor/agents?days=7", handler.Requests[0].PathAndQuery);
+        Assert.Equal("/api/router/monitor/agents", handler.Requests[1].PathAndQuery);
+    }
+
+    [Fact]
+    public async Task GetAgentDetailAsync_WithDays_AppendsDaysQueryAfterTheEscapedAgentSegment()
+    {
+        var handler = new FakeHttpMessageHandler(_ => JsonResponse(HttpStatusCode.OK, AgentUsageDetailJson));
+        WriteKeyFile(RouteTableKey);
+        using var client = CreateClient(handler, keyReader: KeyReader());
+
+        await client.GetAgentDetailAsync("org/agent-1", days: 30);
+
+        var request = Assert.Single(handler.Requests);
+        Assert.Equal("/api/router/monitor/agents/org/agent-1?days=30", request.PathAndQuery);
+    }
+
+    [Fact]
+    public void AgentUsageModelItem_RoundTripsCloudValue_IncludingNullOmission()
+    {
+        var context = OllamaRouterClientJsonContext.Default;
+
+        // Present value round-trips.
+        var withValue = new RouterAgentUsageModelItem("m", 1, 10, 2, 3, 4.0, 0.1234);
+        var json = System.Text.Json.JsonSerializer.Serialize(withValue, context.RouterAgentUsageModelItem);
+        Assert.Contains("\"cloudValue\":0.1234", json);
+        var parsed = System.Text.Json.JsonSerializer.Deserialize<RouterAgentUsageModelItem>(json, context.RouterAgentUsageModelItem)!;
+        Assert.Equal(0.1234, parsed.CloudValue);
+
+        // Null is OMITTED on the wire (the pre-#204 shape) and deserializes to null.
+        var withoutValue = new RouterAgentUsageModelItem("m", 1, 10, 2, 3, 4.0);
+        var omitted = System.Text.Json.JsonSerializer.Serialize(withoutValue, context.RouterAgentUsageModelItem);
+        Assert.DoesNotContain("cloudValue", omitted);
+        Assert.Null(System.Text.Json.JsonSerializer.Deserialize<RouterAgentUsageModelItem>(omitted, context.RouterAgentUsageModelItem)!.CloudValue);
+    }
+
     [Fact]
     public async Task StartBenchmarkAsync_WithExcludedModels_SerializesCamelCasePerTargetMap()
     {
@@ -1026,6 +1077,8 @@ public sealed class OllamaRouterApiClientTests : IDisposable
                 Assert.Equal("Desktop", r.PerTarget[0].Target);
                 Assert.Equal("llama3:8b", r.PerTarget[0].Models[0].Model);
                 Assert.Equal(2000, r.PerTarget[0].Models[0].InputTokens);
+                // Task #204: the nested model row carries its OWN rounded cloudValue.
+                Assert.Equal(0.011, r.PerTarget[0].Models[0].CloudValue);
                 Assert.Single(r.PerDay);
             }),
 
@@ -1508,7 +1561,7 @@ public sealed class OllamaRouterApiClientTests : IDisposable
          "perTarget":[{"target":"Desktop","requests":4,"inputTokens":2000,"cachedInputTokens":500,
           "outputTokens":800,"elapsedMs":1200.25,"cloudValue":0.012,"electricityCost":0.004,"savings":0.008,
           "models":[{"model":"llama3:8b","requests":4,"inputTokens":2000,"cachedInputTokens":500,
-           "outputTokens":800,"elapsedMs":1200.25}]}]}
+           "outputTokens":800,"elapsedMs":1200.25,"cloudValue":0.011}]}]}
         """;
 
     private const string ApiKeysListJson =

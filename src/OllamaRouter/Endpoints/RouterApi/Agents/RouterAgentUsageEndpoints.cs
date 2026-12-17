@@ -45,8 +45,16 @@ public static class RouterAgentUsageEndpoints
     /// </summary>
     public static WebApplication MapRouterAgentUsageEndpoints(this WebApplication app)
     {
-        app.MapGet("/api/router/monitor/agents", (IAgentStatisticsService agentStatistics, IOptionsMonitor<OllamaRouterOptions> options, IServiceProvider serviceProvider) =>
+        app.MapGet("/api/router/monitor/agents", (IAgentStatisticsService agentStatistics, IOptionsMonitor<OllamaRouterOptions> options, IServiceProvider serviceProvider, [FromQuery] string? days) =>
         {
+            if (!TryParseDays(days, out var windowDays, out var daysError))
+            {
+                return Results.Json(
+                    new OllamaErrorResponse(daysError!),
+                    OllamaRouterJsonSerializerContext.Default.OllamaErrorResponse,
+                    statusCode: StatusCodes.Status400BadRequest);
+            }
+
             // Resolved via IServiceProvider (NOT a direct handler parameter) so minimal test
             // harnesses that register only IOptionsMonitor + IAgentStatisticsService keep
             // working (null-tolerant; the legacy global-rate gate + math apply without it).
@@ -56,14 +64,15 @@ public static class RouterAgentUsageEndpoints
             var effectiveTargets = opt.GetEffectiveTargets();
 
             // MRU order (decision D2): lastSeenAt desc, tie-break agentId ordinal. Each row
-            // additionally needs the lifetime per-model breakdown for the cost figures.
+            // additionally needs its per-target breakdown for the cost figures (LIFETIME,
+            // or — task #204 — the inclusive trailing window when ?days=N is present).
             var agents = agentStatistics.GetSnapshot()
                 .Agents
                 .OrderByDescending(agent => agent.LastSeenAt)
                 .ThenBy(agent => agent.AgentId, StringComparer.Ordinal)
                 .ToList();
             var rows = agents
-                .Select(agent => ToAgentItem(agent, agentStatistics.TryGetAgent(agent.AgentId)?.Targets ?? [], opt, currency, effectiveTargets, modelPricing))
+                .Select(agent => ToAgentItem(agent, ResolveAgentTargets(agentStatistics, agent.AgentId, windowDays), opt, currency, effectiveTargets, modelPricing))
                 .ToList();
 
             return Results.Json(
@@ -97,11 +106,24 @@ public static class RouterAgentUsageEndpoints
             + "shutdown). When no pricing source is usable (no global token price rate AND "
             + "no per-model pricing service registered / nothing to resolve) the "
             + "currency/cloudValue/electricityCost/savings/actualCloudCost/cost fields are "
-            + "omitted (token totals are always present). Failed requests contribute "
+            + "omitted (token totals are always present). Optional ?days=N (task #204): "
+            + "computes the five cost fields over the INCLUSIVE trailing window "
+            + "[today-(N-1)..today] on the LOCAL date (same convention as the wallet window "
+            + "spend) instead of the lifetime; the today/last7Days/total counter blocks and "
+            + "the MRU ordering are UNCHANGED (fixed windows / ordering, not period-driven); "
+            + "days < 1 or non-numeric → 400 OllamaErrorResponse. Failed requests contribute "
             + "nothing; successful completions without daemon-reported usage contribute "
             + "elapsed time only. Read-only — no key required in default mode.");
-        app.MapGet("/api/router/monitor/agents/{*agentId}", (IAgentStatisticsService agentStatistics, IOptionsMonitor<OllamaRouterOptions> options, string agentId, IServiceProvider serviceProvider) =>
+        app.MapGet("/api/router/monitor/agents/{*agentId}", (IAgentStatisticsService agentStatistics, IOptionsMonitor<OllamaRouterOptions> options, string agentId, IServiceProvider serviceProvider, [FromQuery] string? days) =>
         {
+            if (!TryParseDays(days, out var windowDays, out var daysError))
+            {
+                return Results.Json(
+                    new OllamaErrorResponse(daysError!),
+                    OllamaRouterJsonSerializerContext.Default.OllamaErrorResponse,
+                    statusCode: StatusCodes.Status400BadRequest);
+            }
+
             agentId = Uri.UnescapeDataString(agentId).TrimStart('/');
             // Resolved via IServiceProvider (null-tolerant; see the list handler).
             var modelPricing = serviceProvider.GetService<IModelPricingService>();
@@ -116,7 +138,7 @@ public static class RouterAgentUsageEndpoints
             }
 
             return Results.Json(
-                BuildAgentDetail(detail, opt, modelPricing),
+                BuildAgentDetail(agentStatistics, detail, opt, modelPricing, windowDays),
                 OllamaRouterJsonSerializerContext.Default.RouterAgentUsageDetailResponse);
         })
         .WithName("GetRouterAgentUsageDetail")
@@ -133,11 +155,102 @@ public static class RouterAgentUsageEndpoints
             + "on the per-target rows, mirroring the session detail) plus the perDay "
             + "breakdown (all stored days, ascending; flat day-level counters) and the "
             + "NESTED perTarget breakdown (configured fleet order, Cloud last, historical "
-            + "since-renamed/removed targets appended after; each row carries its lifetime "
-            + "counters + cloudValue/electricityCost/savings and a nested models[] array of "
-            + "per-model raw-counter rows). Unknown/absent agent → 404 OllamaErrorResponse. "
+            + "since-renamed/removed targets appended after; each row carries its counters + "
+            + "cloudValue/electricityCost/savings and a nested models[] array of per-model "
+            + "rows — each model row additionally carries its OWN cloudValue (task #204: "
+            + "4-decimal-rounded per-model value under the SAME rate cascade as the target "
+            + "row; omitted when no pricing source is usable; per-model values are rounded "
+            + "individually so their sum may differ from the target's cloudValue by "
+            + "≤ 0.0001 per model) in BOTH modes). Optional ?days=N (task #204): the top-level "
+            + "cost fields AND the perTarget rows (counters + cost figures) are computed over "
+            + "the INCLUSIVE trailing window [today-(N-1)..today] on the LOCAL date with the "
+            + "same fleet-order re-application; the top-level raw counter blocks and the "
+            + "perDay rows remain ALL STORED DAYS (unchanged); days < 1 or non-numeric → 400 "
+            + "OllamaErrorResponse. Unknown/absent agent → 404 OllamaErrorResponse. "
             + "Read-only — no key required in default mode.");
         return app;
+    }
+
+    // Parses the optional ?days=N query value (task #204): null/empty = NO window (lifetime
+    // behavior, byte-identical); a positive integer = the inclusive trailing window length.
+    // "0" / negative / non-numeric → 400 OllamaErrorResponse (validation is explicit so all
+    // three shapes share the API's error body — an automatic int? binding would not).
+    private static bool TryParseDays(string? days, out int? value, out string? error)
+    {
+        value = null;
+        error = null;
+        if (string.IsNullOrWhiteSpace(days))
+        {
+            return true;
+        }
+
+        if (!int.TryParse(days, System.Globalization.NumberStyles.Integer,
+                System.Globalization.CultureInfo.InvariantCulture, out var parsed) || parsed < 1)
+        {
+            error = "days must be a positive integer (>= 1)";
+            return false;
+        }
+
+        value = parsed;
+        return true;
+    }
+
+    // Resolves one agent's per-target breakdown for the cost computation: LIFETIME (all stored
+    // days — the pre-#204 source, null-tolerant like the legacy TryGetAgent read) when no
+    // window was requested, otherwise the windowed (Target, Model) read over the INCLUSIVE
+    // trailing window [today-(days-1)..today] on the LOCAL date (the #197/#200 window
+    // convention) grouped back into the per-target shape (first-seen target casing — the store
+    // rows are target-name/model-key sorted, so the grouping order is deterministic).
+    private static IReadOnlyList<AgentUsageTarget> ResolveAgentTargets(
+        IAgentStatisticsService agentStatistics,
+        string agentId,
+        int? days)
+    {
+        if (days is not { } windowDays)
+        {
+            return agentStatistics.TryGetAgent(agentId)?.Targets ?? [];
+        }
+
+        var today = DateOnly.FromDateTime(DateTime.Today);
+        var rows = agentStatistics.TryGetAgentWindowTargetModels(
+            agentId, today.AddDays(-(windowDays - 1)), today);
+        return rows is null ? [] : GroupWindowedTargets(rows);
+    }
+
+    // Groups the flat windowed (Target, Model) rows into the per-target shape shared with the
+    // lifetime path (first-seen target casing, OrdinalIgnoreCase target merge — the routing
+    // target's own comparer; per-target totals = the sum over the group's model rows, the
+    // lifetime store invariant reproduced over the window).
+    private static IReadOnlyList<AgentUsageTarget> GroupWindowedTargets(IReadOnlyList<AgentUsageTargetModels> rows)
+    {
+        var order = new List<string>();
+        var byTarget = new Dictionary<string, List<AgentUsageModel>>(StringComparer.OrdinalIgnoreCase);
+        foreach (var row in rows)
+        {
+            if (!byTarget.TryGetValue(row.Target.Value, out var models))
+            {
+                models = [];
+                byTarget[row.Target.Value] = models;
+                order.Add(row.Target.Value);
+            }
+
+            models.Add(new AgentUsageModel(row.Model, row.Totals));
+        }
+
+        var targets = new List<AgentUsageTarget>(order.Count);
+        foreach (var name in order)
+        {
+            var models = byTarget[name];
+            var totals = new AgentUsageTotals(
+                models.Sum(m => m.Totals.Requests),
+                models.Sum(m => m.Totals.InputTokens),
+                models.Sum(m => m.Totals.CachedInputTokens),
+                models.Sum(m => m.Totals.OutputTokens),
+                models.Sum(m => m.Totals.ElapsedMilliseconds));
+            targets.Add(new AgentUsageTarget(name, totals, models));
+        }
+
+        return targets;
     }
 
     // The configured currency symbol, or null when NO pricing source is usable (the cost
@@ -151,9 +264,9 @@ public static class RouterAgentUsageEndpoints
         return available ? (opt.Pricing?.Currency ?? "$") : null;
     }
 
-    // Builds one list row: the snapshot's counter blocks + lastSeenAt + the LIFETIME cost
-    // figures summed over the agent's all-stored-days per-target breakdown (exactly like
-    // RouterSessionUsageEndpoints.ToSessionItem — see <see cref="ComputeLifetimeCosts"/>).
+    // Builds one list row: the snapshot's counter blocks + lastSeenAt + the cost figures
+    // summed over the agent's per-target breakdown (LIFETIME, or the ?days window — both
+    // shapes flow through the SAME accumulation, <see cref="ComputeLifetimeCosts"/>).
     private static RouterAgentUsageItem ToAgentItem(
         AgentStatisticsAgent agent,
         IReadOnlyList<AgentUsageTarget> lifetimeTargets,
@@ -177,38 +290,48 @@ public static class RouterAgentUsageEndpoints
             cost.Cost);
     }
 
-    // Builds the detail response: top-level lifetime counters + window blocks + LIFETIME
-    // cost figures + perDay rows (already ascending from the store) + perTarget rows in the
-    // session detail order (configured fleet order, Cloud last, historical targets appended
-    // after) with the NESTED per-model rows (decision D3).
+    // Builds the detail response: top-level lifetime counters + window blocks + cost figures
+    // + perDay rows (already ascending from the store) + perTarget rows in the session detail
+    // order (configured fleet order, Cloud last, historical targets appended after) with the
+    // NESTED per-model rows (decision D3). Task #204: ?days=N windows the cost inputs (the
+    // perTarget rows AND the top-level cost figures) over the inclusive trailing window; the
+    // per-model rows carry their OWN rounded cloudValue in BOTH modes (task #204, additive).
     private static RouterAgentUsageDetailResponse BuildAgentDetail(
+        IAgentStatisticsService agentStatistics,
         AgentStatisticsDetail detail,
         OllamaRouterOptions opt,
-        IModelPricingService? modelPricing)
+        IModelPricingService? modelPricing,
+        int? days = null)
     {
         var currency = CurrencyOf(opt, modelPricing);
         var effectiveTargets = opt.GetEffectiveTargets();
 
+        // Cost inputs: LIFETIME (all stored targets) or the ?days windowed per-target rows
+        // (same per-target shape ⇒ one accumulation path, no divergence by construction).
+        var costTargets = days is { } windowDays
+            ? ResolveAgentTargets(agentStatistics, detail.AgentId, windowDays)
+            : detail.Targets;
+
         // Row order: configured fleet order (options.GetEffectiveTargets()), Cloud last, any
         // historical (since-renamed/removed) targets appended after (the store returns them
         // target-name sorted — deterministic).
-        var remaining = new HashSet<string>(detail.Targets.Select(t => t.Target), StringComparer.OrdinalIgnoreCase);
-        var ordered = new List<AgentUsageTarget>(detail.Targets.Count);
+        var remaining = new HashSet<string>(costTargets.Select(t => t.Target), StringComparer.OrdinalIgnoreCase);
+        var ordered = new List<AgentUsageTarget>(costTargets.Count);
         foreach (var target in effectiveTargets)
         {
             var name = target.Name!;
             if (remaining.Remove(name))
             {
-                ordered.Add(detail.Targets.First(t => string.Equals(t.Target, name, StringComparison.OrdinalIgnoreCase)));
+                ordered.Add(costTargets.First(t => string.Equals(t.Target, name, StringComparison.OrdinalIgnoreCase)));
             }
         }
 
         if (remaining.Remove(RoutingTarget.Cloud.Value))
         {
-            ordered.Add(detail.Targets.First(t => string.Equals(t.Target, RoutingTarget.Cloud.Value, StringComparison.OrdinalIgnoreCase)));
+            ordered.Add(costTargets.First(t => string.Equals(t.Target, RoutingTarget.Cloud.Value, StringComparison.OrdinalIgnoreCase)));
         }
 
-        foreach (var target in detail.Targets)
+        foreach (var target in costTargets)
         {
             if (remaining.Contains(target.Target))
             {
@@ -219,7 +342,10 @@ public static class RouterAgentUsageEndpoints
         var rows = new List<RouterAgentUsageTargetItem>(ordered.Count);
         foreach (var target in ordered)
         {
-            var rowCost = ComputeTargetRowCost(target, currency, effectiveTargets, opt.Pricing, modelPricing);
+            var (rowCost, perModel) = ComputeTargetRowCostDetailed(target, currency, effectiveTargets, opt.Pricing, modelPricing);
+            var cloudByModel = currency is null
+                ? new Dictionary<string, double>()
+                : perModel!.ToDictionary(pair => pair.Model, pair => Math.Round(pair.RawCloudValue, 4), StringComparer.Ordinal);
             rows.Add(new RouterAgentUsageTargetItem(
                 target.Target,
                 target.Totals.Requests,
@@ -227,16 +353,17 @@ public static class RouterAgentUsageEndpoints
                 target.Totals.CachedInputTokens,
                 target.Totals.OutputTokens,
                 (double)target.Totals.ElapsedMilliseconds,
-                rowCost.CloudValue,
-                rowCost.ElectricityCost,
-                rowCost.Savings,
+                rowCost?.CloudValue,
+                rowCost?.ElectricityCost,
+                rowCost?.Savings,
                 target.Models.Select(m => new RouterAgentUsageModelItem(
                     m.Model,
                     m.Totals.Requests,
                     m.Totals.InputTokens,
                     m.Totals.CachedInputTokens,
                     m.Totals.OutputTokens,
-                    (double)m.Totals.ElapsedMilliseconds)).ToList()));
+                    (double)m.Totals.ElapsedMilliseconds,
+                    cloudByModel.TryGetValue(m.Model, out var cloudValue) ? cloudValue : null)).ToList()));
         }
 
         var cost = ComputeLifetimeCosts(ordered, currency, effectiveTargets, opt.Pricing, modelPricing);
@@ -268,9 +395,10 @@ public static class RouterAgentUsageEndpoints
             rows);
     }
 
-    // One per-target row's cost figures via the SHARED monitor cost math (all three fields
-    // null when no pricing source is usable — the token counters are still emitted).
-    private static (double? CloudValue, double? ElectricityCost, double? Savings) ComputeTargetRowCost(
+    // One per-target row's cost figures + the RAW per-model cloud values via the SHARED
+    // monitor cost math (all three fields null and no per-model values when no pricing source
+    // is usable — the token counters are still emitted; task #204 per-model exposure).
+    private static (MonitorEndpointsExtensions.TargetCost? Cost, IReadOnlyList<MonitorEndpointsExtensions.ModelCloudValue>? PerModel) ComputeTargetRowCostDetailed(
         AgentUsageTarget target,
         string? currency,
         IReadOnlyList<OllamaTargetOptions> effectiveTargets,
@@ -279,26 +407,28 @@ public static class RouterAgentUsageEndpoints
     {
         if (currency is null)
         {
-            return (null, null, null);
+            return (null, null);
         }
 
-        // Reuse the monitor math on the agent's lifetime per-model counters (the same raw
-        // counters the session endpoints feed it — the per-target figures match by
-        // construction).
+        // Reuse the monitor math on the agent's per-model counters (the same raw counters the
+        // session endpoints feed it — the per-target figures match by construction).
         var usage = new MonitorEndpointsExtensions.TargetModelUsage(target.Models.ToDictionary(
             pair => pair.Model,
             pair => MonitorEndpointsExtensions.ModelUsageCounters.From(pair.Totals)));
-        var cost = MonitorEndpointsExtensions.ComputeTargetCost((RoutingTarget)target.Target, usage, effectiveTargets, pricing, modelPricing);
-        return (cost.CloudValue, cost.ElectricityCost, cost.Savings);
+        var breakdown = MonitorEndpointsExtensions.ComputeTargetCostDetailed((RoutingTarget)target.Target, usage, effectiveTargets, pricing, modelPricing);
+        return (breakdown.Cost, breakdown.PerModel);
     }
 
     /// <summary>
-    /// The LIFETIME (all-stored-days) top-level cost figures of one agent (decision D1):
-    /// all five fields null when no pricing source is usable; otherwise the exact
-    /// <c>RouterSessionUsageEndpoints.ToSessionItem</c> accumulation over the 4-dec per-target
-    /// values — cloudValue += every row; electricity/savings += every row (paid-cloud rows
-    /// contribute their 0/0); actualCloudCost += the PAID-CLOUD rows only; all four rounded
-    /// LAST from the 4-dec per-target values, cost = round(actualCloudCost + electricity, 4).
+    /// The top-level cost figures of one agent over its cost inputs (decision D1: the
+    /// LIFETIME all-stored-days breakdown — or the task #204 <c>?days=N</c> windowed
+    /// breakdown; both shapes flow through this ONE accumulation): all five fields null when
+    /// no pricing source is usable; otherwise the exact
+    /// <c>RouterSessionUsageEndpoints.ToSessionItem</c> accumulation over the 4-dec
+    /// per-target values — cloudValue += every row; electricity/savings += every row
+    /// (paid-cloud rows contribute their 0/0); actualCloudCost += the PAID-CLOUD rows only;
+    /// all four rounded LAST from the 4-dec per-target values, cost = round(actualCloudCost
+    /// + electricity, 4).
     /// </summary>
     private readonly record struct AgentLifetimeCosts(
         double? CloudValue, double? ElectricityCost, double? Savings, double? ActualCloudCost, double? Cost);

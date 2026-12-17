@@ -2,7 +2,9 @@ using System.Net;
 using OllamaRouter.App.ViewModels;
 using OllamaRouter.Client;
 using OllamaRouter.Endpoints;
+using OllamaRouter.Endpoints.RouterApi.Agents;
 using OllamaRouter.Endpoints.RouterApi.Sessions;
+using OllamaRouter.Endpoints.RouterApi.Wallets;
 
 namespace OllamaRouter.Tests.App;
 
@@ -429,6 +431,202 @@ public sealed class AgentSessionsViewModelTests : IAsyncLifetime
         Assert.Null(_viewModel.SelectedRow);
         Assert.Empty(_viewModel.SelectedTargetRows);
         Assert.Null(_viewModel.SelectedDetailError);
+    }
+
+    // ------------------------------------------------------------------
+    //  Task #204: the "Agent Wallets & Spending" section
+    // ------------------------------------------------------------------
+
+    private static RouterWalletItem WalletItem(
+        string agentId,
+        string status = "ok",
+        RouterWalletPolicyDto? policy = null,
+        double cloudSpend = 0.0,
+        double? remaining = null) => new()
+    {
+        AgentId = agentId,
+        Status = status,
+        Policy = policy,
+        CloudSpendUsd = cloudSpend,
+        RemainingUsd = remaining,
+    };
+
+    private static RouterWalletPolicyDto WalletPolicy(
+        double? global = null, double? window = null, int? days = null, string enforcement = "warn") => new()
+    {
+        GlobalLimitUsd = global,
+        WindowLimitUsd = window,
+        WindowDays = days,
+        Enforcement = enforcement,
+    };
+
+    private static RouterAgentUsageItem UsageItem(string agentId, double? actualCloudCost) => new(
+        agentId, LastSeen,
+        new RouterAgentUsageTotals(1, 100, 10, 20, 50.0),
+        new RouterAgentUsageTotals(1, 100, 10, 20, 50.0),
+        new RouterAgentUsageTotals(1, 100, 10, 20, 50.0),
+        2.0, 0.2, 1.8, actualCloudCost, actualCloudCost is { } c ? c + 0.2 : null);
+
+    private static RouterAgentUsageDetailResponse AgentDetail(string agentId, params RouterAgentUsageTargetItem[] targets) =>
+        new("$", agentId, LastSeen,
+            0, 0, 0, 0, 0,
+            new RouterAgentUsageTotals(0, 0, 0, 0, 0),
+            new RouterAgentUsageTotals(0, 0, 0, 0, 0),
+            new RouterAgentUsageTotals(0, 0, 0, 0, 0),
+            null, null, null, null, null,
+            [], targets);
+
+    private static RouterAgentUsageTargetItem TargetItem(string target, params RouterAgentUsageModelItem[] models) =>
+        new(target, models.Sum(m => m.Requests), models.Sum(m => m.InputTokens), models.Sum(m => m.CachedInputTokens),
+            models.Sum(m => m.OutputTokens), models.Sum(m => m.ElapsedMs),
+            0.1, 0.0, 0.1, models);
+
+    private static RouterAgentUsageModelItem ModelItem(string model, double? cloudValue = null, int requests = 1) =>
+        new(model, requests, 100, 10, 20, 50.0, cloudValue);
+
+    private void SeedWallets()
+    {
+        _client.SessionsResponse = new RouterSessionUsageListResponse("$", 0, []);
+        _client.WalletsResponse = new RouterWalletListResponse
+        {
+            Count = 2,
+            Wallets =
+            [
+                WalletItem("agent-a", "ok", WalletPolicy(global: 10.0, window: 2.5, days: 7), cloudSpend: 1.2346, remaining: 8.7654),
+                WalletItem("agent-b", "unlimited"),
+            ],
+        };
+        _client.AgentsResponse = new RouterAgentUsageListResponse("$", 1, [UsageItem("agent-a", 1.23)]);
+    }
+
+    [Fact]
+    public async Task WalletRows_PopulateInWireOrder_WithLimitRemainingSpend_AndUsageJoin()
+    {
+        SeedWallets();
+        await _viewModel.RefreshAsync();
+
+        Assert.True(_viewModel.HasWalletRows);
+        Assert.Null(_viewModel.WalletSectionError);
+        Assert.Equal(["agent-a", "agent-b"], _viewModel.WalletRows.Select(r => r.AgentId));
+
+        var a = _viewModel.WalletRows[0];
+        Assert.Equal("ok", a.Status);
+        Assert.Equal("global $10.00 · window $2.50/7d", a.FormattedLimit);
+        Assert.Equal("$8.77", a.FormattedRemaining);
+        Assert.Equal("$ 1.23", a.FormattedSpend); // the period usage join (response currency)
+
+        // The usage-missing row (durable/policy-only agent) renders "-"; the unlimited agent
+        // is INCLUDED (decision D4) with the "Unlimited" texts.
+        var b = _viewModel.WalletRows[1];
+        Assert.Equal("Unlimited", b.FormattedLimit);
+        Assert.Equal("Unlimited", b.FormattedRemaining);
+        Assert.Equal("-", b.FormattedSpend);
+    }
+
+    [Fact]
+    public async Task WalletPeriod_MapsToDays_AndChangingItRefetchesImmediately()
+    {
+        SeedWallets();
+        await _viewModel.RefreshAsync();
+
+        // The default period (Last 7 days) maps to days=7.
+        Assert.Equal([7], _client.AgentsCalls);
+
+        _viewModel.SelectedWalletPeriod = _viewModel.WalletPeriodOptions.First(o => o.Period == AgentWalletPeriod.Today);
+        await WaitWalletSectionSettledAsync(() => _client.AgentsCalls.Count == 2, "the period-change refetch");
+
+        _viewModel.SelectedWalletPeriod = _viewModel.WalletPeriodOptions.First(o => o.Period == AgentWalletPeriod.Last30Days);
+        await WaitWalletSectionSettledAsync(() => _client.AgentsCalls.Count == 3, "the 30d refetch");
+
+        _viewModel.SelectedWalletPeriod = _viewModel.WalletPeriodOptions.First(o => o.Period == AgentWalletPeriod.All);
+        await WaitWalletSectionSettledAsync(() => _client.AgentsCalls.Count == 4, "the All refetch");
+
+        Assert.Equal([7, 1, 30, null], _client.AgentsCalls);
+    }
+
+    [Fact]
+    public async Task WalletDrillDown_PopulatesPerModelRows_ForSelectionAndPeriod()
+    {
+        SeedWallets();
+        _client.AgentDetails["agent-a"] = AgentDetail("agent-a",
+            TargetItem("Cloud", ModelItem("gpt-oss:120b", 0.05), ModelItem("kimi-k2", 0.07, requests: 3)),
+            TargetItem("Local", ModelItem("qwen3:8b", 0.01)));
+
+        await _viewModel.RefreshAsync();
+        _viewModel.SelectedWalletRow = _viewModel.WalletRows[0];
+
+        await WaitWalletSectionSettledAsync(
+            () => _viewModel.SelectedWalletModelRows.Count == 3, "the drill-down to populate 3 model rows");
+
+        Assert.Equal([("agent-a", (int?)7)], _client.AgentDetailCalls);
+        Assert.Null(_viewModel.WalletDetailError);
+        Assert.Null(_viewModel.WalletDetailNote);
+        Assert.Equal(["Cloud", "Cloud", "Local"], _viewModel.SelectedWalletModelRows.Select(r => r.Target));
+        Assert.Equal("gpt-oss:120b", _viewModel.SelectedWalletModelRows[0].Model);
+        Assert.Equal("$ 0.05", _viewModel.SelectedWalletModelRows[0].FormattedSpend);
+        Assert.Equal(3, _viewModel.SelectedWalletModelRows[1].Requests);
+    }
+
+    [Fact]
+    public async Task WalletDrillDown_404_ShowsNoUsageNote_PolicyOnlyAgent()
+    {
+        SeedWallets();
+        // agent-a has NO detail entry → the fake 404s like the server (statistics-unknown).
+        await _viewModel.RefreshAsync();
+        _viewModel.SelectedWalletRow = _viewModel.WalletRows[0];
+
+        await WaitWalletSectionSettledAsync(
+            () => _viewModel.WalletDetailNote is not null, "the no-usage note to surface");
+
+        Assert.Equal("No usage recorded for this agent.", _viewModel.WalletDetailNote);
+        Assert.Null(_viewModel.WalletDetailError);
+        Assert.Empty(_viewModel.SelectedWalletModelRows);
+    }
+
+    [Fact]
+    public async Task WalletsApi404_SetsInlineError_ClearsRows_KeepsSessions_AndNoBaseBanner()
+    {
+        SeedWallets();
+        _client.SessionsResponse = new RouterSessionUsageListResponse("$", 1,
+            [Item("s1", 1, 10, 0, 5, 10.0, 1.0, 0.1, 0.9, 0.5, 0.6)]);
+        await _viewModel.RefreshAsync();
+        Assert.True(_viewModel.HasWalletRows);
+
+        // The router is older than #200 → the wallet list 404s.
+        _client.WalletsException = new OllamaRouterApiException(HttpStatusCode.NotFound, "not found");
+        await _viewModel.RefreshAsync();
+
+        Assert.Equal("Wallet API unavailable on the connected router.", _viewModel.WalletSectionError);
+        Assert.Empty(_viewModel.WalletRows);
+        Assert.False(_viewModel.HasWalletRows);
+        // The session list keeps its data and the base-class banner is NOT raised.
+        Assert.True(_viewModel.HasSessions);
+        Assert.False(_viewModel.IsErrorVisible);
+    }
+
+    [Fact]
+    public async Task WalletsApiOtherFailure_SetsInlineError_KeepsLastGoodRows()
+    {
+        SeedWallets();
+        await _viewModel.RefreshAsync();
+        Assert.Equal(2, _viewModel.WalletRows.Count);
+
+        _client.WalletsException = new OllamaRouterApiException(HttpStatusCode.InternalServerError, "boom");
+        await _viewModel.RefreshAsync();
+
+        Assert.Contains("Wallet section unavailable", _viewModel.WalletSectionError);
+        Assert.Equal(2, _viewModel.WalletRows.Count); // last-good rows preserved (decision D8)
+        Assert.False(_viewModel.IsErrorVisible);
+    }
+
+    private static async Task WaitWalletSectionSettledAsync(Func<bool> settled, string what)
+    {
+        for (var i = 0; i < 20_000 && !settled(); i++)
+        {
+            await Task.Yield();
+        }
+
+        Assert.True(settled(), $"timed out waiting for {what}");
     }
 
     /// <inheritdoc />

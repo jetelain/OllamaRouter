@@ -60,6 +60,12 @@
   .cost-title { font-size: 0.82rem; color: #aaa; }
   .cost-value { font-size: 1.4rem; font-weight: 700; color: #fff; line-height: 1.2; margin: 0.2rem 0; }
   .cost-desc { font-size: 0.75rem; color: #888; }
+  /* Task #204: the Agent Wallets section (hidden unless the payload carries wallet rows) —
+     the status colors match the page's existing vocabulary (savings green / probing amber /
+     fail red). */
+  .wallet-ok { color: #34e0a1; font-weight: 600; }
+  .wallet-warn { color: #ffb300; font-weight: 600; }
+  .wallet-blocked { color: #ff6b6b; font-weight: 700; }
 </style>
 </head>
 <body>
@@ -112,6 +118,16 @@
     </div>
   </div>
 </div>
+
+<!-- Task #204: the Virtual Wallet summary (hidden by default; the refresh loop shows/fills it
+     only when the payload carries a non-empty wallets array — zero layout impact otherwise). -->
+<h2 id="walletsHeading" style="display:none">Agent Wallets</h2>
+<table id="walletsTable" style="display:none">
+  <thead>
+    <tr><th>Agent</th><th>Status</th><th>Enforcement</th><th>Limits</th><th>Cloud spend</th><th>Remaining</th></tr>
+  </thead>
+  <tbody id="walletRows"></tbody>
+</table>
 
 <h2>In progress</h2>
 <table>
@@ -516,6 +532,52 @@ function renderFleet(fleet) {
   }
 }
 
+// Task #204: the Agent Wallets section — shown ONLY when the payload carries a non-empty
+// wallets array (agents with an effective wallet policy); status cell reuses the page's
+// color vocabulary (ok green / warn amber / blocked red); USD figures use the fixed '$'
+// domain (formatCost without a currency argument).
+function renderWallets(wallets) {
+  const heading = document.getElementById('walletsHeading');
+  const table = document.getElementById('walletsTable');
+  const tbody = document.getElementById('walletRows');
+
+  if (!Array.isArray(wallets) || wallets.length === 0) {
+    heading.style.display = 'none';
+    table.style.display = 'none';
+    clear(tbody);
+    return;
+  }
+
+  heading.style.display = '';
+  table.style.display = '';
+  clear(tbody);
+
+  for (const w of wallets) {
+    const statusCell = document.createElement('td');
+    const statusSpan = document.createElement('span');
+    statusSpan.className = 'wallet-' + w.status;
+    statusSpan.textContent = w.status.toUpperCase();
+    statusCell.appendChild(statusSpan);
+
+    const limits = [];
+    if (w.globalLimitUsd != null) {
+      limits.push('global ' + formatCost(w.globalLimitUsd));
+    }
+    if (w.windowLimitUsd != null) {
+      limits.push('window ' + formatCost(w.windowLimitUsd) + '/' + (w.windowDays != null ? w.windowDays : '-') + 'd');
+    }
+
+    addRow(tbody, [
+      td(w.agentId),
+      statusCell,
+      td(w.enforcement || '-'),
+      td(limits.length > 0 ? limits.join(' · ') : '-'),
+      td(formatCost(w.cloudSpendUsd), 'num'),
+      td(w.remainingUsd != null ? formatCost(w.remainingUsd) : '-', 'num')
+    ], w.status === 'blocked' ? 'fail' : (w.status === 'warn' ? 'pending' : null));
+  }
+}
+
 async function refresh() {
   try {
     const res = await fetch('/monitor/api');
@@ -527,6 +589,7 @@ async function refresh() {
     renderStatistics('statsRows', data.statistics.today, data.statistics.last7Days);
     renderUsageRatio(data.statistics.last7Days);
     renderCost(data.cost, data.cloudEnabled);
+    renderWallets(data.wallets);
 
     const inProgressRows = document.getElementById('inProgressRows');
     clear(inProgressRows);

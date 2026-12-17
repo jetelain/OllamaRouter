@@ -90,6 +90,19 @@ public static class TerminalMonitorRenderer
             AppendCostAndSavings(lines, state, enableAnsi);
         }
 
+        // Task #204: the compact Agent Wallets section — rendered ONLY when the wallets block
+        // is present AND the terminal height budget permits (dropped entirely on short
+        // terminals); its line count flows into the usedLines computation below, so the
+        // recent-requests row budget absorbs the section automatically.
+        if (height > 24 && state.Wallets is { Count: > 0 })
+        {
+            if (addSpacing)
+            {
+                lines.Add(string.Empty);
+            }
+            AppendAgentWallets(lines, state, enableAnsi);
+        }
+
         if (addSpacing)
         {
             lines.Add(string.Empty);
@@ -523,6 +536,76 @@ public static class TerminalMonitorRenderer
         {
             var chunk = string.Join("  •  ", perTarget.Skip(i).Take(3));
             lines.Add("   " + (enableAnsi ? Gray : "") + chunk + (enableAnsi ? Reset : ""));
+        }
+    }
+
+    // Task #204: ordering of the wallet rows — blocked first, then warn, then ok; within a
+    // status the remaining budget ascending (null = no caps → last), tie-break agent id
+    // ordinal (deterministic).
+    private static int WalletStatusRank(string status) => status switch
+    {
+        "blocked" => 0,
+        "warn" => 1,
+        _ => 2,
+    };
+
+    // Task #204: the compact "AGENT WALLETS" section — at most 6 rows (blocked → warn → ok,
+    // remaining-ascending): indented agent id + colored ● STATUS badge (blocked red, warn
+    // yellow, ok gray; ANSI only when enabled) + remaining budget + the dominant cap hint.
+    // The caller gates on the height budget; the block itself is double-gated here.
+    private static void AppendAgentWallets(List<string> lines, MonitorStateResponse state, bool enableAnsi)
+    {
+        if (state.Wallets is not { Count: > 0 })
+        {
+            return;
+        }
+
+        var header = new StringBuilder();
+        header.Append(" ");
+        if (enableAnsi) header.Append(Bold);
+        header.Append("AGENT WALLETS");
+        if (enableAnsi) header.Append(Reset);
+        lines.Add(header.ToString());
+
+        var ordered = state.Wallets
+            .OrderBy(wallet => WalletStatusRank(wallet.Status))
+            .ThenBy(wallet => wallet.RemainingUsd ?? double.PositiveInfinity)
+            .ThenBy(wallet => wallet.AgentId, StringComparer.Ordinal)
+            .Take(6);
+
+        foreach (var wallet in ordered)
+        {
+            var sb = new StringBuilder();
+            sb.Append("   ");
+            sb.Append(PadRightDisplay(Truncate(wallet.AgentId, 20), 20));
+
+            var (badge, color) = wallet.Status switch
+            {
+                "blocked" => ("● BLOCKED", BrightRed),
+                "warn" => ("● WARN", BrightYellow),
+                _ => ("● OK", Gray),
+            };
+            if (enableAnsi) sb.Append(color);
+            sb.Append(PadRightDisplay(badge, 10));
+            if (enableAnsi) sb.Append(Reset);
+            sb.Append(' ');
+
+            sb.Append(wallet.RemainingUsd is { } remaining
+                ? FormatCost(remaining, "$") + " left"
+                : "no cap");
+
+            // The dominant cap hint: the global cap when configured, else the window cap.
+            if (wallet.GlobalLimitUsd is { } globalLimit)
+            {
+                sb.Append(" (cap " + FormatCost(globalLimit, "$") + ")");
+            }
+            else if (wallet.WindowLimitUsd is { } windowLimit)
+            {
+                var days = wallet.WindowDays?.ToString(CultureInfo.InvariantCulture) ?? "-";
+                sb.Append(" (cap " + FormatCost(windowLimit, "$") + "/" + days + "d)");
+            }
+
+            lines.Add(sb.ToString());
         }
     }
 

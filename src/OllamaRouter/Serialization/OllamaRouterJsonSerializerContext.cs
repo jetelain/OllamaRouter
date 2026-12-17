@@ -42,6 +42,7 @@ namespace OllamaRouter.Serialization;
 [JsonSerializable(typeof(MonitorStateResponse))]
 [JsonSerializable(typeof(MonitorFleetTargetItem))]
 [JsonSerializable(typeof(MonitorCostStatus))]
+[JsonSerializable(typeof(MonitorAgentWalletRow))]
 [JsonSerializable(typeof(TargetsUpdateRequest))]
 [JsonSerializable(typeof(TargetsUpdateResponse))]
 [JsonSerializable(typeof(ReclaimVramResponse))]

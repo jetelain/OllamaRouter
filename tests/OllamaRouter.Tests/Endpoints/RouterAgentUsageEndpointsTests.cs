@@ -272,11 +272,13 @@ public class RouterAgentUsageEndpointsTests
             var perTarget = node["perTarget"]!.AsArray();
             Assert.Equal(["Desktop", "Server", "Cloud", "Local", "Removed"], perTarget.Select(t => t!["target"]!.ToString()).ToArray());
 
-            // Nested models[] (decision D3): raw counters only on the model rows.
+            // Nested models[] (decision D3): the model rows carry their OWN rounded cloudValue
+            // (task #204, additive — global rates: (8·$0.20 + 2·$0.05 + 5·$0.80)/1M ≈ $0.0000057
+            // → 4-dec round 0.0); actualCloudCost/cost stay per-target/top-level only.
             var desktop = perTarget[0]!.AsObject();
             var desktopModels = desktop["models"]!.AsArray();
             Assert.Equal(["m-2"], desktopModels.Select(m => m!["model"]!.ToString()).ToArray());
-            Assert.Null(desktopModels[0]!["cloudValue"]); // cost lives on the per-target row only
+            Assert.Equal(0.0, desktopModels[0]!["cloudValue"]!.GetValue<double>());
             Assert.Null(desktop["actualCloudCost"]);       // and is top-level only
             Assert.Null(desktop["cost"]);
 
@@ -482,6 +484,168 @@ public class RouterAgentUsageEndpointsTests
 
     // Builds one persisted day bucket (single agent, one target, one model) in the store's
     // persistence shape — the same source-generated context the store deserializes with.
+    // ------------------------------------------------------------------
+    //  ?days=N windowed costs (task #204)
+    // ------------------------------------------------------------------
+
+    // Seeds a file-backed store with three Cloud entries of the SAME agent: today
+    // ($0.18 = 500k·$0.20/M + 100k·$0.80/M), yesterday ($0.09) and 20 days ago ($0.04).
+    private static async Task<(Harness Harness, string TempDir)> CreateWindowedHarnessAsync()
+    {
+        var temp = Directory.CreateTempSubdirectory("agent-usage-window-")!;
+        var stateFile = Path.Combine(temp.FullName, "agent-statistics.json");
+        var today = DateTime.Now.Date;
+        var seed = new List<AgentStatisticsDate>
+        {
+            AgentDay(today.AddDays(-20), "win-agent", RoutingTarget.Cloud, "m-in", requests: 1, input: 100_000, output: 25_000, elapsed: 10),
+            AgentDay(today.AddDays(-1), "win-agent", RoutingTarget.Cloud, "m-in", requests: 1, input: 250_000, output: 50_000, elapsed: 20),
+        };
+        File.WriteAllText(stateFile, JsonSerializer.Serialize(seed, OllamaRouterJsonSerializerContext.Default.ListAgentStatisticsDate));
+
+        var harness = await CreateAppAsync(OptionsWithPricing(), stateFile);
+        harness.Store.Add(Entry("win-agent", RoutingTarget.Cloud, actualPrompt: 500_000, actualResponse: 100_000, elapsedMs: 30, model: "m-in"));
+        return (harness, temp.FullName);
+    }
+
+    [Fact]
+    public async Task List_WithDays_ComputesCostsOverInclusiveTrailingWindow_CounterBlocksUnchanged()
+    {
+        var (harness, tempDir) = await CreateWindowedHarnessAsync();
+        try
+        {
+            // days=7 → today + yesterday windows ($0.18 + $0.09); the 20-days-ago day is out.
+            using var week = await harness.Client.GetAsync("/api/router/monitor/agents?days=7");
+            Assert.Equal(HttpStatusCode.OK, week.StatusCode);
+            var weekNode = JsonNode.Parse(await week.Content.ReadAsStringAsync())!;
+            var row = weekNode["agents"]!.AsArray()[0]!.AsObject();
+            Assert.Equal(0.27, row["cloudValue"]!.GetValue<double>(), 4);
+            Assert.Equal(0.27, row["actualCloudCost"]!.GetValue<double>(), 4);
+            Assert.Equal(0.27, row["cost"]!.GetValue<double>(), 4);
+
+            // days=1 → today only ($0.18).
+            using var todayOnly = await harness.Client.GetAsync("/api/router/monitor/agents?days=1");
+            var todayNode = JsonNode.Parse(await todayOnly.Content.ReadAsStringAsync())!;
+            var todayRow = todayNode["agents"]!.AsArray()[0]!.AsObject();
+            Assert.Equal(0.18, todayRow["cloudValue"]!.GetValue<double>(), 4);
+
+            // days=30 → all three days ($0.18 + $0.09 + $0.04).
+            using var month = await harness.Client.GetAsync("/api/router/monitor/agents?days=30");
+            var monthNode = JsonNode.Parse(await month.Content.ReadAsStringAsync())!;
+            var monthRow = monthNode["agents"]!.AsArray()[0]!.AsObject();
+            Assert.Equal(0.31, monthRow["cloudValue"]!.GetValue<double>(), 4);
+
+            // The RAW counter blocks are UNCHANGED by the window (lifetime totals, fixed
+            // today / last7Days windows — decision D1 of #179).
+            foreach (var node in new[] { weekNode, todayNode, monthNode })
+            {
+                var agent = node["agents"]!.AsArray()[0]!.AsObject();
+                Assert.Equal(3, agent["total"]!["requests"]!.GetValue<int>());
+                Assert.Equal(1, agent["today"]!["requests"]!.GetValue<int>());
+            }
+
+            // Absent days = LIFETIME figures ($0.31 here — all stored days).
+            using var lifetime = await harness.Client.GetAsync("/api/router/monitor/agents");
+            var lifetimeNode = JsonNode.Parse(await lifetime.Content.ReadAsStringAsync())!;
+            Assert.Equal(0.31, lifetimeNode["agents"]!.AsArray()[0]!["cloudValue"]!.GetValue<double>(), 4);
+        }
+        finally
+        {
+            Directory.Delete(tempDir, recursive: true);
+        }
+    }
+
+    [Theory]
+    [InlineData("0")]
+    [InlineData("-3")]
+    [InlineData("abc")]
+    public async Task DaysValidation_InvalidValues_Return400OllamaErrorResponse(string days)
+    {
+        await using var harness = await CreateAppAsync(OptionsWithPricing());
+
+        using var list = await harness.Client.GetAsync($"/api/router/monitor/agents?days={days}");
+        Assert.Equal(HttpStatusCode.BadRequest, list.StatusCode);
+        var listNode = JsonNode.Parse(await list.Content.ReadAsStringAsync())!;
+        Assert.Equal("days must be a positive integer (>= 1)", listNode["error"]!.ToString());
+
+        using var detail = await harness.Client.GetAsync($"/api/router/monitor/agents/unknown-agent?days={days}");
+        Assert.Equal(HttpStatusCode.BadRequest, detail.StatusCode);
+        var detailNode = JsonNode.Parse(await detail.Content.ReadAsStringAsync())!;
+        Assert.Equal("days must be a positive integer (>= 1)", detailNode["error"]!.ToString());
+    }
+
+    [Fact]
+    public async Task Detail_WithDays_WindowsTopLevelAndPerTargetCosts_PerDayAndTopCountersUnchanged()
+    {
+        var (harness, tempDir) = await CreateWindowedHarnessAsync();
+        try
+        {
+            // One Desktop (local) entry today: global-rate baseline 500k·$0.20/M = $0.10.
+            harness.Store.Add(Entry("win-agent", (RoutingTarget)"Desktop", actualPrompt: 500_000, actualResponse: 0, elapsedMs: 100, model: "m-big"));
+
+            using var response = await harness.Client.GetAsync("/api/router/monitor/agents/win-agent?days=7");
+            Assert.Equal(HttpStatusCode.OK, response.StatusCode);
+            var node = JsonNode.Parse(await response.Content.ReadAsStringAsync())!;
+
+            // Top-level COST fields are windowed: cloudValue = $0.18 + $0.09 + $0.10;
+            // actualCloudCost = the PAID-CLOUD rows only ($0.18 + $0.09).
+            Assert.Equal(0.37, node["cloudValue"]!.GetValue<double>(), 4);
+            Assert.Equal(0.27, node["actualCloudCost"]!.GetValue<double>(), 4);
+
+            // Top-level RAW counters stay LIFETIME (4 requests: 3 Cloud + 1 Desktop;
+            // 1,350,000 input = 500k + 250k + 100k + 500k).
+            Assert.Equal(4, node["requests"]!.GetValue<int>());
+            Assert.Equal(1_350_000, node["inputTokens"]!.GetValue<int>());
+
+            // perDay remains ALL stored days (unchanged by the window).
+            Assert.Equal(3, node["perDay"]!.AsArray().Count);
+
+            // perTarget rows are WINDOWED + fleet order re-applied (Desktop configured first,
+            // Cloud after; the 20-days-ago day is outside the window).
+            var perTarget = node["perTarget"]!.AsArray();
+            Assert.Equal(["Desktop", "Cloud"], perTarget.Select(t => t!["target"]!.ToString()).ToArray());
+            Assert.Equal(1, perTarget[0]!["requests"]!.GetValue<int>());
+            Assert.Equal(2, perTarget[1]!["requests"]!.GetValue<int>());
+            Assert.Equal(0.10, perTarget[0]!["cloudValue"]!.GetValue<double>(), 4);
+            Assert.Equal(0.27, perTarget[1]!["cloudValue"]!.GetValue<double>(), 4);
+        }
+        finally
+        {
+            Directory.Delete(tempDir, recursive: true);
+        }
+    }
+
+    [Fact]
+    public async Task Detail_ModelRows_CarryRoundedCloudValue_InBothModes()
+    {
+        await using var harness = await CreateAppAsync(OptionsWithPricing());
+        // Desktop (global-rate baseline): 500k input → $0.10 on the model row.
+        harness.Store.Add(Entry("model-price-agent", (RoutingTarget)"Desktop", actualPrompt: 500_000, actualResponse: 0, elapsedMs: 10, model: "m-big"));
+
+        using var lifetime = await harness.Client.GetAsync("/api/router/monitor/agents/model-price-agent");
+        var lifetimeNode = JsonNode.Parse(await lifetime.Content.ReadAsStringAsync())!;
+        var lifetimeModels = lifetimeNode["perTarget"]!.AsArray()[0]!["models"]!.AsArray();
+        Assert.Equal("m-big", lifetimeModels[0]!["model"]!.ToString());
+        Assert.Equal(0.10, lifetimeModels[0]!["cloudValue"]!.GetValue<double>(), 4);
+
+        using var windowed = await harness.Client.GetAsync("/api/router/monitor/agents/model-price-agent?days=1");
+        var windowedNode = JsonNode.Parse(await windowed.Content.ReadAsStringAsync())!;
+        var windowedModels = windowedNode["perTarget"]!.AsArray()[0]!["models"]!.AsArray();
+        Assert.Equal(0.10, windowedModels[0]!["cloudValue"]!.GetValue<double>(), 4);
+    }
+
+    [Fact]
+    public async Task Detail_NoPricingSource_ModelRowsOmitCloudValue()
+    {
+        await using var harness = await CreateAppAsync(new OllamaRouterOptions()); // no pricing
+        harness.Store.Add(Entry("no-price-agent", (RoutingTarget)"Desktop", actualPrompt: 500_000, actualResponse: 0, elapsedMs: 10, model: "m-big"));
+
+        using var response = await harness.Client.GetAsync("/api/router/monitor/agents/no-price-agent?days=7");
+        var node = JsonNode.Parse(await response.Content.ReadAsStringAsync())!;
+        var models = node["perTarget"]!.AsArray()[0]!["models"]!.AsArray();
+        Assert.False(models[0]!.AsObject().ContainsKey("cloudValue"));
+        Assert.Null(node["cloudValue"]);
+    }
+
     private static AgentStatisticsDate AgentDay(DateTime date, string agent, RoutingTarget target, string model, int requests, int input, int output, long elapsed)
     {
         var counters = new AgentStatisticsCounters

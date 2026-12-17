@@ -225,7 +225,9 @@ public sealed class AgentSessionsViewLayoutTests
     public void SessionsListBox_ZeroesListBoxItemPaddingViaScopedStyle()
     {
         var view = LoadView();
-        var listBox = AllControls(view).OfType<ListBox>().Single();
+        // Task #204: the wallet card adds a SECOND ListBox (WalletRows) — the sessions list
+        // is the one bound to Sessions.
+        var listBox = AllControls(view).OfType<ListBox>().Single(IsItemsBoundTo<ListBox>("Sessions"));
 
         var style = listBox.Styles.OfType<Style>().Single(s =>
             s.Selector?.ToString() == "ListBox > ListBoxItem");
@@ -406,8 +408,8 @@ public sealed class AgentSessionsViewLayoutTests
             g.Children.OfType<TextBlock>().Any(tb => tb.Text == "SAVINGS"));
         var targetHeader = HeaderGrid(all, "TARGET");
 
-        var listBox = all.OfType<ListBox>().Single();
-        var targetItemsControl = all.OfType<ItemsControl>().Single(ic => ic is not ListBox);
+        var listBox = all.OfType<ListBox>().Single(IsItemsBoundTo<ListBox>("Sessions"));
+        var targetItemsControl = all.OfType<ItemsControl>().Single(ic => ItemsBindingPath(ic) == "SelectedTargetRows");
 
         var mainRow = BuildItemGrid(listBox);
         var targetRow = BuildItemGrid(targetItemsControl);
@@ -422,8 +424,50 @@ public sealed class AgentSessionsViewLayoutTests
         return (view, mainHeader, mainRow, detailHeader, detailRow, targetHeader, targetRow);
     }
 
+    // ── Task #204: the "Agent Wallets & Spending" card ──
+
+    [Fact]
+    public void WalletCard_Exists_WithPeriodSelector_WalletTableAndDrillDown()
+    {
+        var all = AllControls(LoadView()).ToList();
+
+        // The period selector (Today / 7d / 30d / All) drives the spend window.
+        var periodCombo = all.OfType<ComboBox>().Single(c =>
+            BindingPath(c, ItemsControl.ItemsSourceProperty) == "WalletPeriodOptions");
+        Assert.Equal("SelectedWalletPeriod", BindingPath(periodCombo, ComboBox.SelectedItemProperty));
+
+        // The wallet list (ALL wallet rows incl. Unlimited — decision D4) + its drill-down.
+        Assert.NotNull(all.OfType<ListBox>().SingleOrDefault(IsItemsBoundTo<ListBox>("WalletRows")));
+        Assert.NotNull(all.OfType<ItemsControl>().SingleOrDefault(ic => ItemsBindingPath(ic) == "SelectedWalletModelRows"));
+
+        // The card title.
+        Assert.Contains(all.OfType<TextBlock>(), tb => tb.Text == "Agent Wallets & Spending");
+    }
+
+    [Fact]
+    public void WalletTable_HeaderAndRowGrids_HaveIdenticalWidths_AndFitTheMinWindowBudget()
+    {
+        var all = AllControls(LoadView()).ToList();
+
+        var header = HeaderGrid(all, "WALLET LIMIT");
+        var row = BuildItemGrid(all.OfType<ListBox>().Single(IsItemsBoundTo<ListBox>("WalletRows")));
+
+        AssertSameColumnWidths("wallet table", header, row);
+        Assert.True(TotalRenderedWidth(header) <= MinWindowTableBudget,
+            $"the wallet table renders {TotalRenderedWidth(header)}px of fixed width — over the {MinWindowTableBudget}px minimum-window budget");
+    }
+
     private static Grid HeaderGrid(IReadOnlyList<Control> all, string marker) =>
         all.OfType<Grid>().Single(g => g.Children.OfType<TextBlock>().Any(tb => tb.Text == marker));
+
+    // Task #204: the ItemsSource binding path of an ItemsControl ("Sessions" / "WalletRows" /
+    // "SelectedTargetRows" / "SelectedWalletModelRows") — the disambiguator now that the tab
+    // carries the wallet card's extra lists.
+    private static string? ItemsBindingPath(ItemsControl itemsControl) =>
+        BindingPath(itemsControl, ItemsControl.ItemsSourceProperty);
+
+    private static Func<T, bool> IsItemsBoundTo<T>(string path) where T : ItemsControl =>
+        itemsControl => ItemsBindingPath(itemsControl) == path;
 
     private static Grid BuildItemGrid(ItemsControl itemsControl)
     {
