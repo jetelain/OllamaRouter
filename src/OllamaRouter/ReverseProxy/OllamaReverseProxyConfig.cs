@@ -104,6 +104,34 @@ public static class OllamaReverseProxyConfig
     /// </summary>
     public const string ContextWarningHeader = "X-OllamaRouter-Context-Warning";
 
+    /// <summary>
+    /// Telemetry response header (task #199): the agent's governing remaining paid-cloud
+    /// budget in USD, invariant-culture <c>F4</c>-formatted (e.g. <c>12.3456</c>), or the
+    /// literal <c>unlimited</c> when the agent's wallet policy configures NO caps at all
+    /// (maintainer-confirmed 2026-12-16 — the wallet family's
+    /// <c>ok|warn|blocked|unlimited</c> vocabulary of tasks #200/#204). Emitted ONLY for
+    /// governed agents (an explicit <c>Wallets:Agents</c> policy or the <c>"*"</c>
+    /// wildcard); unlimited agents emit no wallet headers at all.
+    /// </summary>
+    public const string WalletRemainingHeader = "X-OllamaRouter-Wallet-Remaining";
+
+    /// <summary>
+    /// Telemetry response header (task #199): the agent's wallet evaluation status —
+    /// lowercase <c>ok</c> / <c>warn</c> / <c>blocked</c> (never <c>unlimited</c> —
+    /// unlimited agents emit nothing). Emitted ONLY for governed agents, both on dispatched
+    /// requests (via the pre-dispatch telemetry block + the OnStarting re-assert) and on the
+    /// wallet <c>429</c> short-circuits (which carry ONLY this header pair).
+    /// </summary>
+    public const string WalletStatusHeader = "X-OllamaRouter-Wallet-Status";
+
+    /// <summary>
+    /// Telemetry response header (task #199): emitted ONLY under <c>Warn</c> enforcement
+    /// when the request's estimated cloud cost exceeds the agent's remaining budget (cost
+    /// visibility only — the request still dispatches normally). The blocking (<c>429</c>)
+    /// paths carry the status header instead, never this warning.
+    /// </summary>
+    public const string WalletWarningHeader = "X-OllamaRouter-Wallet-Warning";
+
     public const string LocalTarget = "Local";
     public const string RemoteTarget = "Remote";
 

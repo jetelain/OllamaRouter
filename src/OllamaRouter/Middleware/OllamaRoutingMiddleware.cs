@@ -1,6 +1,7 @@
 using System.Collections.Concurrent;
 using System.ClientModel;
 using System.Diagnostics;
+using System.Globalization;
 using System.IO;
 using System.IO.Pipelines;
 using System.Net;
@@ -12,6 +13,7 @@ using System.Text.Json;
 using Microsoft.Extensions.AI;
 using Microsoft.Extensions.Options;
 using OllamaRouter.Converters;
+using OllamaRouter.Endpoints;
 using OllamaRouter.Options;
 using OllamaRouter.Parsing;
 using OllamaRouter.ReverseProxy;
@@ -23,6 +25,7 @@ using OllamaRouter.Services.ContextSizing;
 using OllamaRouter.Services.Monitoring;
 using OllamaRouter.Services.Recommendations;
 using OllamaRouter.Services.Routing;
+using OllamaRouter.Services.Wallets;
 using OllamaRouter.Transforms;
 using OllamaSharp.Models.Exceptions;
 using Yarp.ReverseProxy.Forwarder;
@@ -59,7 +62,8 @@ public sealed class OllamaRoutingMiddleware(
     ISessionUsageStore? sessionUsage = null,
     ILocalClientIdentityResolver? localClientIdentity = null,
     IRecommendationStore? recommendations = null,
-    IAgentStatisticsService? agentStatistics = null)
+    IAgentStatisticsService? agentStatistics = null,
+    IAgentWalletService? agentWallet = null)
     {
     // During the first 10 s after the liveness prober started, an unresolved (Unknown)
     // target is treated as routable rather than offline, so a request arriving before the
@@ -190,6 +194,20 @@ public sealed class OllamaRoutingMiddleware(
     /// activation resolves it, and manual test constructions that omit it get null.
     /// </summary>
     private readonly IRecommendationStore? _recommendations = recommendations;
+
+    /// <summary>
+    /// The per-agent Virtual Wallet budget gate (task #199): evaluates the caller's cloud
+    /// budget before routing (BlockCloud excludes Cloud from the decision / all-offline
+    /// handoff / dispatch-loop scope for a graceful Local/Remote fallback; both blocking
+    /// levels 429 honored Cloud pins, Cloud decision winners and the wallet dead-ends),
+    /// reserves the in-flight estimate for paid-cloud dispatches and emits the
+    /// X-OllamaRouter-Wallet-* telemetry headers for governed agents. NULLABLE FOR UNIT-TEST
+    /// COMPATIBILITY: when null the ENTIRE wallet gate is a total no-op (the byte-identical
+    /// legacy pipeline). Registered as a singleton in production (task #197); the
+    /// UseMiddleware DI activation resolves it, and manual test constructions that omit it
+    /// get null.
+    /// </summary>
+    private readonly IAgentWalletService? _agentWallet = agentWallet;
 
     // One-shot guard for the converter-degradation warning (the middleware is a singleton;
     // test hosts create fresh instances so each warns exactly once).
@@ -718,6 +736,105 @@ public sealed class OllamaRoutingMiddleware(
         return new RoutingDecisionResult(decidedTarget);
     }
 
+    // ---- Per-agent Virtual Wallet gate helpers (task #199) --------------------------------
+
+    // The location set excluding TargetLocation.Cloud (the BlockCloud decision scope and the
+    // unified scope-intersection baseline).
+    private static HashSet<TargetLocation> NonCloudLocations() =>
+        Enum.GetValues<TargetLocation>().Where(l => l != TargetLocation.Cloud).ToHashSet();
+
+    // Scope minus Cloud: a null scope (no pin) becomes the explicit non-Cloud set; an
+    // already-Cloud-free scope passes through untouched (idempotent — the BlockCloud pin-branch
+    // intersection and the unified post-decision intersect may both run for one request).
+    private static IReadOnlySet<TargetLocation> WithoutCloud(IReadOnlySet<TargetLocation>? scope) =>
+        scope is null
+            ? NonCloudLocations()
+            : scope.Contains(TargetLocation.Cloud)
+                ? scope.Where(l => l != TargetLocation.Cloud).ToHashSet()
+                : scope;
+
+    // Wallet-aware decision wrapper (task #199, D5): the five unscoped completion-decision
+    // call sites route through the SCOPED overload when BlockCloud stripped Cloud (the
+    // decision then qualifies Local/Remote candidates only — graceful degradation); when the
+    // wallet gate did not fire (null exclusion) the call is byte-identical to the plain
+    // unscoped DecideDetailedWithSessionAsync.
+    private Task<RoutingDecisionResult> DecideDetailedWithWalletAsync(
+        int tokenCount, string modelName, int? clientNumCtx, string? sessionId,
+        IReadOnlySet<TargetLocation>? walletCloudExclusion, HttpContext context) =>
+        walletCloudExclusion is null
+            ? DecideDetailedWithSessionAsync(tokenCount, modelName, clientNumCtx, sessionId, context)
+            : DecideDetailedWithSessionScopedAsync(tokenCount, modelName, clientNumCtx, sessionId, walletCloudExclusion, context);
+
+    // The lowercase wire vocabulary of the wallet evaluation status (task #199 contract):
+    // ok | warn | blocked. "unlimited" NEVER appears — unlimited agents are gate-skipped
+    // (the evaluation is nulled) and emit no wallet headers at all.
+    private static string WalletStatusWire(WalletEvaluationStatus status) => status switch
+    {
+        WalletEvaluationStatus.Warn => "warn",
+        WalletEvaluationStatus.Blocked => "blocked",
+        _ => "ok",
+    };
+
+    // Formats the X-OllamaRouter-Wallet-Remaining wire value (task #199): invariant-culture
+    // F4 USD (e.g. "12.3456") when a governing remaining budget exists; the literal
+    // "unlimited" when the agent's policy configures NO caps (RemainingUsd == null —
+    // maintainer-confirmed 2026-12-16, option A; matches the wallet family's
+    // ok|warn|blocked|unlimited vocabulary of tasks #200/#204).
+    private static string FormatWalletRemaining(double? remainingUsd) =>
+        remainingUsd is { } remaining
+            ? remaining.ToString("F4", CultureInfo.InvariantCulture)
+            : "unlimited";
+
+    // The single 429 writer for every wallet blocked path (task #199, D9): the empty
+    // {cloud}-pin intersection, the three dead-end sites (decision throw / all-offline gate /
+    // dispatch-loop terminal exhaustion), the post-decision "Cloud selected" gate and the
+    // reservation race. Sets the wallet header pair (blocked + remaining — idempotent with
+    // the eager D6 telemetry, so EVERY 429 uniformly carries the pair and overwrites any
+    // earlier ok/warn status value), writes the structured
+    // {"error": "agent_budget_exceeded", "message": "...USD remaining..."} body and logs.
+    // Callers return immediately: no dispatch, and — for the pre-StartRequest short-circuits
+    // — no activity/statistics entry (the failures-are-never-billed semantics).
+    private async Task WriteWalletBudgetExceededAsync(HttpContext context, string? agentId)
+    {
+        // Defensive: every reachable call site ran the wallet gate (which requires the
+        // service), so _agentWallet is non-null here. A null service is a total no-op —
+        // expressed as a positive guard so the legacy pipeline stays byte-identical.
+        if (_agentWallet is not null)
+        {
+            var status = _agentWallet.GetStatus(agentId);
+            var remaining = FormatWalletRemaining(status.RemainingUsd);
+            var enforcement = status.Policy?.Enforcement ?? WalletEnforcement.Warn;
+
+            // Pinned wire contract (tests assert substrings, not the full sentence): the message
+            // starts with the governing remaining USD + the enforcement name, then appends ONLY
+            // the active-cap segments.
+            var message = $"Cloud budget exceeded: {remaining} USD remaining; enforcement {enforcement}.";
+            if (status.Policy is { } policy)
+            {
+                if (policy.GlobalLimitUsd is { } globalLimit)
+                {
+                    message += $", global limit {globalLimit.ToString("F4", CultureInfo.InvariantCulture)} USD";
+                }
+
+                if (policy.WindowLimitUsd is { } windowLimit)
+                {
+                    message += $", window limit {windowLimit.ToString("F4", CultureInfo.InvariantCulture)} USD over {policy.WindowDays?.ToString(CultureInfo.InvariantCulture) ?? "?"} days";
+                }
+            }
+
+            context.Response.Headers[OllamaReverseProxyConfig.WalletStatusHeader] = "blocked";
+            context.Response.Headers[OllamaReverseProxyConfig.WalletRemainingHeader] = remaining;
+            context.Response.StatusCode = StatusCodes.Status429TooManyRequests;
+            context.Response.ContentType = "application/json";
+            await context.Response.WriteAsync(JsonSerializer.Serialize(
+                new OllamaErrorResponse("agent_budget_exceeded", message),
+                OllamaRouterJsonSerializerContext.Default.OllamaErrorResponse));
+            logger.LogWarning(
+                "Agent {AgentId} blocked from cloud routing (budget exceeded): {Message}",
+                agentId ?? AgentIdentity.UnattributedKey, message);
+        }
+    }
+
     // Diagnostics payload for the all-offline 503: enumerates the ENABLED fleet targets
     // in fleet order with their raw (non-TTL) state lowercased and the last probe error.
     // <paramref name="cloudEnabled"/> is false on the pre-dispatch gate (Cloud was NOT
@@ -1084,6 +1201,32 @@ public sealed class OllamaRoutingMiddleware(
         // all respect it: a privacy scope never leaks to an out-of-scope relay.
         IReadOnlySet<TargetLocation>? allowedLocations = null;
 
+        // ---- Per-agent Virtual Wallet gate state (task #199, D3) ------------------------
+        // Declared BEFORE the routing try so the post-catch code, the dispatch call and the
+        // finally block all see them; the generic catch fallback path leaves them at defaults
+        // (the gate is a total no-op when the wallet service is null or the agent is
+        // unlimited — walletEvaluation stays null).
+        // The pre-flight evaluation result: null = no service / unlimited / gate skipped.
+        WalletEvaluation? walletEvaluation = null;
+        // Non-null ONLY for BlockCloud + Blocked: the non-Cloud location scope applied to
+        // the routing decision / all-offline handoff (graceful Local/Remote fallback).
+        IReadOnlySet<TargetLocation>? walletCloudExclusion = null;
+        // True for BlockCloud OR StrictBlock + Blocked (the dead-end 429 rule keys off
+        // "Cloud was stripped solely because of the wallet budget").
+        bool walletCloudStripped = false;
+        // The pre-flight estimated cost in USD (reused as the in-flight reservation amount).
+        double walletEstimatedCostUsd = 0;
+        // The in-flight reservation lease for paid-cloud dispatches (disposed in the finally
+        // block immediately after agentStatistics?.Add — see the #197 lease contract).
+        WalletReservationLease? walletLease = null;
+        // The wallet telemetry wire values (task #199, D7): computed once for the governed
+        // agent at the post-decision gate and re-asserted in the OnStarting closure so
+        // streamed NDJSON/SSE responses carry the stable values (null for unlimited /
+        // no-service agents — they emit nothing).
+        string? walletStatusWire = null;
+        string? walletRemainingWire = null;
+        string? walletWarningWire = null;
+
         try
         {
             var requestInfo = OllamaRequestParser.ParseCompletionRequest(body);
@@ -1134,6 +1277,66 @@ public sealed class OllamaRoutingMiddleware(
             // dynamic context sizing rewrite below.
             var clientNumCtx = DynamicContextPayloadTransformer.ExtractClientNumCtx(body);
 
+            // ---- Per-agent Virtual Wallet pre-flight (task #199, D4) ---------------------
+            // Evaluate the caller's cloud budget BEFORE routing so a blocking enforcement can
+            // strip Cloud from the decision scope (BlockCloud: graceful Local/Remote fallback)
+            // and the post-decision gate can 429 Cloud selections. UNLIMITED agents (no
+            // policy, no "*" wildcard) are observably skipped: the evaluation is nulled, so
+            // no gate, no scope change, no reservation and no X-OllamaRouter-Wallet-* headers
+            // apply. The estimate is target-agnostic (null targetName = the conservative
+            // CLOUD rate — the dispatch target is not decided yet): prompt tokens from the
+            // buffered body (~bodyChars / 4, the spec-pinned approximation; post role-
+            // translation, pre dynamic-context-sizing by design) and output tokens from the
+            // LIVE Wallets:EstimatedOutputTokens (#197 normalizer guarantees >= 1).
+            if (_agentWallet is not null)
+            {
+                walletEstimatedCostUsd = _agentWallet.EstimateLlmCallCost(
+                    null,
+                    modelName,
+                    Math.Max(0, body.Length / 4),
+                    options.CurrentValue.Wallets.EstimatedOutputTokens);
+
+                // rawAgentId: the X-OllamaRouter-Agent-Id header value, the process:<Name>
+                // local fallback, or null — the wallet service normalizes via
+                // AgentIdentity.KeyOf (null → "_unattributed"), aligning with the #179
+                // statistics keys.
+                var evaluation = _agentWallet.Evaluate(rawAgentId, walletEstimatedCostUsd);
+                walletEvaluation = evaluation.Unlimited ? null : evaluation;
+
+                if (walletEvaluation is { Status: WalletEvaluationStatus.Blocked })
+                {
+                    // Both blocking levels: Cloud is stripped SOLELY because of the wallet
+                    // budget (the dead-end 429 rule keys off this flag).
+                    walletCloudStripped = true;
+                    if (walletEvaluation.Enforcement == WalletEnforcement.BlockCloud)
+                    {
+                        // Graceful degradation: exclude Cloud from the decision scope so the
+                        // decision / all-offline handoff / dispatch loop serve Local/Remote
+                        // candidates instead. StrictBlock refuses instead: NO decision-scope
+                        // change here — its Cloud selections 429 at the post-decision gate.
+                        walletCloudExclusion = NonCloudLocations();
+                    }
+
+                    logger.LogWarning(
+                        "Agent {AgentId} cloud budget exceeded (estimate {Estimated:F4} USD, remaining {Remaining} USD, enforcement {Enforcement}); Cloud routing restricted for this request.",
+                        walletEvaluation.AgentId,
+                        walletEstimatedCostUsd,
+                        FormatWalletRemaining(walletEvaluation.RemainingUsd),
+                        walletEvaluation.Enforcement);
+                }
+                else if (walletEvaluation is { Status: WalletEvaluationStatus.Warn })
+                {
+                    // Warn is cost visibility only — traffic proceeds unchanged; the warning
+                    // header is emitted with the telemetry block at the post-decision gate.
+                    logger.LogWarning(
+                        "Agent {AgentId} cloud budget exceeded (estimate {Estimated:F4} USD, remaining {Remaining} USD, enforcement {Enforcement}); routing proceeds with a wallet warning.",
+                        walletEvaluation.AgentId,
+                        walletEstimatedCostUsd,
+                        FormatWalletRemaining(walletEvaluation.RemainingUsd),
+                        walletEvaluation.Enforcement);
+                }
+            }
+
             if (context.Request.Headers.TryGetValue(OllamaReverseProxyConfig.PublicTargetHeader, out var requestedTargetHeader) &&
                 TryParsePinnedTarget(requestedTargetHeader.ToString(), out var requestedPin))
             {
@@ -1180,7 +1383,7 @@ public sealed class OllamaRoutingMiddleware(
                                 // (mirrors every other dynamic path) so a healthy target whose
                                 // 15 s Online TTL merely lapsed is not disqualified as offline.
                                 await RefreshFleetLivenessAsync(context.RequestAborted);
-                                detailedDecision = await DecideDetailedWithSessionAsync(tokenCount, modelName, clientNumCtx, sessionId, context);
+                                detailedDecision = await DecideDetailedWithWalletAsync(tokenCount, modelName, clientNumCtx, sessionId, walletCloudExclusion, context);
                                 target = detailedDecision.Target;
                             }
                         }
@@ -1191,7 +1394,7 @@ public sealed class OllamaRoutingMiddleware(
                             // (mirrors every other dynamic path) so a healthy target whose
                             // 15 s Online TTL merely lapsed is not disqualified as offline.
                             await RefreshFleetLivenessAsync(context.RequestAborted);
-                            detailedDecision = await DecideDetailedWithSessionAsync(tokenCount, modelName, clientNumCtx, sessionId, context);
+                            detailedDecision = await DecideDetailedWithWalletAsync(tokenCount, modelName, clientNumCtx, sessionId, walletCloudExclusion, context);
                             target = detailedDecision.Target;
                         }
                     }
@@ -1202,7 +1405,7 @@ public sealed class OllamaRoutingMiddleware(
                         // (mirrors every other dynamic path) so a healthy target whose
                         // 15 s Online TTL merely lapsed is not disqualified as offline.
                         await RefreshFleetLivenessAsync(context.RequestAborted);
-                        detailedDecision = await DecideDetailedWithSessionAsync(tokenCount, modelName, clientNumCtx, sessionId, context);
+                        detailedDecision = await DecideDetailedWithWalletAsync(tokenCount, modelName, clientNumCtx, sessionId, walletCloudExclusion, context);
                         target = detailedDecision.Target;
                     }
                 }
@@ -1223,6 +1426,23 @@ public sealed class OllamaRoutingMiddleware(
                     else
                     {
                         allowedLocations = pinLocations;
+
+                        // Wallet BlockCloud (task #199, D5): intersect the client's pin scope
+                        // with the non-Cloud set — a budget-blocked agent never reaches Cloud,
+                        // not even an explicitly pinned one.
+                        if (walletCloudExclusion is not null)
+                        {
+                            allowedLocations = pinLocations.Intersect(walletCloudExclusion).ToHashSet();
+                            if (allowedLocations.Count == 0)
+                            {
+                                // The client pinned {cloud} ONLY (Cloud is viable here — the
+                                // unscooped-fallback branch above did not fire) and Cloud was
+                                // stripped solely by the wallet budget: no in-scope candidate
+                                // can serve → the dead-end 429 BEFORE any decision/dispatch.
+                                await WriteWalletBudgetExceededAsync(context, rawAgentId);
+                                return;
+                            }
+                        }
                     }
                 }
 
@@ -1242,7 +1462,7 @@ public sealed class OllamaRoutingMiddleware(
                     // (see RefreshFleetLivenessAsync) so a healthy target whose Online verdict merely
                     // lapsed between re-probe ticks is not disqualified as offline and misrouted.
                     await RefreshFleetLivenessAsync(context.RequestAborted);
-                    detailedDecision = await DecideDetailedWithSessionAsync(tokenCount, modelName, clientNumCtx, sessionId, context);
+                    detailedDecision = await DecideDetailedWithWalletAsync(tokenCount, modelName, clientNumCtx, sessionId, walletCloudExclusion, context);
                     target = detailedDecision.Target;
                 }
             }
@@ -1252,7 +1472,7 @@ public sealed class OllamaRoutingMiddleware(
                 // (see RefreshFleetLivenessAsync) so a healthy target whose Online verdict merely
                 // lapsed between re-probe ticks is not disqualified as offline and misrouted.
                 await RefreshFleetLivenessAsync(context.RequestAborted);
-                detailedDecision = await DecideDetailedWithSessionAsync(tokenCount, modelName, clientNumCtx, sessionId, context);
+                detailedDecision = await DecideDetailedWithWalletAsync(tokenCount, modelName, clientNumCtx, sessionId, walletCloudExclusion, context);
                 target = detailedDecision.Target;
             }
 
@@ -1260,6 +1480,17 @@ public sealed class OllamaRoutingMiddleware(
         }
         catch (NoAvailableTargetException ex)
         {
+            // Wallet dead-end rule (task #199, Site A): Cloud WOULD have served this request
+            // (it is viable) but was stripped SOLELY by the BlockCloud wallet budget and no
+            // in-scope local/remote candidate can — the 429 preempts the 503 diagnostics (a
+            // client that tops up its budget retries successfully). When Cloud was NOT viable
+            // the wallet is not the cause: the existing diagnostics paths stand unchanged.
+            if (walletCloudExclusion is not null && IsCloudOverflowAvailable(modelName))
+            {
+                await WriteWalletBudgetExceededAsync(context, rawAgentId);
+                return;
+            }
+
             logger.LogWarning(ex, "No target could handle the request: {Message}", ex.Message);
 
             // All-fleet-dead fast path: the routability check inside DecideAsync disqualifies
@@ -1322,6 +1553,19 @@ public sealed class OllamaRoutingMiddleware(
             target = (RoutingTarget)fallback;
         }
 
+        // Wallet BlockCloud (task #199, D5): normalize the handoff + failover scope to
+        // exclude Cloud — (a) the all-offline handoff below skips Cloud (the gate's else
+        // branch fires the wallet dead-end 429 when Cloud was otherwise viable) and
+        // (b) the dispatch loop's cloudAvailable gate suppresses the terminal Cloud relay
+        // tail and filters out-of-scope configured-Cloud failover candidates. StrictBlock
+        // intentionally keeps the handoff scope intact: its all-offline Cloud handoff is
+        // the "Cloud needed" case the post-decision gate converts into a 429 (StrictBlock
+        // refuses instead of degrading); its LOOP scope is stripped at the dispatch call.
+        if (walletCloudExclusion is not null)
+        {
+            allowedLocations = WithoutCloud(allowedLocations);
+        }
+
         // All-offline gate (completion requests only): runs AFTER the pinned/dynamic decision
         // is resolved (and a final on-demand probe of the chosen fleet target, bounded at the
         // 1.5 s probe timeout) and BEFORE the target header, response telemetry headers and
@@ -1346,6 +1590,16 @@ public sealed class OllamaRoutingMiddleware(
                 }
                 else
                 {
+                    // Wallet dead-end rule (task #199, Site B): the Cloud handoff was
+                    // suppressed by the stripped scope — when Cloud WOULD have served and
+                    // Cloud was stripped solely by the wallet budget, the 429 preempts the
+                    // 503 diagnostics.
+                    if (walletCloudExclusion is not null && IsCloudOverflowAvailable(modelName))
+                    {
+                        await WriteWalletBudgetExceededAsync(context, rawAgentId);
+                        return;
+                    }
+
                     logger.LogWarning("All fleet targets are offline or disabled and Cloud Overflow is unavailable; returning 503 for {ModelName}.", modelName);
                     context.Response.StatusCode = StatusCodes.Status503ServiceUnavailable;
                     context.Response.ContentType = "application/json";
@@ -1354,6 +1608,56 @@ public sealed class OllamaRoutingMiddleware(
                         OllamaRouterJsonSerializerContext.Default.AllOfflineDiagnostics));
                     return;
                 }
+            }
+        }
+
+        // ---- Per-agent Virtual Wallet post-decision gate (task #199, D6) ------------------
+        // Runs after the all-offline gate and BEFORE the target header / telemetry / activity
+        // registration: every 429 short-circuit here (and the pin-branch / dead-end guards
+        // above) precedes activityMonitor.StartRequest, so a 429 records no activity or
+        // statistics entry and never dispatches (failures are never billed).
+        if (walletEvaluation is not null)
+        {
+            // W3 — "Cloud selected/needed": an honored exact Cloud / configured-Cloud pin (both
+            // blocking levels), a StrictBlock dynamic decision winner on Cloud, or a StrictBlock
+            // all-offline handoff. BlockCloud can no longer select Cloud here (its decision,
+            // handoff and loop scopes are stripped), so this fires only for honored Cloud pins.
+            if (walletEvaluation.Status == WalletEvaluationStatus.Blocked &&
+                (target == RoutingTarget.Cloud ||
+                 MonitorEndpointsExtensions.IsPaidCloudTarget(target, options.CurrentValue.GetEffectiveTargets())))
+            {
+                await WriteWalletBudgetExceededAsync(context, rawAgentId);
+                return;
+            }
+
+            // Telemetry (D7): the status/remaining pair for EVERY governed agent, eagerly here
+            // and re-asserted in the OnStarting closure below; the Warning header ONLY under
+            // Warn enforcement (Blocked carries the 429/blocked status signal instead —
+            // including BlockCloud fallback requests served locally).
+            walletStatusWire = WalletStatusWire(walletEvaluation.Status);
+            walletRemainingWire = FormatWalletRemaining(walletEvaluation.RemainingUsd);
+            context.Response.Headers[OllamaReverseProxyConfig.WalletStatusHeader] = walletStatusWire;
+            context.Response.Headers[OllamaReverseProxyConfig.WalletRemainingHeader] = walletRemainingWire;
+            if (walletEvaluation.Status == WalletEvaluationStatus.Warn)
+            {
+                walletWarningWire = $"Cloud budget exceeded: {FormatWalletRemaining(walletEvaluation.RemainingUsd)} USD remaining.";
+                context.Response.Headers[OllamaReverseProxyConfig.WalletWarningHeader] = walletWarningWire;
+            }
+
+            // In-flight reservation (D10): a paid-cloud dispatch holds the pre-flight estimate
+            // so parallel requests cannot overdraft the cap. Warn always accepts (the lease is
+            // tracked for in-flight telemetry); a false under blocking enforcement means a
+            // concurrent request drained the budget between pre-flight and dispatch → 429.
+            if (target == RoutingTarget.Cloud ||
+                MonitorEndpointsExtensions.IsPaidCloudTarget(target, options.CurrentValue.GetEffectiveTargets()))
+            {
+                if (!_agentWallet!.TryReserveCloudBudget(rawAgentId, walletEstimatedCostUsd, out var lease))
+                {
+                    await WriteWalletBudgetExceededAsync(context, rawAgentId);
+                    return;
+                }
+
+                walletLease = lease;
             }
         }
 
@@ -1455,6 +1759,22 @@ public sealed class OllamaRoutingMiddleware(
             {
                 context.Response.Headers[OllamaReverseProxyConfig.PublicSessionIdHeader] = sessionId;
             }
+            if (walletStatusWire is not null)
+            {
+                // Wallet telemetry re-assert (task #199, D7): the stable wire values captured
+                // from the pre-flight evaluation — streamed NDJSON/SSE responses carry the
+                // status/remaining pair (and the Warn-only warning header) before the first
+                // body byte, mirroring the eager post-decision-gate assignment.
+                context.Response.Headers[OllamaReverseProxyConfig.WalletStatusHeader] = walletStatusWire;
+            }
+            if (walletRemainingWire is not null)
+            {
+                context.Response.Headers[OllamaReverseProxyConfig.WalletRemainingHeader] = walletRemainingWire;
+            }
+            if (walletWarningWire is not null)
+            {
+                context.Response.Headers[OllamaReverseProxyConfig.WalletWarningHeader] = walletWarningWire;
+            }
             var clearContextHeaders = effectiveServed == RoutingTarget.Cloud || context.Items[ClearContextHeadersKey] is true;
             if (clearContextHeaders)
             {
@@ -1523,7 +1843,14 @@ public sealed class OllamaRoutingMiddleware(
             // previous `await next(context)` YARP hand-off for completion requests; the
             // forwarder sets the same IForwarderErrorFeature on context.Features that YARP
             // did, so the response-completeness / token-extraction logic below is unchanged.
-            (servedTarget, body) = await DispatchLoopAsync(context, body, target, protocol, allowedLocations);
+            // Wallet (task #199): when Cloud was stripped solely by the wallet budget the
+            // loop scope is normalized to non-Cloud (idempotent for BlockCloud — already
+            // stripped at the unified intersect; the load-bearing strip for StrictBlock, whose
+            // handoff scope stays intact on purpose) and the dead-end 429 rule is armed.
+            (servedTarget, body) = await DispatchLoopAsync(
+                context, body, target, protocol,
+                walletCloudStripped ? WithoutCloud(allowedLocations) : allowedLocations,
+                walletCloudStripped, rawAgentId);
             if (servedTarget is not null && servedTarget != target && !context.Response.HasStarted)
             {
                 // Telemetry failover-correctness: the dispatch loop served a DIFFERENT target
@@ -1678,6 +2005,13 @@ public sealed class OllamaRoutingMiddleware(
             // Task #179: durable per-agent daily statistics (success-only; the entry's
             // AgentId already carries the header value or the process:<Name> local fallback).
             agentStatistics?.Add(entry);
+            // Wallet reservation release (task #199, D10): the in-flight hold is released
+            // IMMEDIATELY AFTER the statistics Add — the safe order per the #197 lease
+            // contract (the success-only actual spend replaces the hold without
+            // double-counting; Dispose is idempotent, so success, uncommitted failover,
+            // transport error and client abort all release exactly once). Failed/aborted
+            // entries carry success=false → the wallet service never bills them.
+            walletLease?.Dispose();
             inferenceRequestRecorder.Record(entry, endpoint, body);
 
             // Token metrics CSV export (dispatch-path only — pre-dispatch 503 short-circuits
@@ -1715,7 +2049,10 @@ public sealed class OllamaRoutingMiddleware(
     // strike, and fails over. A committed failure (response already started) is terminal: no
     // loop. Exhausting every candidate uncommitted produces the terminal 503 all-offline
     // diagnostics (cloud_enabled reports whether the Cloud relay step was available).
-    private async Task<(RoutingTarget? Served, string Body)> DispatchLoopAsync(HttpContext context, string body, RoutingTarget target, RequestProtocol protocol, IReadOnlySet<TargetLocation>? allowedLocations = null)
+    // Wallet (task #199): walletCloudStripped arms the terminal dead-end 429 rule (Site C —
+    // when the stripped scope suppressed a Cloud relay step that WOULD have served, the 429
+    // preempts the 503 diagnostics); walletAgentId identifies the caller for the writer.
+    private async Task<(RoutingTarget? Served, string Body)> DispatchLoopAsync(HttpContext context, string body, RoutingTarget target, RequestProtocol protocol, IReadOnlySet<TargetLocation>? allowedLocations = null, bool walletCloudStripped = false, string? walletAgentId = null)
     {
         var effectiveTargets = options.CurrentValue.GetEffectiveTargets(logger);
         var targetsByOptions = new Dictionary<string, OllamaTargetOptions>(StringComparer.OrdinalIgnoreCase);
@@ -2183,6 +2520,18 @@ public sealed class OllamaRoutingMiddleware(
                     "Preferred cloud relay {Target} is disabled; falling back to online fleet nodes.",
                     disabledPreferredRelay);
                 disabledPreferredRelay = null;
+            }
+
+            // Wallet dead-end rule (task #199, Site C): every candidate died uncommitted and
+            // the terminal Cloud relay step was suppressed by the wallet-stripped scope — when
+            // Cloud WOULD have served and Cloud was stripped solely by the wallet budget, the
+            // 429 preempts the 503 diagnostics. Covers BOTH blocking levels (BlockCloud
+            // stripped at decision + loop; StrictBlock stripped at the loop only — its Cloud
+            // decision winners 429 earlier at the post-decision gate instead).
+            if (walletCloudStripped && IsCloudOverflowAvailable(loopModelName ?? string.Empty))
+            {
+                await WriteWalletBudgetExceededAsync(context, walletAgentId);
+                return (lastAttempted, body);
             }
 
             // Every candidate failed uncommitted (dead at runtime): terminal 503 with diagnostics.
