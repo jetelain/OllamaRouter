@@ -445,6 +445,38 @@ public sealed class AgentSessionsViewLayoutTests
     }
 
     [Fact]
+    public void WalletPeriodComboBox_RendersLabelViaItemTemplate_NotRecordToString()
+    {
+        var all = AllControls(LoadView()).ToList();
+
+        // Locate the PERIOD ComboBox exactly as the existing wallet-card test does.
+        var periodCombo = all.OfType<ComboBox>().Single(c =>
+            BindingPath(c, ItemsControl.ItemsSourceProperty) == "WalletPeriodOptions");
+
+        // AC3 guard: the selection bindings that drive the period query are untouched.
+        Assert.Equal("SelectedWalletPeriod", BindingPath(periodCombo, ComboBox.SelectedItemProperty));
+
+        // Task #267: the display path is Label via ItemTemplate — this is the red/green pin
+        // (ItemTemplate is null pre-fix, so IsType fails without the XAML change).
+        var template = Assert.IsType<DataTemplate>(periodCombo.ItemTemplate);
+        var built = template.Build(null);
+        var labelCell = AllControls(built!).OfType<TextBlock>().Single();
+        Assert.Equal("Label", BindingPath(labelCell, TextBlock.TextProperty));
+
+        // AC2 (selection box): Avalonia coerces SelectionBoxItemTemplate to the effective
+        // ItemTemplate (ComboBox.cs 12.1.6: CoerceSelectionBoxItemTemplate + the
+        // ItemTemplateProperty → CoerceValue handler) and Semi.Avalonia 12.1.0.1 binds the
+        // selection-box ContentPresenter.ContentTemplate to it — so the same template also
+        // renders the closed box. Pin the coercion result structurally.
+        Assert.Same(periodCombo.ItemTemplate, periodCombo.SelectionBoxItemTemplate);
+
+        // AC1 (data level): the four labels rendered by the dropdown, exactly.
+        var viewModel = new AgentSessionsViewModel(() => new FakeRouterApiClient());
+        Assert.Equal(["Today", "Last 7 days", "Last 30 days", "All"],
+            viewModel.WalletPeriodOptions.Select(o => o.Label));
+    }
+
+    [Fact]
     public void WalletTable_HeaderAndRowGrids_HaveIdenticalWidths_AndFitTheMinWindowBudget()
     {
         var all = AllControls(LoadView()).ToList();

@@ -117,7 +117,13 @@
               <TextBlock Text="PERIOD" Foreground="{DynamicResource SemiColorText2}" FontSize="11" FontWeight="SemiBold" VerticalAlignment="Center"/>
               <ComboBox ItemsSource="{Binding WalletPeriodOptions}"
                         SelectedItem="{Binding SelectedWalletPeriod}"
-                        MinWidth="130"/>
+                        MinWidth="130">
+                <ComboBox.ItemTemplate>
+                  <DataTemplate>
+                    <TextBlock Text="{Binding Label}"/>
+                  </DataTemplate>
+                </ComboBox.ItemTemplate>
+              </ComboBox>
             </StackPanel>
           </Grid>
 
