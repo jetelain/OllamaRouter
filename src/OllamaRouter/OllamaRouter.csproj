@@ -25,7 +25,7 @@
        attributable warnings. -->
   <!-- Task #111: IL2104/IL3053 are the per-ASSEMBLY singlewarn summaries ILC emits when a
        package's internals carry trim/AOT analysis warnings (Serilog's IL2104 predates this
-       change). The OllamaSharp 5.5.2 roots are all generic System.Text.Json calls INSIDE the
+       change). The OllamaSharp 5.5.7 roots are all generic System.Text.Json calls INSIDE the
        package assembly (JsonSerializer.Serialize/Deserialize/SerializeToElement overloads
        marked RequiresDynamicCode/RequiresUnreferencedCode) — its IL unconditionally calls the
        options-based overloads, so the consumer cannot prove them source-generated statically.
@@ -38,39 +38,42 @@
   </PropertyGroup>
 
   <ItemGroup>
-    <PackageReference Include="Microsoft.Bcl.Memory" Version="10.0.12" />
+    <!-- Transitive-of-Serilog.AspNetCore 11.0.1 pin: DependencyModel 11.0.0 pulls System.Text.Json
+         11.0.0 which carries NU1903 (GHSA-jhxf-6qff-p2jg, GHSA-mr7c-36pq-2g89); 11.0.1 is patched
+         and explicitly targets net10.0. -->
+    <PackageReference Include="System.Text.Json" Version="11.0.1" />
     <!-- Runtime OpenAPI document for the /api/router/ management API (task #51): the .NET 10
          built-in generator ships as this first-party package (not framework-internal) and is
          officially NativeAOT-compatible — schemas resolve from the source-generated
-         OllamaRouterJsonSerializerContext. -->
-    <PackageReference Include="Microsoft.AspNetCore.OpenApi" Version="10.0.14" />
+         OllamaRouterJsonSerializerContext. Held on 10.0.x LTS because 11.x targets net11.0 only. -->
+    <PackageReference Include="Microsoft.AspNetCore.OpenApi" Version="10.0.16" />
     <!-- Canonical protocol contract for the bidirectional Ollama/OpenAI translators (task #59).
-         Task #112: bumped 10.9.0 -> 10.10.0 — required by Microsoft.Extensions.AI.OpenAI 10.10.0;
-         unifies the Pmad.AI 10.9.0 / OllamaSharp 10.8.0 transitives UPWARD (zero downgrades). -->
-          <PackageReference Include="Microsoft.Extensions.AI.Abstractions" Version="10.10.0" />
-         <!-- Task #111: native Ollama IChatClient binding for the converter dispatch path. Pinned to
-         5.5.2 (latest at adoption): it carries the request-side thinking-preservation fix
-         (TextReasoningContent -> message.thinking) and the opt-in AOT surface — a CONSUMER-defined
-         JsonSerializerContext accepted by the OllamaApiClient(HttpClient, ...) constructor (the
-         package's own generated context is internal). Native AOT: every construction in the server
-         passes the source-generated OllamaSharpWireContext (Serialization/OllamaSharpWireContext.cs).
-         NuGet graph: depends on Microsoft.Extensions.AI(.Abstractions) 10.8.0, unified up to the
-         10.9.0 already resolved via Pmad.AI 0.0.4 — adds exactly one package, no downgrades. -->
-    <PackageReference Include="OllamaSharp" Version="5.5.2" />
-    <!-- Task #112: native OpenAI IChatClient binding for the converter dispatch path. Pinned to
-         10.10.0, the exact version already referenced by tests/OllamaRouter.E2ETests. NuGet graph
-         (net10.0): Microsoft.Extensions.AI.Abstractions 10.10.0 + OpenAI 2.13.0 ->
-         System.ClientModel 1.14.0; the Pmad.AI 10.9.0 / OllamaSharp 10.8.0 M.E.AI transitives
-         unify UP to 10.10.0 (no downgrades). The OpenAI SDK stack serializes its wire bodies
-         through System.ClientModel's BinaryData source-generated model (no reflection), so the
-         surface is NativeAOT-safe; server code uses the SDK types directly (factory: OpenAIClient /
-         OpenAIClientOptions / ApiKeyCredential / HttpClientPipelineTransport / ClientRetryPolicy,
-         middleware: ClientResultException), hence the direct references below. -->
-    <PackageReference Include="Microsoft.Extensions.AI.OpenAI" Version="10.10.0" />
-    <PackageReference Include="OpenAI" Version="2.13.0" />
-    <PackageReference Include="System.ClientModel" Version="1.14.0" />
-    <PackageReference Include="Microsoft.ML.Tokenizers" Version="2.0.0" />
-    <PackageReference Include="Microsoft.ML.Tokenizers.Data.Cl100kBase" Version="2.0.0" />
+         Upgraded to 11.1.0 — required by Microsoft.Extensions.AI.OpenAI 11.1.0 and OllamaSharp 5.5.7;
+         unifies the Pmad.AI 10.9.0 transitive UPWARD (zero downgrades). -->
+    <PackageReference Include="Microsoft.Extensions.AI.Abstractions" Version="11.1.0" />
+    <!-- Task #111: native Ollama IChatClient binding for the converter dispatch path. Upgraded to
+         5.5.7: carries the request-side thinking-preservation fix (TextReasoningContent ->
+         message.thinking), immediate stream cancellation, CachedInputTokenCount mapping,
+         tool call ID round-tripping, stream error-line surfacing, and the opt-in AOT surface —
+         a CONSUMER-defined JsonSerializerContext accepted by the OllamaApiClient(HttpClient, ...)
+         constructor (the package's own generated context is internal). Native AOT: every
+         construction in the server passes the source-generated OllamaSharpWireContext
+         (Serialization/OllamaSharpWireContext.cs). -->
+    <PackageReference Include="OllamaSharp" Version="5.5.7" />
+    <!-- Task #112: native OpenAI IChatClient binding for the converter dispatch path. Upgraded to
+         11.1.0, kept in lockstep with tests/OllamaRouter.E2ETests. NuGet graph (net10.0):
+         Microsoft.Extensions.AI.Abstractions 11.1.0 + OpenAI 2.15.0 -> System.ClientModel 1.18.0;
+         the Pmad.AI 10.9.0 M.E.AI transitive unifies UP to 11.1.0 (no downgrades). The OpenAI SDK
+         stack serializes its wire bodies through System.ClientModel's BinaryData source-generated
+         model (no reflection), so the surface is NativeAOT-safe; server code uses the SDK types
+         directly (factory: OpenAIClient / OpenAIClientOptions / ApiKeyCredential /
+         HttpClientPipelineTransport / ClientRetryPolicy, middleware: ClientResultException), hence
+         the direct references below. -->
+    <PackageReference Include="Microsoft.Extensions.AI.OpenAI" Version="11.1.0" />
+    <PackageReference Include="OpenAI" Version="2.15.0" />
+    <PackageReference Include="System.ClientModel" Version="1.18.0" />
+    <PackageReference Include="Microsoft.ML.Tokenizers" Version="3.0.0" />
+    <PackageReference Include="Microsoft.ML.Tokenizers.Data.Cl100kBase" Version="3.0.0" />
     <!-- Task #110: cross-platform OS keyring access (Windows Credential Manager / macOS Keychain /
          Linux Secret Service) for OpenAI target API keys. Pinned to 0.1.0: net10.0 TFM, zero
          managed dependencies (adds nothing to the dependency graph), dynamic NativeLibrary
@@ -85,10 +88,10 @@
          LocalApiSecurityJsonContext, and DpapiKeyProtector is gated behind
          OperatingSystem.IsWindows() inside KeyProtectorFactory (no new suppressions needed).
          Also flows transitively via the OllamaRouter.Client project reference below. -->
-    <PackageReference Include="Pmad.LocalApi.Security" Version="0.1.0" />
-    <PackageReference Include="Pmad.AI" Version="0.0.4" />
+    <PackageReference Include="Pmad.LocalApi.Security" Version="0.1.1" />
+    <PackageReference Include="Pmad.AI" Version="0.0.9" />
     <PackageReference Include="Yarp.ReverseProxy" Version="2.3.0" />
-    <PackageReference Include="Serilog.AspNetCore" Version="10.0.0" />
+    <PackageReference Include="Serilog.AspNetCore" Version="11.0.1" />
   </ItemGroup>
 
   <ItemGroup>

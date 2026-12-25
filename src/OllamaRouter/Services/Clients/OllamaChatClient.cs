@@ -61,9 +61,9 @@ namespace OllamaRouter.Services.Clients;
 /// v1 limitations (documented in the README "Converter dispatch limitations" note):
 /// <c>tool_choice</c>/<see cref="ChatOptions.ToolMode"/> dropped; Ollama-specific request options
 /// dropped (no <c>AdditionalProperties</c> pass-through except the boxed <c>use_mmap</c> /
-/// <c>num_ctx</c> exceptions); <c>CachedInputTokenCount</c> no longer surfaced (the 5.5.2 done-frame
-/// DTO has no <c>prompt_eval_cached_count</c>); <c>Usage</c> is always present (0/0 when the daemon
-/// omits counts).
+/// <c>num_ctx</c> exceptions); <c>Usage</c> is always present (0/0 when the daemon omits counts;
+/// <c>CachedInputTokenCount</c> is surfaced from <c>prompt_eval_cached_count</c> as of
+/// OllamaSharp 5.5.5+).
 /// </para>
 /// <para>
 /// <b>Non-owning disposal by construction:</b> this adapter never owns the daemon transport —

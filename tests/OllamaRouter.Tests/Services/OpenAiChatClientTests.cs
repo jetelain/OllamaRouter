@@ -866,6 +866,7 @@ public class OpenAiChatClientTests
             new ChatOptions { ModelId = "llama3" }));
 
         Assert.Equal(expected, ex.Status);
+        Assert.Equal(1, handler.SendCount); // ClientRetryPolicy(maxRetries: 0): no SDK retries on 429/5xx.
         var raw = ex.GetRawResponse();
         Assert.NotNull(raw);
         Assert.Contains(detail, raw!.Content.ToString(), StringComparison.Ordinal);
@@ -874,8 +875,13 @@ public class OpenAiChatClientTests
     /// <summary>Replays a non-2xx OpenAI error envelope (the SDK throws before any body parse).</summary>
     private sealed class ErrorStatusHandler(HttpStatusCode status, string detail) : HttpMessageHandler
     {
+        private int _sendCount;
+
+        public int SendCount => _sendCount;
+
         protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
         {
+            Interlocked.Increment(ref _sendCount);
             const string template = "{\"error\":{\"message\":\"%s\",\"type\":\"invalid_request_error\",\"param\":null,\"code\":null}}";
             return Task.FromResult(new HttpResponseMessage(status)
             {
@@ -898,6 +904,7 @@ public class OpenAiChatClientTests
         // Status == 0 + null raw response (the middleware fails over with a streak).
         Assert.Equal(0, ex.Status);
         Assert.Null(ex.GetRawResponse());
+        Assert.Single(handler.CapturedRequests); // ClientRetryPolicy(maxRetries: 0): no SDK retries on transport faults.
     }
 
     // -----------------------------------------------------------------

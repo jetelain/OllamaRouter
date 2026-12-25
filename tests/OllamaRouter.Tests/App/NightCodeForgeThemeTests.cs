@@ -1,10 +1,14 @@
+using System.Globalization;
 using Avalonia;
 using Avalonia.Controls;
+using Avalonia.Headless;
 using Avalonia.Markup.Xaml.Styling;
 using Avalonia.Media;
+using Avalonia.Styling;
 using OllamaRouter.App.ViewModels;
 using OllamaRouter.App.Views;
 using OllamaRouter.App.Views.Dialogs;
+using Semi.Avalonia;
 
 namespace OllamaRouter.Tests.App;
 
@@ -151,5 +155,72 @@ public sealed class NightCodeForgeThemeTests : IClassFixture<PreloadDialogLayout
             foreach (var descendant in AllControls(child))
                 yield return descendant;
         }
+    }
+}
+
+/// <summary>
+/// Verifies Avalonia 12.2.2 + Semi.Avalonia 12.2.0 compatibility: loads <see cref="SemiTheme"/>
+/// (Dark, en-US) together with <c>NightCodeForgeTheme.axaml</c> in a dedicated headless session
+/// mirroring <c>src/OllamaRouter.App/App.axaml</c>. Deliberately creates no <c>RadioButton</c>
+/// controls to avoid static <c>RadioButtonGroupManager</c> cross-session refs.
+/// </summary>
+[Collection("Avalonia")]
+public sealed class SemiThemeIntegrationTests
+{
+    private sealed class SemiThemeHeadlessApp : Application
+    {
+        public override void Initialize()
+        {
+            RequestedThemeVariant = ThemeVariant.Dark;
+            Resources.MergedDictionaries.Add(
+                new ResourceInclude((Uri?)null) { Source = HeadlessThemeHelper.ThemeSource });
+            Styles.Add(new SemiTheme { Locale = new CultureInfo("en-US") });
+        }
+    }
+
+    [Fact]
+    public async Task SemiTheme_WithNightCodeForgeOverrides_ResolvesButtonPrimaryResourcesAndWinsOverrides()
+    {
+        using var session = HeadlessUnitTestSession.StartNew(typeof(SemiThemeHeadlessApp));
+        await session.Dispatch(() =>
+        {
+            var button = new Button { Content = "Primary" };
+            var window = new Window { Content = button };
+
+            string[] requiredBrushKeys =
+            [
+                "ButtonSolidPrimaryBackground",
+                "ButtonSolidForeground",
+                "ButtonSolidPrimaryBorderBrush",
+                "ButtonSolidPrimaryPointeroverBackground",
+                "ButtonSolidPrimaryPointeroverBorderBrush",
+                "ButtonSolidPrimaryPressedBackground",
+                "ButtonSolidPrimaryPressedBorderBrush",
+                "ButtonSolidPrimaryPressedForeground",
+                "ButtonSolidDisabledBackground",
+                "ButtonSolidDisabledForeground",
+            ];
+
+            foreach (var key in requiredBrushKeys)
+            {
+                Assert.True(
+                    button.TryFindResource(key, ThemeVariant.Dark, out var resource),
+                    $"Missing Semi.Avalonia resource '{key}'");
+                Assert.NotNull(Assert.IsAssignableFrom<IBrush>(resource));
+            }
+
+            // NightCodeForgeTheme.axaml overrides must win over SemiTheme defaults.
+            AssertOverrideColor(window, "SemiColorPrimary", "#6366F1");
+            AssertOverrideColor(window, "SemiColorSuccess", "#10B981");
+            AssertOverrideColor(window, "SemiColorBorder", "#2D3345");
+        }, CancellationToken.None);
+    }
+
+    private static void AssertOverrideColor(IResourceHost host, string key, string expectedHex)
+    {
+        Assert.True(
+            host.TryFindResource(key, ThemeVariant.Dark, out var value),
+            $"Override key '{key}' did not resolve");
+        Assert.Equal(Color.Parse(expectedHex), Assert.IsAssignableFrom<ISolidColorBrush>(value).Color);
     }
 }

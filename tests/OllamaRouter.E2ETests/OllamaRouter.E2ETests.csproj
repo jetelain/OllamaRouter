@@ -11,10 +11,10 @@
   </PropertyGroup>
 
   <ItemGroup>
-    <!-- Task #111: kept in lockstep with src/OllamaRouter (5.5.2) so the E2E suite speaks the
+    <!-- Task #111: kept in lockstep with src/OllamaRouter (5.5.7) so the E2E suite speaks the
          same OllamaSharp version as the router's native dispatch client. -->
-    <PackageReference Include="OllamaSharp" Version="5.5.2" />
-    <PackageReference Include="Microsoft.Extensions.AI.OpenAI" Version="10.10.0" />
+    <PackageReference Include="OllamaSharp" Version="5.5.7" />
+    <PackageReference Include="Microsoft.Extensions.AI.OpenAI" Version="11.1.0" />
   </ItemGroup>
 
 </Project>

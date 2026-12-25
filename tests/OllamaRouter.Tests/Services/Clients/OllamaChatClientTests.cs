@@ -267,8 +267,8 @@ public class OllamaChatClientTests
         Assert.Equal(0, usage.InputTokenCount);
         Assert.Equal(0, usage.OutputTokenCount);
         Assert.Equal(0, usage.TotalTokenCount);
-        // CachedInputTokenCount is no longer surfaced (5.5.2 done-frame DTO has no
-        // prompt_eval_cached_count) — even when present on the wire.
+        Assert.Null(usage.CachedInputTokenCount);
+        // CachedInputTokenCount is surfaced from prompt_eval_cached_count as of OllamaSharp 5.5.5+.
         var cachedHandler = new FakeOllamaHandler(Ndjson(
             """{"model":"m","message":{"role":"assistant","content":""},"done":true,"done_reason":"stop","prompt_eval_count":1000,"prompt_eval_cached_count":800,"eval_count":100}"""));
         using var cachedClient = CreateClient(cachedHandler);
@@ -276,7 +276,7 @@ public class OllamaChatClientTests
             new ChatOptions { ModelId = "m" }).ToListAsync();
         var cachedUsage = cachedUpdates.Single(u => u.Contents.OfType<UsageContent>().Any()).Contents.OfType<UsageContent>().Single().Details;
         Assert.Equal(1000, cachedUsage.InputTokenCount);
-        Assert.Null(cachedUsage.CachedInputTokenCount);
+        Assert.Equal(800, cachedUsage.CachedInputTokenCount);
     }
 
     // ------------------------------------------------------------------
@@ -1064,5 +1064,208 @@ public class OllamaChatClientTests
         client.Dispose();
 
         Assert.False(handler.Disposed);
+    }
+
+    // ------------------------------------------------------------------
+    //  OllamaSharp 5.5.3–5.5.7 & OllamaSharpWireContext regression tests
+    // ------------------------------------------------------------------
+
+    [Fact]
+    public async Task GetResponseAsync_PromptEvalCachedCount_MapsToCachedInputTokenCount()
+    {
+        var withCached = new FakeOllamaHandler(Json(
+            """{"model":"m","message":{"role":"assistant","content":"ok"},"done":true,"done_reason":"stop","prompt_eval_count":1200,"prompt_eval_cached_count":950,"eval_count":50}"""));
+        using (var client = CreateClient(withCached))
+        {
+            var response = await client.GetResponseAsync([new ChatMessage(ChatRole.User, "hi")],
+                new ChatOptions { ModelId = "m" });
+
+            Assert.NotNull(response.Usage);
+            Assert.Equal(1200, response.Usage!.InputTokenCount);
+            Assert.Equal(950, response.Usage.CachedInputTokenCount);
+            Assert.Equal(50, response.Usage.OutputTokenCount);
+        }
+
+        var withoutCached = new FakeOllamaHandler(Json(
+            """{"model":"m","message":{"role":"assistant","content":"ok"},"done":true,"done_reason":"stop","prompt_eval_count":100,"eval_count":20}"""));
+        using (var client = CreateClient(withoutCached))
+        {
+            var response = await client.GetResponseAsync([new ChatMessage(ChatRole.User, "hi")],
+                new ChatOptions { ModelId = "m" });
+
+            Assert.NotNull(response.Usage);
+            Assert.Equal(100, response.Usage!.InputTokenCount);
+            Assert.Null(response.Usage.CachedInputTokenCount);
+        }
+    }
+
+    [Fact]
+    public async Task GetStreamingResponse_ExplicitToolCallId_RoundTripsInBothDirections()
+    {
+        // OllamaSharp 5.5.6 PR #405: explicit tool call IDs round-trip through M.E.AI mapping.
+        var handler = new FakeOllamaHandler(Ndjson(
+            """{"model":"m","message":{"role":"assistant","content":"","tool_calls":[{"id":"call_abc123","function":{"index":0,"name":"get_weather","arguments":{"city":"Paris"}}}]},"done":false}""",
+            """{"model":"m","message":{"role":"assistant","content":""},"done":true,"done_reason":"tool_calls"}"""));
+
+        using var client = CreateClient(handler);
+        var updates = await client.GetStreamingResponseAsync([
+            new ChatMessage(ChatRole.User, "weather?"),
+            new ChatMessage(ChatRole.Assistant, [
+                new FunctionCallContent("call_prior_789", "get_time", new Dictionary<string, object?> { ["tz"] = "UTC" }),
+            ]),
+        ], new ChatOptions { ModelId = "m" }).ToListAsync();
+
+        var inboundCall = updates.SelectMany(u => u.Contents).OfType<FunctionCallContent>().Single();
+        Assert.Equal("call_abc123", inboundCall.CallId);
+        Assert.Equal("get_weather", inboundCall.Name);
+
+        var body = await ParseBodyAsync(handler);
+        var outboundCall = body.GetProperty("messages")[1].GetProperty("tool_calls")[0];
+        Assert.Equal("get_time", outboundCall.GetProperty("function").GetProperty("name").GetString());
+        if (outboundCall.TryGetProperty("id", out var idProp) && idProp.ValueKind == JsonValueKind.String)
+        {
+            Assert.Equal("call_prior_789", idProp.GetString());
+        }
+    }
+
+    [Fact]
+    public async Task GetStreamingResponse_MidStreamErrorFrame_ThrowsResponseError()
+    {
+        // OllamaSharp 5.5.7 PR #409: error lines inside HTTP 200 NDJSON streams throw ResponseError
+        // (subclass of OllamaException, caught by OllamaRoutingMiddleware).
+        var handler = new FakeOllamaHandler(Ndjson(
+            """{"model":"m","message":{"role":"assistant","content":"partial"},"done":false}""",
+            """{"error":"model runner crashed"}"""));
+
+        using var client = CreateClient(handler);
+        var received = new List<ChatResponseUpdate>();
+
+        var ex = await Assert.ThrowsAsync<ResponseError>(async () =>
+        {
+            await foreach (var update in client.GetStreamingResponseAsync(
+                [new ChatMessage(ChatRole.User, "hi")],
+                new ChatOptions { ModelId = "m" }))
+            {
+                received.Add(update);
+            }
+        });
+
+        Assert.IsAssignableFrom<OllamaException>(ex);
+        Assert.Contains("model runner crashed", ex.Message, StringComparison.Ordinal);
+        Assert.Single(received);
+    }
+
+    [Fact]
+    public async Task GetStreamingResponse_MidStreamCancellation_AbortsPromptly()
+    {
+        // OllamaSharp 5.5.3 PR #400: cancellation aborts streaming immediately without waiting
+        // for the next server chunk (or reading subsequent buffered chunks).
+        var handler = new HangingStreamHandler(
+            """{"model":"m","message":{"role":"assistant","content":"chunk1"},"done":false}""" + "\n" +
+            """{"model":"m","message":{"role":"assistant","content":"chunk2"},"done":false}""" + "\n");
+
+        using var client = new OllamaChatClient(new HttpClient(handler) { BaseAddress = new Uri(DaemonAddress) });
+        using var cts = new CancellationTokenSource();
+        var chunks = new List<string>();
+        var threwCancel = false;
+
+        try
+        {
+            await foreach (var update in client.GetStreamingResponseAsync(
+                [new ChatMessage(ChatRole.User, "hi")],
+                new ChatOptions { ModelId = "m" },
+                cts.Token))
+            {
+                foreach (var text in update.Contents.OfType<TextContent>())
+                {
+                    chunks.Add(text.Text);
+                    if (text.Text == "chunk1")
+                    {
+                        cts.Cancel();
+                    }
+                }
+            }
+        }
+        catch (OperationCanceledException)
+        {
+            threwCancel = true;
+        }
+
+        Assert.Equal(["chunk1"], chunks);
+        Assert.True(cts.IsCancellationRequested || threwCancel);
+    }
+
+    [Fact]
+    public void OllamaSharpWireContext_HasTypeInfoAndRoundTripsUpdatedDtos()
+    {
+        var context = OllamaSharpWireContext.Default;
+        Type[] requiredTypes =
+        [
+            typeof(OllamaSharp.Models.Chat.ChatRequest),
+            typeof(OllamaSharp.Models.Chat.ChatResponseStream),
+            typeof(OllamaSharp.Models.Chat.ChatDoneResponseStream),
+            typeof(OllamaSharp.Models.ErrorResponse),
+            typeof(System.Text.Json.Nodes.JsonObject),
+            typeof(Dictionary<string, object?>),
+            typeof(List<object?>),
+        ];
+
+        foreach (var type in requiredTypes)
+        {
+            Assert.NotNull(context.GetTypeInfo(type));
+        }
+
+        const string doneJson =
+            """{"model":"m","message":{"role":"assistant","content":"","tool_calls":[{"id":"call_42","function":{"index":0,"name":"ping","arguments":{}}}]},"done":true,"done_reason":"tool_calls","prompt_eval_count":500,"prompt_eval_cached_count":350,"eval_count":10}""";
+        var done = JsonSerializer.Deserialize(doneJson, context.ChatDoneResponseStream);
+        Assert.NotNull(done);
+        Assert.Equal(500, done!.PromptEvalCount);
+        Assert.Equal(350, done.PromptEvalCachedCount);
+        Assert.Equal("call_42", done.Message.ToolCalls!.Single().Id);
+
+        var error = JsonSerializer.Deserialize("""{"error":"boom"}""", context.ErrorResponse);
+        Assert.NotNull(error);
+        Assert.Equal("boom", error!.Message);
+    }
+
+    private sealed class HangingStreamHandler(string initialChunk) : HttpMessageHandler
+    {
+        protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
+        {
+            return Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK)
+            {
+                Content = new StreamContent(new HangAfterFirstReadStream(Encoding.UTF8.GetBytes(initialChunk))),
+            });
+        }
+    }
+
+    private sealed class HangAfterFirstReadStream(byte[] initial) : MemoryStream(initial)
+    {
+        private int _reads;
+
+        private async Task WaitForCancelIfSubsequentReadAsync(CancellationToken token)
+        {
+            if (Interlocked.Increment(ref _reads) <= 1)
+            {
+                return;
+            }
+
+            var backstop = Task.Delay(TimeSpan.FromSeconds(15));
+            await Task.WhenAny(Task.Delay(Timeout.Infinite, token), backstop).ConfigureAwait(false);
+            token.ThrowIfCancellationRequested();
+            throw new TimeoutException("cancellation backstop expired");
+        }
+
+        public override async Task<int> ReadAsync(byte[] buffer, int offset, int count, CancellationToken cancellationToken)
+        {
+            await WaitForCancelIfSubsequentReadAsync(cancellationToken).ConfigureAwait(false);
+            return await base.ReadAsync(buffer.AsMemory(offset, count), cancellationToken).ConfigureAwait(false);
+        }
+
+        public override async ValueTask<int> ReadAsync(Memory<byte> buffer, CancellationToken cancellationToken = default)
+        {
+            await WaitForCancelIfSubsequentReadAsync(cancellationToken).ConfigureAwait(false);
+            return await base.ReadAsync(buffer, cancellationToken).ConfigureAwait(false);
+        }
     }
 }

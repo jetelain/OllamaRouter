@@ -46,7 +46,7 @@ public sealed class DefaultKeyRotationHostedServiceTests : IAsyncLifetime
     private string DefaultKeyPath => Path.Combine(_contentRoot, "config", "default-key.dat");
 
     private ApiKeyStore CreateStore(IKeyProtector? protector = null)
-        => new(Path.Combine(_contentRoot, "config"), protector ?? new PlainKeyProtector(), null);
+        => new(Path.Combine(_contentRoot, "config"), protector ?? new PlainKeyProtector(), logger: null);
 
     /// <summary>Seeds a (protected) default key envelope with an explicit generatedAt (same shape as ApiKeyStoreTests.SeedDefaultKey).</summary>
     private static void SeedDefaultKey(string path, IKeyProtector protector, string key, DateTimeOffset generatedAt)

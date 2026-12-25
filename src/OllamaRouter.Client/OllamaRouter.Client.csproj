@@ -22,7 +22,7 @@
          IsTrimmable / Native AOT-safe (source-generated JSON, DPAPI behind an IsWindows guard);
          transitively adds only Microsoft.Extensions.Logging.Abstractions +
          System.Security.Cryptography.ProtectedData 10.0.5. -->
-    <PackageReference Include="Pmad.LocalApi.Security" Version="0.1.0" />
+    <PackageReference Include="Pmad.LocalApi.Security" Version="0.1.1" />
   </ItemGroup>
 
   <ItemGroup>

@@ -312,15 +312,17 @@ public class ApiKeyStoreTests : IAsyncLifetime
         var entry = ((JsonArray)root["keys"]!)![0]! as JsonObject;
         Assert.NotNull(entry);
         Assert.Equal("worker", entry!["name"]!.GetValue<string>());
-        // v2: the salt is persisted (16 bytes, standard base64) and the hash is the SALTED
-        // SHA-256 — verified independently from the file content.
+        // v3: the salt is persisted (16 bytes, standard base64) and the hash is the SALTED
+        // SHA-256 — verified independently from the file content. v3 adds the 6th entry field
+        // ("scopes") over v2's 5 fields.
         var storedSalt = Convert.FromBase64String(entry!["salt"]!.GetValue<string>()!);
         Assert.Equal(ApiKeyCrypto.SaltByteLength, storedSalt.Length);
         var storedHash = Convert.FromBase64String(entry!["hash"]!.GetValue<string>()!);
         Assert.Equal(
             System.Security.Cryptography.SHA256.HashData([.. storedSalt, .. System.Text.Encoding.UTF8.GetBytes(result.Created.Key)]),
             storedHash);
-        Assert.Equal(5, entry.Count);
+        Assert.Equal(6, entry.Count);
+        Assert.True(entry.ContainsKey("scopes"), "v3 key entry should include the scopes property");
 
         Assert.True(store.ValidateKey(result.Created.Key), "a fresh user key must validate");
     }
@@ -329,8 +331,8 @@ public class ApiKeyStoreTests : IAsyncLifetime
     public async Task CreateUserKey_TwoKeys_NeverShareASalt()
     {
         var store = CreateStore(_contentRoot, new PlainKeyProtector());
-        var first = await store.CreateUserKeyAsync("a", null);
-        var second = await store.CreateUserKeyAsync("b", null);
+        var first = await store.CreateUserKeyAsync("a", (int?)null);
+        var second = await store.CreateUserKeyAsync("b", (int?)null);
         Assert.True(first.Success && second.Success);
 
         var fileText = File.ReadAllText(UserKeysPath(_contentRoot));
@@ -363,12 +365,12 @@ public class ApiKeyStoreTests : IAsyncLifetime
             logger.AnyWarningContains("loaded EMPTY", "was rejected"),
             "the prominent invalidation warning must be logged (fail-open, store rejected)");
 
-        // Next mutation re-writes the file as v2 with ONLY the new entry.
-        var result = await store.CreateUserKeyAsync("fresh", null);
+        // Next mutation re-writes the file at CurrentUserKeysFileVersion (v3 in 0.1.1) with ONLY the new entry.
+        var result = await store.CreateUserKeyAsync("fresh", (int?)null);
         Assert.True(result.Success);
         var fileText = File.ReadAllText(UserKeysPath(_contentRoot));
         var root = (JsonObject)JsonNode.Parse(fileText)!;
-        Assert.Equal(2, root["version"]!.GetValue<int>());
+        Assert.Equal(3, root["version"]!.GetValue<int>());
         var keys = (JsonArray)root["keys"]!;
         var entry = Assert.Single(keys)! as JsonObject;
         Assert.Equal("fresh", entry!["name"]!.GetValue<string>());
@@ -461,7 +463,7 @@ public class ApiKeyStoreTests : IAsyncLifetime
     public async Task CreateUserKey_NoExpiry_ExpiresAtIsNull_AndKeyNeverExpires()
     {
         var store = CreateStore(_contentRoot, new PlainKeyProtector());
-        var result = await store.CreateUserKeyAsync("forever", null);
+        var result = await store.CreateUserKeyAsync("forever", (int?)null);
         Assert.True(result.Success);
         Assert.Null(result.Created!.ExpiresAt);
         var fileText = File.ReadAllText(UserKeysPath(_contentRoot));
@@ -473,10 +475,10 @@ public class ApiKeyStoreTests : IAsyncLifetime
     public async Task CreateUserKey_DuplicateName_ReturnsDuplicate()
     {
         var store = CreateStore(_contentRoot, new PlainKeyProtector());
-        var first = await store.CreateUserKeyAsync("dup", null);
+        var first = await store.CreateUserKeyAsync("dup", (int?)null);
         Assert.True(first.Success);
 
-        var second = await store.CreateUserKeyAsync("DUP", null); // case-insensitive
+        var second = await store.CreateUserKeyAsync("DUP", (int?)null); // case-insensitive
         Assert.False(second.Success);
         Assert.Equal(ApiKeyCreateFailure.Duplicate, second.Failure);
         Assert.Single(store.GetUserKeys());
@@ -494,7 +496,7 @@ public class ApiKeyStoreTests : IAsyncLifetime
     public async Task CreateUserKey_InvalidName_ReturnsInvalidInput(string? name)
     {
         var store = CreateStore(_contentRoot, new PlainKeyProtector());
-        var result = await store.CreateUserKeyAsync(name!, null);
+        var result = await store.CreateUserKeyAsync(name!, (int?)null);
         Assert.False(result.Success);
         Assert.Equal(ApiKeyCreateFailure.InvalidInput, result.Failure);
     }
@@ -503,7 +505,7 @@ public class ApiKeyStoreTests : IAsyncLifetime
     public async Task CreateUserKey_NameTooLong_ReturnsInvalidInput()
     {
         var store = CreateStore(_contentRoot, new PlainKeyProtector());
-        var result = await store.CreateUserKeyAsync(new string('a', 65), null);
+        var result = await store.CreateUserKeyAsync(new string('a', 65), (int?)null);
         Assert.False(result.Success);
         Assert.Equal(ApiKeyCreateFailure.InvalidInput, result.Failure);
     }
@@ -524,7 +526,7 @@ public class ApiKeyStoreTests : IAsyncLifetime
     public async Task DeleteUserKey_RemovesIt_AndUnknownNameReturnsFalse()
     {
         var store = CreateStore(_contentRoot, new PlainKeyProtector());
-        var created = (await store.CreateUserKeyAsync("gone", null)).Created!;
+        var created = (await store.CreateUserKeyAsync("gone", (int?)null)).Created!;
 
         Assert.True(await store.DeleteUserKeyAsync("GONE"));
         Assert.False(store.ValidateKey(created.Key), "the deleted key must stop validating");
@@ -680,7 +682,7 @@ public class ApiKeyStoreTests : IAsyncLifetime
     public async Task RotateDefaultKeyAsync_InvalidatesNothingElse_UserKeysSurvive()
     {
         var store = CreateStore(_contentRoot, new PlainKeyProtector());
-        var user = (await store.CreateUserKeyAsync("survivor", null)).Created!;
+        var user = (await store.CreateUserKeyAsync("survivor", (int?)null)).Created!;
         await store.RotateDefaultKeyAsync();
         Assert.True(store.ValidateKey(user.Key), "a default-key rotation must not touch user keys");
     }
@@ -699,7 +701,7 @@ public class ApiKeyStoreTests : IAsyncLifetime
 
         var store = CreateStore(_contentRoot, new PlainKeyProtector());
         _ = store.GetDefaultKey();
-        var created = (await store.CreateUserKeyAsync("perm", null)).Created!;
+        var created = (await store.CreateUserKeyAsync("perm", (int?)null)).Created!;
         _ = created;
 
         var expected = UnixFileMode.UserRead | UnixFileMode.UserWrite;
