@@ -146,7 +146,8 @@ public sealed partial class OllamaNodeAddFormViewModel : ObservableObject
             return (null!, error!);
         }
 
-        if (!TargetFieldValidator.ValidateSshUser(SshUser, out error))
+        var sshUser = SshUser.Trim();
+        if (!TargetFieldValidator.ValidateSshUser(sshUser, out error))
         {
             return (null!, error!);
         }
@@ -169,7 +170,7 @@ public sealed partial class OllamaNodeAddFormViewModel : ObservableObject
             Provider: null,
             Models: null,
             PowerWatts: null,
-            SshUser: string.IsNullOrWhiteSpace(SshUser) ? null : SshUser,
+            SshUser: sshUser.Length == 0 ? null : sshUser,
             SshPort: TargetFieldValidator.ParseSshPort(SshPort)), null);
     }
 

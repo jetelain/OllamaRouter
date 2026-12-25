@@ -1018,20 +1018,34 @@ internal sealed class LocalOllamaConfigurator
 
     private static bool RunningOllamaProcess()
     {
+        var found = false;
         try
         {
-            return Process.GetProcesses().Any(p =>
+            foreach (var p in Process.GetProcesses())
             {
-                var name = p.ProcessName;
-                p.Dispose();
-                return name.Equals("ollama", StringComparison.OrdinalIgnoreCase)
-                    || name.Equals("Ollama", StringComparison.OrdinalIgnoreCase);
-            });
+                try
+                {
+                    if (!found && string.Equals(p.ProcessName, "ollama", StringComparison.OrdinalIgnoreCase))
+                    {
+                        found = true;
+                    }
+                }
+                catch (Exception)
+                {
+                    // Process may have exited between enumeration and inspection.
+                }
+                finally
+                {
+                    p.Dispose();
+                }
+            }
         }
         catch (Exception)
         {
             return false;
         }
+
+        return found;
     }
 
     private static IReadOnlyList<string> DefaultProcessNames(string name)

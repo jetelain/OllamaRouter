@@ -214,7 +214,7 @@ public sealed partial class ExternalProviderAddFormViewModel : ObservableObject
             MaxParallel: 1,
             TestConnectionFirst: TestConnectionFirst,
             Type: "openai",
-            ApiKey: string.IsNullOrWhiteSpace(ApiKey) ? null : ApiKey,
+            ApiKey: string.IsNullOrWhiteSpace(ApiKey) ? null : ApiKey.Trim(),
             Provider: string.IsNullOrWhiteSpace(Provider) ? null : Provider.Trim(),
             HardwareHint: null,
             Models: null,

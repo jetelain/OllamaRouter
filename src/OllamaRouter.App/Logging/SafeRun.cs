@@ -1,3 +1,4 @@
+using OllamaRouter.App.ViewModels;
 using Serilog;
 
 namespace OllamaRouter.App.Logging;
@@ -50,14 +51,29 @@ internal static class SafeRun
         catch (Exception ex)
         {
             logger.Error(ex, "Uncaught exception in async-void UI handler");
+            if (surfaceError is null)
+            {
+                return;
+            }
+
             try
             {
-                surfaceError?.Invoke(ex.Message);
+                AppUiThread.InvokeOrPost(() =>
+                {
+                    try
+                    {
+                        surfaceError(ex.Message);
+                    }
+                    catch
+                    {
+                        // A surfacing fault must never mask the log entry (AC4: the log line is
+                        // the durable record; the message surface is best-effort UX).
+                    }
+                });
             }
             catch
             {
-                // A surfacing fault must never mask the log entry (AC4: the log line is
-                // the durable record; the message surface is best-effort UX).
+                // Best-effort UI dispatch (e.g. dispatcher unavailable during shutdown).
             }
         }
     }
