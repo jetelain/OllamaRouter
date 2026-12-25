@@ -164,15 +164,15 @@ public static class RouterRecommendationEndpoints
             throw new NotSupportedException("The recommendation store does not expose a persistence path.");
         }
 
-        var path = fileStore.FilePath;
-        var directory = Path.GetDirectoryName(Path.GetFullPath(path));
+        var fullPath = Path.GetFullPath(fileStore.FilePath);
+        var directory = Path.GetDirectoryName(fullPath);
         if (!string.IsNullOrEmpty(directory))
         {
             Directory.CreateDirectory(directory);
         }
 
-        var tempPath = Path.Combine(directory!, path + ".tmp");
+        var tempPath = fullPath + ".tmp";
         File.WriteAllText(tempPath, JsonSerializer.Serialize(matrix, OllamaRouterJsonSerializerContext.Default.FleetRecommendations));
-        File.Move(tempPath, path, overwrite: true);
+        File.Move(tempPath, fullPath, overwrite: true);
     }
 }

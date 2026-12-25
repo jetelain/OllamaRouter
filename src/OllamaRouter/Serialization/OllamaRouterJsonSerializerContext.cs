@@ -70,6 +70,7 @@ namespace OllamaRouter.Serialization;
 [JsonSerializable(typeof(OllamaDaemonPullRequest))]
 [JsonSerializable(typeof(OllamaDaemonCreateRequest))]
 [JsonSerializable(typeof(OllamaDaemonCreateParameters))]
+[JsonSerializable(typeof(OllamaDaemonDeleteRequest))]
 [JsonSerializable(typeof(OllamaDaemonLineEvent))]
 [JsonSerializable(typeof(RouterCartographyResponse))]
 [JsonSerializable(typeof(CartographyNodeRow))]

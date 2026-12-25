@@ -36,11 +36,10 @@ param(
     [string]$Configuration = "Release",
     [string]$Runtime = "win-x64",
     [string]$InstallDir = $(
-        $localApp = [System.Environment]::GetFolderPath([System.Environment+SpecialFolder]::LocalApplicationData)
-        if ([string]::IsNullOrWhiteSpace($localApp)) {
-            Join-Path $HOME ".ollamarouter"
+        if ([System.OperatingSystem]::IsWindows()) {
+            Join-Path ([System.Environment]::GetFolderPath([System.Environment+SpecialFolder]::LocalApplicationData)) "OllamaRouter"
         } else {
-            Join-Path $localApp "OllamaRouter"
+            Join-Path $HOME ".ollamarouter"
         }
     ),
     [string]$StateDir = "",
@@ -277,7 +276,7 @@ foreach ($binaryName in @("ollamarouter-server", "ollamarouter", "ollamarouter-a
         throw "Published binary not found in $InstallDir : $publishedBinary"
     }
 }
-Set-Content -Path (Join-Path $InstallDir "VERSION") -Value "$version`n"
+[System.IO.File]::WriteAllText((Join-Path $InstallDir "VERSION"), "$version`n", [System.Text.UTF8Encoding]::new($false))
 
 # 7. Register the ollamarouter:// protocol handler (user-scoped, NO elevation required; best effort, non-fatal)
 $protocolRegistered = $false
@@ -396,7 +395,37 @@ $installWebCmd = Join-Path $InstallDir "ollamarouter-web.cmd"
 if (Test-Path $installWebCmd) {
     Remove-Item -Path $installWebCmd -Force -ErrorAction SilentlyContinue
 }
-Set-Content -Path $binBash -Value $binBashContent -Encoding UTF8 -NoNewline
+$utf8NoBom = [System.Text.UTF8Encoding]::new($false)
+$binBashContentLf = ($binBashContent -replace "`r`n", "`n") + "`n"
+[System.IO.File]::WriteAllText($binBash, $binBashContentLf, $utf8NoBom)
+
+if (-not [System.OperatingSystem]::IsWindows()) {
+    $binAppBash = Join-Path $BinDir "ollamarouter-app"
+    $binAppBashContent = @"
+#!/usr/bin/env bash
+DIR="`$( cd "`$( dirname "`${BASH_SOURCE[0]}" )" && pwd )"
+cd "`$DIR/.."
+if [ -f "`$DIR/../ollamarouter-app.exe" ]; then
+    "`$DIR/../ollamarouter-app.exe" "`$@"
+elif [ -f "`$DIR/../ollamarouter-app" ]; then
+    "`$DIR/../ollamarouter-app" "`$@"
+fi
+"@
+    $binAppBashContentLf = ($binAppBashContent -replace "`r`n", "`n") + "`n"
+    [System.IO.File]::WriteAllText($binAppBash, $binAppBashContentLf, $utf8NoBom)
+
+    foreach ($execPath in @(
+        (Join-Path $InstallDir "ollamarouter-server"),
+        (Join-Path $InstallDir "ollamarouter"),
+        (Join-Path $InstallDir "ollamarouter-app"),
+        $binBash,
+        $binAppBash
+    )) {
+        if (Test-Path $execPath) {
+            & chmod +x $execPath
+        }
+    }
+}
 
 # Idempotent User PATH update for BinDir
 $pathAdded = $false

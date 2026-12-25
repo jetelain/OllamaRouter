@@ -39,7 +39,7 @@ namespace OllamaRouter.Client.Process;
 /// escapes into the app's crash-capture hooks).
 /// </para>
 /// </summary>
-public sealed class OllamaRouterDaemonLauncher : IOllamaRouterDaemonLauncher
+public sealed class OllamaRouterDaemonLauncher : IOllamaRouterDaemonLauncher, IDisposable
 {
     /// <summary>The default daemon base URL (the conventional Ollama port, loopback).</summary>
     public static readonly Uri DefaultBaseUrl = new("http://127.0.0.1:11434/");
@@ -101,6 +101,7 @@ public sealed class OllamaRouterDaemonLauncher : IOllamaRouterDaemonLauncher
     }
 
     private readonly IOllamaRouterApiClient _client;
+    private readonly bool _ownsClient;
     private readonly string? _installDirectory;
     private readonly TimeSpan _probeTimeout;
     private readonly TimeSpan _startPollInterval;
@@ -110,6 +111,7 @@ public sealed class OllamaRouterDaemonLauncher : IOllamaRouterDaemonLauncher
     private readonly object _gate = new();
 
     private RouterDaemonProcess? _trackedProcess;
+    private bool _disposed;
 
     /// <summary>
     /// Test seam: replaces the real <c>Process.Start</c> + adapter. Tests NEVER start real
@@ -151,6 +153,7 @@ public sealed class OllamaRouterDaemonLauncher : IOllamaRouterDaemonLauncher
         TimeSpan? stopExitTimeout = null)
         : this(
             new OllamaRouterApiClient(baseUrl ?? DefaultBaseUrl, apiKey, keyReader, httpClient),
+            ownsClient: true,
             installDirectory,
             probeTimeout,
             startPollInterval,
@@ -170,13 +173,57 @@ public sealed class OllamaRouterDaemonLauncher : IOllamaRouterDaemonLauncher
         TimeSpan? startPollInterval = null,
         TimeSpan? startTimeout = null,
         TimeSpan? stopExitTimeout = null)
+        : this(client, ownsClient: false, installDirectory, probeTimeout, startPollInterval, startTimeout, stopExitTimeout)
+    {
+    }
+
+    private OllamaRouterDaemonLauncher(
+        IOllamaRouterApiClient client,
+        bool ownsClient,
+        string? installDirectory,
+        TimeSpan? probeTimeout,
+        TimeSpan? startPollInterval,
+        TimeSpan? startTimeout,
+        TimeSpan? stopExitTimeout)
     {
         _client = client ?? throw new ArgumentNullException(nameof(client));
+        _ownsClient = ownsClient;
         _installDirectory = string.IsNullOrWhiteSpace(installDirectory) ? null : installDirectory;
         _probeTimeout = RequirePositive(probeTimeout ?? TimeSpan.FromSeconds(2), "probeTimeout");
         _startPollInterval = RequirePositive(startPollInterval ?? TimeSpan.FromMilliseconds(250), "startPollInterval");
         _startTimeout = RequirePositive(startTimeout ?? TimeSpan.FromSeconds(15), "startTimeout");
         _stopExitTimeout = RequirePositive(stopExitTimeout ?? TimeSpan.FromSeconds(10), "stopExitTimeout");
+    }
+
+    /// <inheritdoc />
+    public void Dispose()
+    {
+        RouterDaemonProcess? tracked;
+        lock (_gate)
+        {
+            if (_disposed)
+            {
+                return;
+            }
+
+            _disposed = true;
+            tracked = _trackedProcess;
+            _trackedProcess = null;
+        }
+
+        try
+        {
+            tracked?.Dispose();
+        }
+        catch (Exception)
+        {
+            // Best-effort handle cleanup.
+        }
+
+        if (_ownsClient && _client is IDisposable disposableClient)
+        {
+            disposableClient.Dispose();
+        }
     }
 
     private static TimeSpan RequirePositive(TimeSpan value, string name) =>
@@ -311,6 +358,11 @@ public sealed class OllamaRouterDaemonLauncher : IOllamaRouterDaemonLauncher
                 {
                     lock (_gate)
                     {
+                        if (_disposed)
+                        {
+                            throw new ObjectDisposedException(nameof(OllamaRouterDaemonLauncher));
+                        }
+
                         _trackedProcess = process;
                     }
 
@@ -399,23 +451,27 @@ public sealed class OllamaRouterDaemonLauncher : IOllamaRouterDaemonLauncher
 
         // Redirected-but-discarded streams: a fully detached child with NO console window,
         // NO shell and NO pipe-backpressure deadlock (the daemon writes its own Serilog file
-        // logs; console output is expendable). The drain task keeps consuming the pipe buffers
-        // until the child exits (equivalent to Stream.DiscardBuffer, which is not exposed in
-        // the .NET 10 BCL).
-        _ = Task.Run(() =>
-        {
-            try
-            {
-                process.StandardOutput.ReadToEnd();
-                process.StandardError.ReadToEnd();
-            }
-            catch (Exception)
-            {
-                // Best-effort drain: the process handle can be released while draining
-                // (failure-path kill + dispose), which disposes the redirected pipes.
-            }
-        });
+        // logs; console output is expendable). Drain stdout and stderr concurrently so a
+        // chatty stderr never blocks stdout EOF (or vice versa).
+        _ = Task.Run(() => DrainStream(process.StandardOutput));
+        _ = Task.Run(() => DrainStream(process.StandardError));
         return new ProcessAdapter(process);
+    }
+
+    private static void DrainStream(StreamReader reader)
+    {
+        try
+        {
+            var buffer = new char[4096];
+            while (reader.Read(buffer, 0, buffer.Length) > 0)
+            {
+            }
+        }
+        catch (Exception)
+        {
+            // Best-effort drain: the process handle can be released while draining
+            // (failure-path kill + dispose), which disposes the redirected pipes.
+        }
     }
 
     // ------------------------------------------------------------------

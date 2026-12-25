@@ -304,6 +304,24 @@ public sealed class TargetLivenessService(
     }
 
     /// <summary>
+    /// Probes a candidate target directly without requiring it to be present in
+    /// <see cref="OllamaRouterOptions.Targets"/> (used by <c>POST /api/router/targets</c>
+    /// so an unverified or unreachable target is never exposed in live options).
+    /// </summary>
+    internal async Task<(TargetLivenessState State, long? LatencyMs)> ProbeCandidateAsync(
+        OllamaTargetOptions candidate,
+        CancellationToken cancellationToken = default)
+    {
+        var outcome = await ProbeOnceAsync(candidate, cancellationToken).ConfigureAwait(false);
+        return outcome.Outcome switch
+        {
+            ProbeOutcome.Success => (TargetLivenessState.Online, outcome.LatencyMs),
+            ProbeOutcome.Canceled => (TargetLivenessState.Unknown, null),
+            _ => (TargetLivenessState.Offline, null)
+        };
+    }
+
+    /// <summary>
     /// Performs one liveness probe and classifies the outcome into a
     /// <see cref="ProbeOutcome"/>: <c>GET {Url}/</c> for Ollama-type targets and
     /// <c>GET {base}/models</c> (with <c>Authorization: Bearer {ApiKey}</c> when a key is
@@ -315,9 +333,11 @@ public sealed class TargetLivenessService(
     /// maps to an outcome so the probe loop and the middleware gate can rely on it. On
     /// success the elapsed probe duration (milliseconds) is reported for latency reporting.
     /// </summary>
-    private async Task<(ProbeOutcome Outcome, long? LatencyMs)> ProbeOnceAsync(RoutingTarget target, CancellationToken cancellationToken)
+    private Task<(ProbeOutcome Outcome, long? LatencyMs)> ProbeOnceAsync(RoutingTarget target, CancellationToken cancellationToken)
+        => ProbeOnceAsync(GetTargetOptions(target), cancellationToken);
+
+    private async Task<(ProbeOutcome Outcome, long? LatencyMs)> ProbeOnceAsync(OllamaTargetOptions? targetOptions, CancellationToken cancellationToken)
     {
-        var targetOptions = GetTargetOptions(target);
         var url = targetOptions?.Url;
         if (url is null)
         {

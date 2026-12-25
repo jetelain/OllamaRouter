@@ -9,10 +9,30 @@ using OllamaRouter.Services.Process;
 using Serilog;
 using Serilog.Events;
 
-Console.OutputEncoding = Encoding.UTF8;
-Console.Title = "Ollama Router";
+try
+{
+    Console.OutputEncoding = Encoding.UTF8;
+}
+catch (IOException)
+{
+}
 
-var builder = WebApplication.CreateBuilder(args);
+if (!Console.IsOutputRedirected && !Console.IsInputRedirected)
+{
+    try
+    {
+        Console.Title = "Ollama Router";
+    }
+    catch (Exception ex) when (ex is IOException or PlatformNotSupportedException)
+    {
+    }
+}
+
+var builder = WebApplication.CreateBuilder(new WebApplicationOptions
+{
+    Args = args,
+    ContentRootPath = ResolveContentRootPath(args)
+});
 
 Microsoft.Extensions.Logging.ILogger? appLogger = null;
 
@@ -108,6 +128,42 @@ app.Lifetime.ApplicationStarted.Register(() =>
 
 // Listen on the configured address (defaults to the standard Ollama port).
 app.Run(ollamaOptions.BindAddress);
+
+static string ResolveContentRootPath(string[] args)
+{
+    for (var i = 0; i < args.Length; i++)
+    {
+        var arg = args[i];
+        if (arg.StartsWith("--contentRoot=", StringComparison.OrdinalIgnoreCase))
+        {
+            var value = arg["--contentRoot=".Length..];
+            if (!string.IsNullOrWhiteSpace(value))
+            {
+                return value;
+            }
+        }
+        else if (string.Equals(arg, "--contentRoot", StringComparison.OrdinalIgnoreCase) &&
+                 i + 1 < args.Length &&
+                 !string.IsNullOrWhiteSpace(args[i + 1]))
+        {
+            return args[i + 1];
+        }
+    }
+
+    var envRoot = Environment.GetEnvironmentVariable("ASPNETCORE_CONTENTROOT");
+    if (!string.IsNullOrWhiteSpace(envRoot))
+    {
+        return envRoot;
+    }
+
+    envRoot = Environment.GetEnvironmentVariable("DOTNET_CONTENTROOT");
+    if (!string.IsNullOrWhiteSpace(envRoot))
+    {
+        return envRoot;
+    }
+
+    return AppContext.BaseDirectory;
+}
 
 static void ApplyLogLevelsFromConfiguration(LoggerConfiguration lc, IConfiguration configuration)
 {

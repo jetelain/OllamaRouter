@@ -9,6 +9,7 @@ using OllamaRouter.Serialization;
 using OllamaRouter.Services.Catalog;
 using OllamaRouter.Services.Monitoring;
 using OllamaRouter.Services.Routing;
+using System.Runtime.CompilerServices;
 using System.Text.Json;
 using System.Text.RegularExpressions;
 
@@ -30,6 +31,11 @@ public static class RouterTargetsEndpoints
     /// </summary>
     internal static readonly Regex SshUserPattern =
         new("^[A-Za-z0-9._-]{1,64}$", RegexOptions.Compiled | RegexOptions.CultureInvariant);
+
+    private static readonly ConditionalWeakTable<IOptionsMonitor<OllamaRouterOptions>, SemaphoreSlim> MutationGates = new();
+
+    private static SemaphoreSlim GetMutationGate(IOptionsMonitor<OllamaRouterOptions> options)
+        => MutationGates.GetValue(options, static _ => new SemaphoreSlim(1, 1));
 
     /// <summary>
     /// Maps the target provisioning endpoints (<c>POST/PUT/DELETE /api/router/targets[/{name}]</c>).
@@ -130,7 +136,6 @@ public static class RouterTargetsEndpoints
             return AddTargetFailure("invalid or missing target body", StatusCodes.Status400BadRequest);
         }
 
-        var effectiveTargets = options.CurrentValue.GetEffectiveTargets();
         // JSON omission of a non-nullable string field deserializes to null at runtime,
         // so the null-fallbacks are defensive (and keep the 400 path deterministic).
         var name = addRequest.Name?.Trim() ?? string.Empty;
@@ -203,21 +208,11 @@ public static class RouterTargetsEndpoints
             return AddTargetFailure("sshPort must be between 1 and 65535", StatusCodes.Status400BadRequest);
         }
 
-        if (effectiveTargets.Any(t => string.Equals(t.Name, name, StringComparison.OrdinalIgnoreCase)))
-        {
-            return AddTargetFailure(
-                $"a target named '{name}' already exists", StatusCodes.Status409Conflict);
-        }
-
         var normalizedUrl = url.ToString().TrimEnd('/');
         var normalizedProvider = string.IsNullOrWhiteSpace(provider) ? null : provider.Trim();
         var modelsList = ToTargetModelConfigs(declaredModels);
 
-        // The candidate list for the probe + the eventual persist (in-memory order =
-        // effective targets + the new one).
-        var newTargets = new List<OllamaTargetOptions>(effectiveTargets.Count + 1);
-        newTargets.AddRange(effectiveTargets);
-        newTargets.Add(new OllamaTargetOptions
+        var candidateTarget = new OllamaTargetOptions
         {
             Name = name,
             Url = normalizedUrl,
@@ -233,127 +228,147 @@ public static class RouterTargetsEndpoints
             PowerWatts = addRequest.PowerWatts,
             SshUser = addSshUser,
             SshPort = addRequest.SshPort
-        });
+        };
 
-        // Immediate liveness probe (coalesced, bounded by the probe client timeout). Skipped
-        // when testConnectionFirst is false or the liveness service is not resolvable
-        // (minimal hosts): the target is still added.
-        // The liveness service resolves the probe URL from the live options, so the new target
-        // is applied to memory FIRST (temporarily): on probe failure or persistence failure the
-        // previous list is restored — a 422/500 never leaves the new target in memory (the
-        // file is only written by the persistence service, which runs last).
-        var connectionTested = false;
-        var livenessState = TargetLivenessState.Unknown;
-        long? latencyMs = null;
-        var liveness = serviceProvider.GetService<ITargetLivenessService>();
-        if (addRequest.TestConnectionFirst && liveness is not null)
+        // Serialize read-modify-write across concurrent target CRUD requests (per router instance).
+        var gate = GetMutationGate(options);
+        await gate.WaitAsync(cancellationToken).ConfigureAwait(false);
+        try
         {
-            connectionTested = true;
-            var current = options.CurrentValue;
-            current.Targets = new List<OllamaTargetOptions>(newTargets);
-            try
+            var effectiveTargets = options.CurrentValue.GetEffectiveTargets();
+            if (effectiveTargets.Any(t => string.Equals(t.Name, name, StringComparison.OrdinalIgnoreCase)))
             {
-                livenessState = await liveness.EnsureKnownAsync(new RoutingTarget(name), cancellationToken).ConfigureAwait(false);
-            }
-            catch
-            {
-                livenessState = TargetLivenessState.Offline;
+                return AddTargetFailure(
+                    $"a target named '{name}' already exists", StatusCodes.Status409Conflict);
             }
 
-            latencyMs = liveness.GetEntries()?.GetValueOrDefault(new RoutingTarget(name))?.LastProbeLatencyMs;
-
-            if (livenessState == TargetLivenessState.Offline)
+            // Probe reachability WITHOUT mutating live options.CurrentValue.Targets so an
+            // unverified or unreachable target is never visible to concurrent readers or left
+            // behind on failure.
+            var connectionTested = false;
+            var livenessState = TargetLivenessState.Unknown;
+            long? latencyMs = null;
+            var liveness = serviceProvider.GetService<ITargetLivenessService>();
+            if (addRequest.TestConnectionFirst && liveness is not null)
             {
-                current.Targets = new List<OllamaTargetOptions>(effectiveTargets);
-                return Results.Json(new AddTargetResponse(
-                    false,
-                    connectionTested,
-                    livenessState.ToString(),
-                    0,
-                    null,
-                    latencyMs,
-                    $"Connection test failed: target '{name}' at {normalizedUrl} is unreachable " +
-                        "(liveness: Offline). Retry with testConnectionFirst: false to add it anyway."),
-                    OllamaRouterJsonSerializerContext.Default.AddTargetResponse,
-                    statusCode: StatusCodes.Status422UnprocessableEntity);
-            }
-        }
-
-        // Seed the model catalog (bounded by the catalog client's 4 s timeout; fail-soft: a
-        // discovery hiccup never blocks the add — the liveness rejoin auto-refresh covers it).
-        // Non-Ollama targets (task #61) have a SYNTHETIC catalog: the seed count is the
-        // declared roster size (no /api/tags probe — the provider does not speak it).
-        var modelsDiscovered = 0;
-        if (targetType == TargetType.OpenAI)
-        {
-            modelsDiscovered = modelsList.Count;
-        }
-        else
-        {
-            var catalog = serviceProvider.GetService<IModelCatalogCacheService>();
-            if (catalog is not null)
-            {
+                connectionTested = true;
                 try
                 {
-                    modelsDiscovered = (await catalog.RefreshAsync(normalizedUrl, cancellationToken).ConfigureAwait(false)).Count;
+                    if (liveness is TargetLivenessService concreteLiveness)
+                    {
+                        (livenessState, latencyMs) = await concreteLiveness
+                            .ProbeCandidateAsync(candidateTarget, cancellationToken)
+                            .ConfigureAwait(false);
+                    }
+                    else
+                    {
+                        livenessState = await liveness
+                            .EnsureKnownAsync(new RoutingTarget(name), cancellationToken)
+                            .ConfigureAwait(false);
+                        latencyMs = liveness.GetEntries()?.GetValueOrDefault(new RoutingTarget(name))?.LastProbeLatencyMs;
+                    }
+                }
+                catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+                {
+                    throw;
                 }
                 catch
                 {
-                    modelsDiscovered = 0;
+                    livenessState = TargetLivenessState.Offline;
+                }
+
+                cancellationToken.ThrowIfCancellationRequested();
+
+                if (livenessState == TargetLivenessState.Offline)
+                {
+                    return Results.Json(new AddTargetResponse(
+                        false,
+                        connectionTested,
+                        livenessState.ToString(),
+                        0,
+                        null,
+                        latencyMs,
+                        $"Connection test failed: target '{name}' at {normalizedUrl} is unreachable " +
+                            "(liveness: Offline). Retry with testConnectionFirst: false to add it anyway."),
+                        OllamaRouterJsonSerializerContext.Default.AddTargetResponse,
+                        statusCode: StatusCodes.Status422UnprocessableEntity);
                 }
             }
-        }
 
-        var persistence = serviceProvider.GetService<IRouterConfigPersistence>();
-        if (persistence is null)
-        {
-            if (connectionTested)
+            // Seed the model catalog (bounded by the catalog client's 4 s timeout; fail-soft: a
+            // discovery hiccup never blocks the add — the liveness rejoin auto-refresh covers it).
+            // Non-Ollama targets (task #61) have a SYNTHETIC catalog: the seed count is the
+            // declared roster size (no /api/tags probe — the provider does not speak it).
+            var modelsDiscovered = 0;
+            if (targetType == TargetType.OpenAI)
             {
-                options.CurrentValue.Targets = new List<OllamaTargetOptions>(effectiveTargets); // roll back the temp apply
+                modelsDiscovered = modelsList.Count;
+            }
+            else
+            {
+                var catalog = serviceProvider.GetService<IModelCatalogCacheService>();
+                if (catalog is not null)
+                {
+                    try
+                    {
+                        modelsDiscovered = (await catalog.RefreshAsync(normalizedUrl, cancellationToken).ConfigureAwait(false)).Count;
+                    }
+                    catch
+                    {
+                        modelsDiscovered = 0;
+                    }
+                }
             }
 
-            return AddTargetFailure(
-                "router configuration persistence is not available in this host", StatusCodes.Status500InternalServerError);
-        }
+            var newTargets = new List<OllamaTargetOptions>(effectiveTargets.Count + 1);
+            newTargets.AddRange(effectiveTargets);
+            newTargets.Add(candidateTarget);
 
-        var result = await persistence.PersistTargetsAsync(newTargets, cancellationToken).ConfigureAwait(false);
-        if (!result.Success)
-        {
-            if (connectionTested)
+            var persistence = serviceProvider.GetService<IRouterConfigPersistence>();
+            if (persistence is null)
             {
-                options.CurrentValue.Targets = new List<OllamaTargetOptions>(effectiveTargets); // file write failed: roll back
+                return AddTargetFailure(
+                    "router configuration persistence is not available in this host", StatusCodes.Status500InternalServerError);
             }
 
-            return AddTargetFailure(
-                $"failed to persist target: {result.Error}", StatusCodes.Status500InternalServerError);
-        }
+            var result = await persistence.PersistTargetsAsync(newTargets, cancellationToken).ConfigureAwait(false);
+            if (!result.Success)
+            {
+                return AddTargetFailure(
+                    $"failed to persist target: {result.Error}", StatusCodes.Status500InternalServerError);
+            }
 
-        return Results.Json(new AddTargetResponse(
-            true,
-            connectionTested,
-            livenessState.ToString(),
-            modelsDiscovered,
-            new RouterTargetConfigDto(
-                name,
-                normalizedUrl,
+            return Results.Json(new AddTargetResponse(
                 true,
-                hardwareHint,
-                maxParallel,
-                targetType.ToString().ToLowerInvariant(),
-                normalizedProvider,
-                modelsList.Count > 0
-                    ? modelsList.Select(m => new TargetModelDto(m.Name, m.ContextLength, m.Quantization)).ToList()
-                    : null,
-                !string.IsNullOrWhiteSpace(apiKey),
-                addRequest.PowerWatts,
-                addSshUser,
-                addRequest.SshPort,
-                // AddTargetRequest cannot set maxVramMB (task #153: the override is
-                // config-file-managed) → echo JSON null.
-                null),
-            latencyMs),
-            OllamaRouterJsonSerializerContext.Default.AddTargetResponse,
-            statusCode: StatusCodes.Status201Created);
+                connectionTested,
+                livenessState.ToString(),
+                modelsDiscovered,
+                new RouterTargetConfigDto(
+                    name,
+                    normalizedUrl,
+                    true,
+                    hardwareHint,
+                    maxParallel,
+                    targetType.ToString().ToLowerInvariant(),
+                    normalizedProvider,
+                    modelsList.Count > 0
+                        ? modelsList.Select(m => new TargetModelDto(m.Name, m.ContextLength, m.Quantization)).ToList()
+                        : null,
+                    !string.IsNullOrWhiteSpace(apiKey),
+                    addRequest.PowerWatts,
+                    addSshUser,
+                    addRequest.SshPort,
+                    // AddTargetRequest cannot set maxVramMB (task #153: the override is
+                    // config-file-managed) → echo JSON null.
+                    null),
+                latencyMs),
+                OllamaRouterJsonSerializerContext.Default.AddTargetResponse,
+                statusCode: StatusCodes.Status201Created);
+        }
+        finally
+        {
+            gate.Release();
+        }
     }
 
     /// <summary>
@@ -457,121 +472,130 @@ public static class RouterTargetsEndpoints
             return UpdateTargetFailure("maxParallel must be >= 1", StatusCodes.Status400BadRequest);
         }
 
-        var effectiveTargets = options.CurrentValue.GetEffectiveTargets();
-        var index = Array.FindIndex(effectiveTargets.ToArray(), t =>
-            string.Equals(t.Name, name, StringComparison.OrdinalIgnoreCase));
-        if (index < 0)
+        var gate = GetMutationGate(options);
+        await gate.WaitAsync(cancellationToken).ConfigureAwait(false);
+        try
         {
-            return UpdateTargetFailure($"target not found: {name}", StatusCodes.Status404NotFound);
-        }
-
-        var updated = CopyTargetOptions(effectiveTargets[index]);
-        if (normalizedUrl is not null)
-        {
-            updated.Url = normalizedUrl;
-        }
-        if (updateRequest.Enabled is { } enabled)
-        {
-            updated.Enabled = enabled;
-        }
-        if (updateRequest.HardwareHint is { } hardwareHint)
-        {
-            updated.HardwareHint = string.IsNullOrWhiteSpace(hardwareHint) ? null : hardwareHint.Trim();
-        }
-        if (updateRequest.MaxParallel is { } parallel)
-        {
-            updated.MaxParallel = parallel;
-        }
-
-        // Task #61 heterogeneous fields (partial-update semantics: null/absent = no change).
-        if (typeProvided)
-        {
-            updated.Type = targetTypeValue;
-        }
-
-        if (updateRequest.ApiKey is { } updateApiKey)
-        {
-            // "" (or blank) clears the key; a non-blank value is trimmed. An apiKey can only be
-            // set (non-blank) when the EFFECTIVE type (the request's when provided, otherwise the
-            // target's existing one) is 'openai'.
-            var effectiveType = typeProvided ? targetTypeValue : updated.Type;
-            if (!string.IsNullOrWhiteSpace(updateApiKey) && effectiveType != TargetType.OpenAI)
+            var effectiveTargets = options.CurrentValue.GetEffectiveTargets();
+            var index = Array.FindIndex(effectiveTargets.ToArray(), t =>
+                string.Equals(t.Name, name, StringComparison.OrdinalIgnoreCase));
+            if (index < 0)
             {
-                return UpdateTargetFailure(
-                    "apiKey can only be set on targets of type 'openai'", StatusCodes.Status400BadRequest);
+                return UpdateTargetFailure($"target not found: {name}", StatusCodes.Status404NotFound);
             }
 
-            updated.ApiKey = string.IsNullOrWhiteSpace(updateApiKey) ? null : updateApiKey.Trim();
-        }
+            var updated = CopyTargetOptions(effectiveTargets[index]);
+            if (normalizedUrl is not null)
+            {
+                updated.Url = normalizedUrl;
+            }
+            if (updateRequest.Enabled is { } enabled)
+            {
+                updated.Enabled = enabled;
+            }
+            if (updateRequest.HardwareHint is { } hardwareHint)
+            {
+                updated.HardwareHint = string.IsNullOrWhiteSpace(hardwareHint) ? null : hardwareHint.Trim();
+            }
+            if (updateRequest.MaxParallel is { } parallel)
+            {
+                updated.MaxParallel = parallel;
+            }
 
-        if (updateRequest.Provider is { } updateProvider)
+            // Task #61 heterogeneous fields (partial-update semantics: null/absent = no change).
+            if (typeProvided)
+            {
+                updated.Type = targetTypeValue;
+            }
+
+            if (updateRequest.ApiKey is { } updateApiKey)
+            {
+                // "" (or blank) clears the key; a non-blank value is trimmed. An apiKey can only be
+                // set (non-blank) when the EFFECTIVE type (the request's when provided, otherwise the
+                // target's existing one) is 'openai'.
+                var effectiveType = typeProvided ? targetTypeValue : updated.Type;
+                if (!string.IsNullOrWhiteSpace(updateApiKey) && effectiveType != TargetType.OpenAI)
+                {
+                    return UpdateTargetFailure(
+                        "apiKey can only be set on targets of type 'openai'", StatusCodes.Status400BadRequest);
+                }
+
+                updated.ApiKey = string.IsNullOrWhiteSpace(updateApiKey) ? null : updateApiKey.Trim();
+            }
+
+            if (updateRequest.Provider is { } updateProvider)
+            {
+                updated.Provider = string.IsNullOrWhiteSpace(updateProvider) ? null : updateProvider.Trim();
+            }
+
+            if (updateRequest.Models is { } updateModels)
+            {
+                updated.Models = ToTargetModelConfigs(updateModels);
+            }
+
+            // Task #84: node power-draw override (null/absent = no change; clearing a previously
+            // set override is done by editing config/config.json — STJ cannot distinguish an
+            // explicit JSON null from an absent key).
+            if (updateRequest.PowerWatts is { } powerWatts)
+            {
+                updated.PowerWatts = powerWatts;
+            }
+
+            // Task #143: ssh credential (null/absent = no change; ""/blank clears the user; a
+            // non-blank value was validated above; sshPort copied verbatim when present —
+            // clearing a set port = edit config/config.json, the documented powerWatts precedent).
+            if (updateRequest.SshUser is { } updateSshUser)
+            {
+                updated.SshUser = string.IsNullOrWhiteSpace(updateSshUser) ? null : updateSshUser;
+            }
+
+            if (updateRequest.SshPort is { } updateSshPort)
+            {
+                updated.SshPort = updateSshPort;
+            }
+
+            var newTargets = effectiveTargets.ToList();
+            newTargets[index] = updated;
+
+            var persistence = serviceProvider.GetService<IRouterConfigPersistence>();
+            if (persistence is null)
+            {
+                return UpdateTargetFailure(
+                    "router configuration persistence is not available in this host", StatusCodes.Status500InternalServerError);
+            }
+
+            var result = await persistence.PersistTargetsAsync(newTargets, cancellationToken).ConfigureAwait(false);
+            if (!result.Success)
+            {
+                return UpdateTargetFailure(
+                    $"failed to persist target: {result.Error}", StatusCodes.Status500InternalServerError);
+            }
+
+            return Results.Json(new UpdateTargetResponse(
+                true,
+                $"Target '{updated.Name}' updated successfully.",
+                new RouterTargetConfigDto(
+                    updated.Name ?? name,
+                    updated.Url ?? string.Empty,
+                    updated.Enabled,
+                    updated.HardwareHint,
+                    updated.MaxParallel,
+                    updated.Type.ToString().ToLowerInvariant(),
+                    updated.Provider,
+                    updated.Models is { Count: > 0 } updatedModels
+                        ? updatedModels.Select(m => new TargetModelDto(m.Name, m.ContextLength, m.Quantization)).ToList()
+                        : null,
+                    !string.IsNullOrWhiteSpace(updated.ApiKey),
+                    updated.PowerWatts,
+                    updated.SshUser,
+                    updated.SshPort,
+                    updated.MaxVramMB)),
+                OllamaRouterJsonSerializerContext.Default.UpdateTargetResponse);
+        }
+        finally
         {
-            updated.Provider = string.IsNullOrWhiteSpace(updateProvider) ? null : updateProvider.Trim();
+            gate.Release();
         }
-
-        if (updateRequest.Models is { } updateModels)
-        {
-            updated.Models = ToTargetModelConfigs(updateModels);
-        }
-
-        // Task #84: node power-draw override (null/absent = no change; clearing a previously
-        // set override is done by editing config/config.json — STJ cannot distinguish an
-        // explicit JSON null from an absent key).
-        if (updateRequest.PowerWatts is { } powerWatts)
-        {
-            updated.PowerWatts = powerWatts;
-        }
-
-        // Task #143: ssh credential (null/absent = no change; ""/blank clears the user; a
-        // non-blank value was validated above; sshPort copied verbatim when present —
-        // clearing a set port = edit config/config.json, the documented powerWatts precedent).
-        if (updateRequest.SshUser is { } updateSshUser)
-        {
-            updated.SshUser = string.IsNullOrWhiteSpace(updateSshUser) ? null : updateSshUser;
-        }
-
-        if (updateRequest.SshPort is { } updateSshPort)
-        {
-            updated.SshPort = updateSshPort;
-        }
-
-        var newTargets = effectiveTargets.ToList();
-        newTargets[index] = updated;
-
-        var persistence = serviceProvider.GetService<IRouterConfigPersistence>();
-        if (persistence is null)
-        {
-            return UpdateTargetFailure(
-                "router configuration persistence is not available in this host", StatusCodes.Status500InternalServerError);
-        }
-
-        var result = await persistence.PersistTargetsAsync(newTargets, cancellationToken).ConfigureAwait(false);
-        if (!result.Success)
-        {
-            return UpdateTargetFailure(
-                $"failed to persist target: {result.Error}", StatusCodes.Status500InternalServerError);
-        }
-
-        return Results.Json(new UpdateTargetResponse(
-            true,
-            $"Target '{updated.Name}' updated successfully.",
-            new RouterTargetConfigDto(
-                updated.Name ?? name,
-                updated.Url ?? string.Empty,
-                updated.Enabled,
-                updated.HardwareHint,
-                updated.MaxParallel,
-                updated.Type.ToString().ToLowerInvariant(),
-                updated.Provider,
-                updated.Models is { Count: > 0 } updatedModels
-                    ? updatedModels.Select(m => new TargetModelDto(m.Name, m.ContextLength, m.Quantization)).ToList()
-                    : null,
-                !string.IsNullOrWhiteSpace(updated.ApiKey),
-                updated.PowerWatts,
-                updated.SshUser,
-                updated.SshPort,
-                updated.MaxVramMB)),
-            OllamaRouterJsonSerializerContext.Default.UpdateTargetResponse);
     }
 
     /// <summary>
@@ -587,42 +611,51 @@ public static class RouterTargetsEndpoints
         string name,
         CancellationToken cancellationToken)
     {
-        var effectiveTargets = options.CurrentValue.GetEffectiveTargets();
-        var index = Array.FindIndex(effectiveTargets.ToArray(), t =>
-            string.Equals(t.Name, name, StringComparison.OrdinalIgnoreCase));
-        if (index < 0)
+        var gate = GetMutationGate(options);
+        await gate.WaitAsync(cancellationToken).ConfigureAwait(false);
+        try
         {
+            var effectiveTargets = options.CurrentValue.GetEffectiveTargets();
+            var index = Array.FindIndex(effectiveTargets.ToArray(), t =>
+                string.Equals(t.Name, name, StringComparison.OrdinalIgnoreCase));
+            if (index < 0)
+            {
+                return Results.Json(
+                    new DeleteTargetResponse(false, $"target not found: {name}"),
+                    OllamaRouterJsonSerializerContext.Default.DeleteTargetResponse,
+                    statusCode: StatusCodes.Status404NotFound);
+            }
+
+            var newTargets = effectiveTargets.ToList();
+            newTargets.RemoveAt(index);
+
+            var persistence = serviceProvider.GetService<IRouterConfigPersistence>();
+            if (persistence is null)
+            {
+                return Results.Json(
+                    new DeleteTargetResponse(false,
+                        "router configuration persistence is not available in this host"),
+                    OllamaRouterJsonSerializerContext.Default.DeleteTargetResponse,
+                    statusCode: StatusCodes.Status500InternalServerError);
+            }
+
+            var result = await persistence.PersistTargetsAsync(newTargets, cancellationToken).ConfigureAwait(false);
+            if (!result.Success)
+            {
+                return Results.Json(
+                    new DeleteTargetResponse(false, $"failed to persist target: {result.Error}"),
+                    OllamaRouterJsonSerializerContext.Default.DeleteTargetResponse,
+                    statusCode: StatusCodes.Status500InternalServerError);
+            }
+
             return Results.Json(
-                new DeleteTargetResponse(false, $"target not found: {name}"),
-                OllamaRouterJsonSerializerContext.Default.DeleteTargetResponse,
-                statusCode: StatusCodes.Status404NotFound);
+                new DeleteTargetResponse(true, $"Target '{name}' removed successfully."),
+                OllamaRouterJsonSerializerContext.Default.DeleteTargetResponse);
         }
-
-        var newTargets = effectiveTargets.ToList();
-        newTargets.RemoveAt(index);
-
-        var persistence = serviceProvider.GetService<IRouterConfigPersistence>();
-        if (persistence is null)
+        finally
         {
-            return Results.Json(
-                new DeleteTargetResponse(false,
-                    "router configuration persistence is not available in this host"),
-                OllamaRouterJsonSerializerContext.Default.DeleteTargetResponse,
-                statusCode: StatusCodes.Status500InternalServerError);
+            gate.Release();
         }
-
-        var result = await persistence.PersistTargetsAsync(newTargets, cancellationToken).ConfigureAwait(false);
-        if (!result.Success)
-        {
-            return Results.Json(
-                new DeleteTargetResponse(false, $"failed to persist target: {result.Error}"),
-                OllamaRouterJsonSerializerContext.Default.DeleteTargetResponse,
-                statusCode: StatusCodes.Status500InternalServerError);
-        }
-
-        return Results.Json(
-            new DeleteTargetResponse(true, $"Target '{name}' removed successfully."),
-            OllamaRouterJsonSerializerContext.Default.DeleteTargetResponse);
     }
 
     /// <summary>

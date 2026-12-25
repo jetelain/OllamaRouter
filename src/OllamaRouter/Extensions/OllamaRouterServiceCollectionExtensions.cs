@@ -31,6 +31,7 @@ using OllamaRouter.Services.Hardware;
 using OllamaRouter.Services.Recommendations;
 using OllamaRouter.Services.Wallets;
 using Yarp.ReverseProxy;
+using Yarp.ReverseProxy.Configuration;
 using MsOptions = Microsoft.Extensions.Options.Options;
 
 namespace OllamaRouter.Extensions;
@@ -105,7 +106,7 @@ public static class OllamaRouterServiceCollectionExtensions
         // change token fires; the normalizer re-applies the clamps on every bind/rebind.
         services.AddOptions();
         services.Configure<OllamaRouterOptions>(configuration.GetSection(OllamaRouterOptions.SectionName));
-        services.AddSingleton<IPostConfigureOptions<OllamaRouterOptions>, OllamaRouterOptionsNormalizer>();
+        services.AddSingleton<IPostConfigureOptions<OllamaRouterOptions>>(new OllamaRouterOptionsNormalizer(configuration));
         // Task #61 (maintainer decision 3): the bind-time unwrap of the per-target provider API
         // keys runs AFTER the normalizer (normalization never inspects key material). The
         // IKeyProtector registration below lives in AddOllamaRouterCore; this registration
@@ -115,10 +116,13 @@ public static class OllamaRouterServiceCollectionExtensions
             sp.GetService<ICredentialStore>(),
             sp.GetService<ILoggerFactory>()?.CreateLogger<TargetApiKeyUnwrapPostProcessor>()));
 
-        if (HasExplicitNullModelCatalogUrl(configuration))
+        services.PostConfigure<OllamaRouterOptions>(opt =>
         {
-            services.PostConfigure<OllamaRouterOptions>(opt => opt.ModelCatalog.Url = null);
-        }
+            if (HasExplicitNullModelCatalogUrl(configuration))
+            {
+                opt.ModelCatalog.Url = null;
+            }
+        });
 
         if (!enableTui)
         {
@@ -129,6 +133,7 @@ public static class OllamaRouterServiceCollectionExtensions
         // YARP memory config, keyed stores, TokenEstimator engine, probe timeout) - see above.
         var startupOptions = configuration.GetSection(OllamaRouterOptions.SectionName).Get<OllamaRouterOptions>()
             ?? new OllamaRouterOptions();
+        OllamaRouterOptionsNormalizer.ApplyUserTargetsCount(startupOptions, configuration);
         if (HasExplicitNullModelCatalogUrl(configuration))
         {
             startupOptions.ModelCatalog.Url = null;
@@ -226,7 +231,9 @@ public static class OllamaRouterServiceCollectionExtensions
         => string.IsNullOrWhiteSpace(stateDirectory)
             ? (string.IsNullOrWhiteSpace(options.StateDirectory)
                 ? Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "OllamaRouter", "state")
-                : options.StateDirectory)
+                : (Path.IsPathRooted(options.StateDirectory)
+                    ? options.StateDirectory
+                    : Path.Combine(AppContext.BaseDirectory, options.StateDirectory)))
             : stateDirectory;
 
     /// <summary>
@@ -258,9 +265,13 @@ public static class OllamaRouterServiceCollectionExtensions
         // schemas, zero drift, no reflection).
         services.AddRouterOpenApi();
 
-        // Code-based YARP configuration: routes/clusters generated from the effective fleet target list.
-        var (routes, clusters) = OllamaReverseProxyConfig.Build(startupOptions);
-        services.AddReverseProxy().LoadFromMemory(routes, clusters);
+        // Code-based dynamic YARP configuration: routes/clusters generated from the live fleet
+        // target list and rebuilt automatically on options reload or Setup API mutations.
+        services.AddReverseProxy();
+        services.AddSingleton<LiveYarpProxyConfigProvider>(sp =>
+            new LiveYarpProxyConfigProvider(sp.GetRequiredService<IOptionsMonitor<OllamaRouterOptions>>()));
+        services.AddSingleton<IProxyConfigProvider>(sp =>
+            sp.GetRequiredService<LiveYarpProxyConfigProvider>());
 
         // Middleware-owned dispatch loop: a single HttpForwarder instance (YARP 2.3.0 has no DI-friendly
         // constructor); the dedicated proxy HttpClient + 15 min per-request ForwarderRequestConfig live on

@@ -33,6 +33,14 @@ public sealed record OllamaDaemonCreateParameters(
     [property: JsonPropertyName("use_mmap")][property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] bool? UseMmap = null);
 
 /// <summary>
+/// Wire body of the daemon's <c>DELETE {url}/api/delete</c> (task #125 / B6): removes an
+/// existing context alias before recreating it so updated parameters (e.g. <c>use_mmap</c>)
+/// take effect.
+/// </summary>
+public sealed record OllamaDaemonDeleteRequest(
+    [property: JsonPropertyName("model")] string Model);
+
+/// <summary>
 /// One NDJSON line of a daemon <c>/api/pull</c> stream (task #125): the status text, the
 /// layer digest + total/completed byte counts (present on "pulling …" lines), and the
 /// terminal daemon <c>{"error": "..."}</c> field. Unknown fields are ignored; a line that

@@ -38,8 +38,11 @@ public sealed class MicroBenchmarkRunner : IMicroBenchmarkRunner
     // All response bodies are parsed with JsonNode/JsonObject (no AOT deserialization
     // of unregistered shapes).
 
-    private const string PullPath = "/api/pull";
-    private const string GeneratePath = "/api/generate";
+    private const string PullPath = "api/pull";
+    private const string GeneratePath = "api/generate";
+
+    private static Uri BuildEndpointUri(string baseUrl, string relativePath)
+        => new(new Uri(baseUrl.TrimEnd('/') + "/"), relativePath);
     private static readonly TimeSpan PullTimeout = TimeSpan.FromMinutes(15);
     private static readonly TimeSpan GenerateTimeout = TimeSpan.FromMinutes(5);
     private static readonly TimeSpan ShowTimeout = TimeSpan.FromSeconds(10);
@@ -585,6 +588,16 @@ public sealed class MicroBenchmarkRunner : IMicroBenchmarkRunner
             .Where(c => !excludedForTarget.Contains(c.Candidate.Name))
             .ToArray();
 
+        if (candidates.Length == 0 &&
+            !string.IsNullOrWhiteSpace(modelFilter) &&
+            !excludedForTarget.Contains(modelFilter) &&
+            !string.IsNullOrWhiteSpace(url) &&
+            await IsModelInstalledAsync(url, modelFilter, ct).ConfigureAwait(false))
+        {
+            var adHocRole = roles.Count > 0 ? roles[0] : UsageRole.BasicModel;
+            candidates = [(CreateAdHocCandidate(modelFilter, adHocRole), adHocRole)];
+        }
+
         // 2. Get the hardware profile for sizing.
         NodeHardwareProfile? profile = null;
         try
@@ -654,7 +667,7 @@ public sealed class MicroBenchmarkRunner : IMicroBenchmarkRunner
 
             // 4. Pull the model if not already present (task #174: the streaming pull
             // reports CheckingModel / DownloadingModel progress per daemon line).
-            var pullResult = await EnsureModelAsync(name, url, candidate.Name, ct).ConfigureAwait(false);
+            var pullResult = await EnsureModelAsync(name, url, candidate.Name, candidateIndex, candidateCount, ct).ConfigureAwait(false);
             if (pullResult == PullResult.Failed)
             {
                 allResults.Add(new BenchmarkContextResult(
@@ -901,6 +914,51 @@ public sealed class MicroBenchmarkRunner : IMicroBenchmarkRunner
     //  Candidate filtering
     // ------------------------------------------------------------------
 
+    private async Task<bool> IsModelInstalledAsync(string baseUrl, string modelName, CancellationToken ct)
+    {
+        try
+        {
+            var tags = await _catalogClient.GetTagsAsync(baseUrl, ct).ConfigureAwait(false);
+            foreach (var tag in tags)
+            {
+                var tagName = tag?["name"]?.ToString() ?? tag?["model"]?.ToString();
+                if (string.Equals(tagName, modelName, StringComparison.OrdinalIgnoreCase))
+                {
+                    return true;
+                }
+            }
+        }
+        catch (OperationCanceledException) when (ct.IsCancellationRequested)
+        {
+            throw;
+        }
+        catch (Exception ex)
+        {
+            _logger.LogDebug(ex, "Failed to inspect /api/tags for non-catalog model {Model} on {Url}.", modelName, baseUrl);
+        }
+
+        return false;
+    }
+
+    private static CandidateModel CreateAdHocCandidate(string modelName, UsageRole role)
+        => new(
+            Name: modelName,
+            Roles: [role],
+            Architecture: "unknown",
+            TotalParams: 0,
+            ActiveParams: null,
+            Quantization: "unknown",
+            BitsPerWeight: 4,
+            Layers: 0,
+            KvHeads: 0,
+            HeadDim: 0,
+            NativeContext: CandidateModelCatalogOptions.DefaultBenchmarkContextLadder[^1],
+            DefaultContext: CandidateModelCatalogOptions.DefaultBenchmarkContextLadder[0],
+            ModelClass: CandidateModelClass.Expert,
+            AllowCpuOffload: false,
+            EstimatedWeightsMB: null,
+            KvBytesPerToken: null);
+
     private (CandidateModel Candidate, UsageRole Role)[] FilterCandidates(
         List<UsageRole> roles,
         string? modelFilter,
@@ -1088,7 +1146,13 @@ public sealed class MicroBenchmarkRunner : IMicroBenchmarkRunner
     /// NOT cancelled) surfaces as <see cref="PullResult.Failed"/> via the generic catch.
     /// </para>
     /// </summary>
-    private async Task<PullResult> EnsureModelAsync(string targetName, string? baseUrl, string modelName, CancellationToken ct)
+    private async Task<PullResult> EnsureModelAsync(
+        string targetName,
+        string? baseUrl,
+        string modelName,
+        int candidateIndex,
+        int candidateCount,
+        CancellationToken ct)
     {
         if (string.IsNullOrWhiteSpace(baseUrl))
         {
@@ -1100,6 +1164,7 @@ public sealed class MicroBenchmarkRunner : IMicroBenchmarkRunner
             // Task #174: the CheckingModel phase covers the /api/tags presence check.
             SetProgress(targetName, new BenchmarkTargetProgress(
                 BenchmarkPhase.CheckingModel, modelName, null, null,
+                CandidateIndex: candidateIndex, CandidateCount: candidateCount,
                 Message: BenchmarkProgressText.CheckingMessage(modelName),
                 UpdatedAt: DateTimeOffset.UtcNow));
 
@@ -1124,7 +1189,7 @@ public sealed class MicroBenchmarkRunner : IMicroBenchmarkRunner
             using var cts = CancellationTokenSource.CreateLinkedTokenSource(ct);
             cts.CancelAfter(_pullTimeout);
 
-            using var pullRequest = new HttpRequestMessage(HttpMethod.Post, new Uri(new Uri(baseUrl), PullPath))
+            using var pullRequest = new HttpRequestMessage(HttpMethod.Post, BuildEndpointUri(baseUrl, PullPath))
             {
                 Content = new ByteArrayContent(pullBody)
             };
@@ -1200,6 +1265,7 @@ public sealed class MicroBenchmarkRunner : IMicroBenchmarkRunner
                     var completedBytes = digests.Values.Sum(d => d.Completed);
                     SetProgress(targetName, new BenchmarkTargetProgress(
                         BenchmarkPhase.DownloadingModel, modelName, null, null,
+                        CandidateIndex: candidateIndex, CandidateCount: candidateCount,
                         Detail: evt.Status,
                         CompletedBytes: completedBytes,
                         TotalBytes: totalBytes,
@@ -1275,6 +1341,56 @@ public sealed class MicroBenchmarkRunner : IMicroBenchmarkRunner
     /// <c>error:bad-metrics</c> and linked-CTS timeout shapes
     /// (<c>error:exception:TaskCanceledException:…</c>) are NOT retryable.
     /// </summary>
+    private static readonly string[] OomErrorPhrases =
+    [
+        "out of memory",
+        "cudaMalloc failed",
+        "failed to allocate",
+        "insufficient memory",
+        "not enough memory",
+        "unable to allocate",
+        "cannot allocate",
+        "gpu memory"
+    ];
+
+    private static bool IsOomError(string error)
+    {
+        foreach (var phrase in OomErrorPhrases)
+        {
+            if (error.Contains(phrase, StringComparison.OrdinalIgnoreCase))
+            {
+                return true;
+            }
+        }
+
+        return ContainsWholeWordIgnoreCase(error, "oom");
+    }
+
+    private static bool ContainsWholeWordIgnoreCase(string text, string word)
+    {
+        var searchFrom = 0;
+        while (searchFrom <= text.Length - word.Length)
+        {
+            var index = text.IndexOf(word, searchFrom, StringComparison.OrdinalIgnoreCase);
+            if (index < 0)
+            {
+                return false;
+            }
+
+            var beforeOk = index == 0 || !char.IsLetterOrDigit(text[index - 1]) && text[index - 1] != '_';
+            var end = index + word.Length;
+            var afterOk = end == text.Length || !char.IsLetterOrDigit(text[end]) && text[end] != '_';
+            if (beforeOk && afterOk)
+            {
+                return true;
+            }
+
+            searchFrom = index + 1;
+        }
+
+        return false;
+    }
+
     private static bool IsRetryableDaemonFailure(string? reason)
         => reason is { } r &&
            (r == "oom" ||
@@ -1386,7 +1502,7 @@ public sealed class MicroBenchmarkRunner : IMicroBenchmarkRunner
                     warmupCts.CancelAfter(GenerateTimeout);
                     try
                     {
-                        using var warmupRequest = new HttpRequestMessage(HttpMethod.Post, new Uri(new Uri(baseUrl), GeneratePath)) { Content = warmupContent };
+                        using var warmupRequest = new HttpRequestMessage(HttpMethod.Post, BuildEndpointUri(baseUrl, GeneratePath)) { Content = warmupContent };
                         using var warmupResponse = await _httpClient
                             .SendAsync(warmupRequest, warmupCts.Token)
                             .ConfigureAwait(false);
@@ -1432,7 +1548,7 @@ public sealed class MicroBenchmarkRunner : IMicroBenchmarkRunner
             using var cts = CancellationTokenSource.CreateLinkedTokenSource(ct);
             cts.CancelAfter(GenerateTimeout);
 
-            using var generateRequest = new HttpRequestMessage(HttpMethod.Post, new Uri(new Uri(baseUrl), GeneratePath)) { Content = content };
+            using var generateRequest = new HttpRequestMessage(HttpMethod.Post, BuildEndpointUri(baseUrl, GeneratePath)) { Content = content };
             using var response = await _httpClient
                 .SendAsync(generateRequest, cts.Token)
                 .ConfigureAwait(false);
@@ -1452,9 +1568,10 @@ public sealed class MicroBenchmarkRunner : IMicroBenchmarkRunner
             {
                 _logger.LogWarning("Ollama error for {Model} at {NumCtx} ctx: {Error}",
                     candidate.Name, numCtx, error);
+                var errorReason = IsOomError(error) ? "oom" : $"error: {error}";
                 return (false, new BenchmarkContextResult(
                     candidate.Name, role, numCtx, 0, 0, 0, 0,
-                    Viable: false, Reason: "oom", UseMmap: useMmap));
+                    Viable: false, Reason: errorReason, UseMmap: useMmap));
             }
 
             // Parse metrics.

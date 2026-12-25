@@ -8,8 +8,10 @@ using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Options;
 using OllamaRouter.Endpoints.RouterApi.Config;
 using OllamaRouter.Options;
+using OllamaRouter.ReverseProxy;
 using OllamaRouter.Security;
 using Pmad.LocalApi.Security;
+using Yarp.ReverseProxy.Configuration;
 
 namespace OllamaRouter.Configuration;
 
@@ -841,6 +843,7 @@ public sealed class RouterConfigPersistence : IRouterConfigPersistence
         var current = _options.CurrentValue;
         current.Targets = new List<OllamaTargetOptions>(targets);
         current.Normalize();
+        (_serviceProvider.GetService<IProxyConfigProvider>() as LiveYarpProxyConfigProvider)?.Refresh(current);
         _logger?.LogInformation(
             "OllamaRouter: applied {Count} fleet target(s) to the live configuration (persistence: {Path}).",
             targets.Count,

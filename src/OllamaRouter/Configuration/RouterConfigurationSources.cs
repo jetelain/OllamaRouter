@@ -1,3 +1,4 @@
+using System.Globalization;
 using System.Text.Json;
 using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.Configuration.Json;
@@ -77,6 +78,14 @@ internal static class RouterConfigurationSources
         "Loaded user configuration from {Path}; user values override factory appsettings.json defaults.";
 
     /// <summary>
+    /// Synthetic configuration key emitted by <see cref="UserJsonConfigurationProvider"/> when
+    /// the user configuration file explicitly declares an <c>OllamaRouter:Targets</c> JSON array
+    /// (including an empty array <c>[]</c>), so options post-configuration can prevent lower-priority
+    /// factory <c>appsettings.json</c> targets from resurrecting past the user array length.
+    /// </summary>
+    internal const string UserTargetsCountKey = "OllamaRouter:__UserTargetsCount";
+
+    /// <summary>
     /// Relative path of the user configuration file inside the content root
     /// (<c>config/config.json</c>), using OS-specific directory separators.
     /// </summary>
@@ -146,7 +155,7 @@ internal static class RouterConfigurationSources
         // AddJsonFile("appsettings.json", ...): in a Web host the base path is the content root,
         // so the provider resolves "config/config.json" next to the executable. (Unit tests
         // must therefore SetBasePath to their isolated content root, as Web hosts do.)
-        var source = new JsonConfigurationSource
+        var source = new UserJsonConfigurationSource
         {
             Path = UserConfigRelativePath,
             Optional = true,
@@ -242,5 +251,89 @@ internal static class RouterConfigurationSources
 
         // No anchor found (non-Web hosts / unit tests): append the user source last.
         sources.Add(source);
+    }
+
+    private sealed class UserJsonConfigurationSource : JsonConfigurationSource
+    {
+        public override IConfigurationProvider Build(IConfigurationBuilder builder)
+        {
+            EnsureDefaults(builder);
+            return new UserJsonConfigurationProvider(this);
+        }
+    }
+
+    internal sealed class UserJsonConfigurationProvider(JsonConfigurationSource source) : JsonConfigurationProvider(source)
+    {
+        public override void Load(Stream stream)
+        {
+            using var buffer = new MemoryStream();
+            stream.CopyTo(buffer);
+            var bytes = buffer.ToArray();
+            var targetsCount = TryReadUserTargetsCount(bytes);
+
+            buffer.Position = 0;
+            base.Load(buffer);
+
+            if (targetsCount.HasValue)
+            {
+                Data[UserTargetsCountKey] = targetsCount.Value.ToString(CultureInfo.InvariantCulture);
+            }
+        }
+
+        private static int? TryReadUserTargetsCount(byte[] bytes)
+        {
+            var span = bytes.AsMemory();
+            if (span.Length >= 3 && bytes[0] == 0xEF && bytes[1] == 0xBB && bytes[2] == 0xBF)
+            {
+                span = span[3..];
+            }
+
+            try
+            {
+                using var document = JsonDocument.Parse(span, new JsonDocumentOptions
+                {
+                    CommentHandling = JsonCommentHandling.Skip,
+                    AllowTrailingCommas = true
+                });
+
+                if (document.RootElement.ValueKind != JsonValueKind.Object)
+                {
+                    return null;
+                }
+
+                if (!TryGetPropertyIgnoreCase(document.RootElement, "OllamaRouter", out var section) ||
+                    section.ValueKind != JsonValueKind.Object)
+                {
+                    return null;
+                }
+
+                if (!TryGetPropertyIgnoreCase(section, "Targets", out var targets) ||
+                    targets.ValueKind != JsonValueKind.Array)
+                {
+                    return null;
+                }
+
+                return targets.GetArrayLength();
+            }
+            catch (JsonException)
+            {
+                return null;
+            }
+        }
+
+        private static bool TryGetPropertyIgnoreCase(JsonElement obj, string name, out JsonElement value)
+        {
+            foreach (var property in obj.EnumerateObject())
+            {
+                if (string.Equals(property.Name, name, StringComparison.OrdinalIgnoreCase))
+                {
+                    value = property.Value;
+                    return true;
+                }
+            }
+
+            value = default;
+            return false;
+        }
     }
 }

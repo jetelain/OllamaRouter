@@ -167,7 +167,14 @@ public static class OllamaReverseProxyConfig
                     Values = [targetHeaderValue]
                 }
             ]
-        }
+        },
+        Transforms =
+        [
+            new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase)
+            {
+                ["RequestHeaderRemove"] = "Authorization"
+            }
+        ]
     };
 
     // Ollama can take a long time to respond (model cold start, long generations),

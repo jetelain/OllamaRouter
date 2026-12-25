@@ -256,7 +256,7 @@ public sealed class ModelPullService : IModelPullService
         // timeout is infinite; the request token bounds it).
         using var response = await _httpClient
             .SendAsync(
-                new HttpRequestMessage(HttpMethod.Post, new Uri(new Uri(url), "api/pull")) { Content = new ByteArrayContent(body) },
+                new HttpRequestMessage(HttpMethod.Post, BuildEndpointUri(url, "api/pull")) { Content = new ByteArrayContent(body) },
                 HttpCompletionOption.ResponseHeadersRead,
                 cancellationToken)
             .ConfigureAwait(false);
@@ -354,8 +354,9 @@ public sealed class ModelPullService : IModelPullService
             var body = JsonSerializer.SerializeToUtf8Bytes(
                 new OllamaDaemonCreateRequest(alias, model, new OllamaDaemonCreateParameters(context, useMmap == true ? true : null), false),
                 OllamaRouterJsonSerializerContext.Default.OllamaDaemonCreateRequest);
+            var createUri = BuildEndpointUri(url, "api/create");
             using var response = await _httpClient
-                .PostAsync(new Uri(new Uri(url), "api/create"), new ByteArrayContent(body), aliasCts.Token)
+                .PostAsync(createUri, new ByteArrayContent(body), aliasCts.Token)
                 .ConfigureAwait(false);
 
             var payload = await response.Content.ReadAsStringAsync(aliasCts.Token).ConfigureAwait(false);
@@ -365,11 +366,35 @@ public sealed class ModelPullService : IModelPullService
             }
 
             var error = ParseDaemonErrorPayload(payload) ?? $"daemon returned {(int)response.StatusCode}";
-            // Idempotency tolerance: a re-run create on an existing alias is reported as
-            // success (the alias exists — which is exactly the desired end state).
+            // Some Ollama versions reject /api/create when the alias already exists. Delete
+            // and retry once so parameter updates (e.g. use_mmap / num_ctx) take effect.
             if (error.Contains("already exists", StringComparison.OrdinalIgnoreCase))
             {
-                return null;
+                var deleteBody = JsonSerializer.SerializeToUtf8Bytes(
+                    new OllamaDaemonDeleteRequest(alias),
+                    OllamaRouterJsonSerializerContext.Default.OllamaDaemonDeleteRequest);
+                using var deleteRequest = new HttpRequestMessage(HttpMethod.Delete, BuildEndpointUri(url, "api/delete"))
+                {
+                    Content = new ByteArrayContent(deleteBody)
+                };
+                using var deleteResponse = await _httpClient
+                    .SendAsync(deleteRequest, aliasCts.Token)
+                    .ConfigureAwait(false);
+                if (!deleteResponse.IsSuccessStatusCode)
+                {
+                    return await ReadDaemonErrorAsync(deleteResponse, aliasCts.Token).ConfigureAwait(false);
+                }
+
+                using var retryResponse = await _httpClient
+                    .PostAsync(createUri, new ByteArrayContent(body), aliasCts.Token)
+                    .ConfigureAwait(false);
+                if (retryResponse.IsSuccessStatusCode)
+                {
+                    return null;
+                }
+
+                var retryPayload = await retryResponse.Content.ReadAsStringAsync(aliasCts.Token).ConfigureAwait(false);
+                return ParseDaemonErrorPayload(retryPayload) ?? $"daemon returned {(int)retryResponse.StatusCode}";
             }
 
             return error;
@@ -391,6 +416,9 @@ public sealed class ModelPullService : IModelPullService
             return ex.Message;
         }
     }
+
+    private static Uri BuildEndpointUri(string baseUrl, string relativePath)
+        => new(new Uri(baseUrl.TrimEnd('/') + "/"), relativePath);
 
     private static async Task<string?> ReadDaemonErrorAsync(HttpResponseMessage response, CancellationToken cancellationToken)
     {
