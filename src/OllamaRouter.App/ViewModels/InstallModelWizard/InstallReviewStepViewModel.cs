@@ -122,23 +122,42 @@ public sealed partial class InstallRunRowVm : ObservableObject
 
     public bool HasBenchmarkNote => BenchmarkNote is not null;
 
-    public bool HasBenchmarkProgress => BenchmarkProgressValue >= 0;
+    public bool HasBenchmarkProgress => ShowBenchmarkProgressBar;
 
     public bool HasBenchmarkSummary => BenchmarkSummaryText is not null;
 
-    /// <summary>The benchmark slim-bar indeterminate gate (< 0 = indeterminate — the row is
-    /// benchmarking but the phase has no byte/rung fraction yet, e.g. queued/sizing).</summary>
-    public bool BenchmarkProgressIndeterminate => BenchmarkProgressValue < 0;
+    /// <summary>Whether the benchmark slim progress bar is visible in the UI (determinate
+    /// progress, or active indeterminate progress with a live note and no terminal summary).</summary>
+    public bool ShowBenchmarkProgressBar =>
+        BenchmarkProgressValue >= 0 || (HasBenchmarkNote && !HasBenchmarkSummary && BenchmarkProgressValue < 0);
 
-    partial void OnBenchmarkNoteChanged(string? value) => OnPropertyChanged(nameof(HasBenchmarkNote));
+    /// <summary>The benchmark slim-bar indeterminate gate (active benchmark with a live note,
+    /// no terminal summary, and no byte/rung fraction yet).</summary>
+    public bool BenchmarkProgressIndeterminate =>
+        HasBenchmarkNote && !HasBenchmarkSummary && BenchmarkProgressValue < 0;
+
+    partial void OnBenchmarkNoteChanged(string? value)
+    {
+        OnPropertyChanged(nameof(HasBenchmarkNote));
+        OnPropertyChanged(nameof(HasBenchmarkProgress));
+        OnPropertyChanged(nameof(BenchmarkProgressIndeterminate));
+        OnPropertyChanged(nameof(ShowBenchmarkProgressBar));
+    }
 
     partial void OnBenchmarkProgressValueChanged(double value)
     {
         OnPropertyChanged(nameof(HasBenchmarkProgress));
         OnPropertyChanged(nameof(BenchmarkProgressIndeterminate));
+        OnPropertyChanged(nameof(ShowBenchmarkProgressBar));
     }
 
-    partial void OnBenchmarkSummaryTextChanged(string? value) => OnPropertyChanged(nameof(HasBenchmarkSummary));
+    partial void OnBenchmarkSummaryTextChanged(string? value)
+    {
+        OnPropertyChanged(nameof(HasBenchmarkSummary));
+        OnPropertyChanged(nameof(HasBenchmarkProgress));
+        OnPropertyChanged(nameof(BenchmarkProgressIndeterminate));
+        OnPropertyChanged(nameof(ShowBenchmarkProgressBar));
+    }
 
     public void SetRunning()
     {
@@ -147,6 +166,9 @@ public sealed partial class InstallRunRowVm : ObservableObject
         StatusText = $"Checking {Model}…";
         ProgressValue = -1;
         Error = null;
+        BenchmarkNote = null;
+        BenchmarkProgressValue = -1;
+        BenchmarkSummaryText = null;
     }
 
     public void SetPresent()

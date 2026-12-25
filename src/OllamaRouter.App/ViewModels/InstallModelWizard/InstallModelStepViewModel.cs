@@ -22,7 +22,9 @@ namespace OllamaRouter.App.ViewModels.InstallModelWizard;
 public sealed partial class InstallModelStepViewModel : ObservableObject, IWizardStep
 {
     private readonly Func<IOllamaRouterApiClient> _clientAccessor;
-    private bool _assisting;
+    private int _assistGeneration;
+    private CancellationTokenSource? _assistCts;
+    private bool _applyingSuggestedTag;
 
     public InstallModelStepViewModel(Func<IOllamaRouterApiClient> clientAccessor)
     {
@@ -98,6 +100,7 @@ public sealed partial class InstallModelStepViewModel : ObservableObject, IWizar
             ParseError = value.Length == 0 ? null : "enter a valid model reference (name or name:tag, e.g. llama3.2:13b-q4_K_M)";
             ParsedName = string.Empty;
             ParsedTag = null;
+            CancelAssist();
         }
 
         OnPropertyChanged(nameof(ParseValid));
@@ -106,9 +109,9 @@ public sealed partial class InstallModelStepViewModel : ObservableObject, IWizar
         OnPropertyChanged(nameof(ParseError));
         OnPropertyChanged(nameof(IsValid));
 
-        // Assisted mode: re-run the fleet-known fetch when the reference changes (debounced
-        // by the in-flight guard; the user can still type over the prefill).
-        if (Assisted)
+        // Assisted mode: cancel any in-flight lookup and re-fetch for the latest reference,
+        // except when applying an assist tag prefill (which already carries catalog state).
+        if (Assisted && ParseValid && !_applyingSuggestedTag)
         {
             _ = RefreshAssistAsync();
         }
@@ -120,6 +123,7 @@ public sealed partial class InstallModelStepViewModel : ObservableObject, IWizar
         QuickPickTagCommand.NotifyCanExecuteChanged();
         if (!value)
         {
+            CancelAssist();
             FleetMessage = null;
             FleetError = null;
             CatalogQuant = null;
@@ -156,59 +160,162 @@ public sealed partial class InstallModelStepViewModel : ObservableObject, IWizar
     /// </summary>
     internal async Task RefreshAssistAsync(CancellationToken ct = default)
     {
-        if (!Assisted || _assisting || !ModelPullNaming.TryParseModelReference(ModelReference, out var name, out var userTag))
+        var requestModel = ModelReference;
+        if (!Assisted || !ModelPullNaming.TryParseModelReference(requestModel, out var name, out var userTag))
         {
             return;
         }
 
-        _assisting = true;
+        var generation = Interlocked.Increment(ref _assistGeneration);
+        var cts = ct.CanBeCanceled
+            ? CancellationTokenSource.CreateLinkedTokenSource(ct)
+            : new CancellationTokenSource();
+        var token = cts.Token;
+        var prev = Interlocked.Exchange(ref _assistCts, cts);
+        if (prev is not null)
+        {
+            try
+            {
+                prev.Cancel();
+            }
+            catch (ObjectDisposedException)
+            {
+            }
+
+            prev.Dispose();
+        }
+
         try
         {
             var client = _clientAccessor();
-            var detail = await client.GetModelDetailAsync(ModelReference, ct).ConfigureAwait(false);
-            var catalog = await client.GetCartographyAsync(ct).ConfigureAwait(false);
-            var row = catalog.Models.FirstOrDefault(m =>
-                string.Equals(m.Name, ModelReference, StringComparison.OrdinalIgnoreCase) ||
-                m.Name.StartsWith(ModelReference + ":", StringComparison.OrdinalIgnoreCase));
-            var quant = row?.Quantization ?? row?.Deployments.FirstOrDefault(d => d.Quantization is not null)?.Quantization;
-            CatalogQuant = quant;
+            var detail = await client.GetModelDetailAsync(requestModel, token).ConfigureAwait(false);
+            if (generation != Volatile.Read(ref _assistGeneration) || !Assisted)
+            {
+                return;
+            }
 
-            FleetMessage = detail.Targets.Count == 0
+            var catalog = await client.GetCartographyAsync(token).ConfigureAwait(false);
+            if (generation != Volatile.Read(ref _assistGeneration) || !Assisted)
+            {
+                return;
+            }
+
+            var row = catalog.Models.FirstOrDefault(m =>
+                string.Equals(m.Name, requestModel, StringComparison.OrdinalIgnoreCase) ||
+                m.Name.StartsWith(requestModel + ":", StringComparison.OrdinalIgnoreCase));
+            var quant = row?.Quantization ?? row?.Deployments.FirstOrDefault(d => d.Quantization is not null)?.Quantization;
+            var message = detail.Targets.Count == 0
                 ? "Known to the fleet catalog (no target hosts it yet) — will be pulled from the Ollama registry."
                 : $"Found on {detail.Targets.Count} node(s); recommended context {detail.RecommendedContextWindow.ToString("N0", CultureInfo.InvariantCulture)} tokens."
                     + (quant is null ? string.Empty : $" catalog quant '{quant}'");
-            FleetError = null;
 
             // Tag prefill: ONLY when the user left the tag blank AND the catalog suggests a
             // specific one (the 'latest' default is not an actionable suggestion).
             var suggestion = InstallAssistSuggester.SuggestTag(userTag, row?.Name, name);
-            TagProvenance = suggestion.Provenance;
-            if (userTag is null && suggestion.Tag is not null &&
-                !string.Equals(suggestion.Tag, "latest", StringComparison.OrdinalIgnoreCase))
+
+            await AppUiThread.RunOnUiAsync(() =>
             {
-                ModelReference = $"{name}:{suggestion.Tag}";
-            }
+                if (generation != Volatile.Read(ref _assistGeneration) || !Assisted)
+                {
+                    return;
+                }
+
+                CatalogQuant = quant;
+                FleetMessage = message;
+                FleetError = null;
+                TagProvenance = suggestion.Provenance;
+                if (userTag is null && suggestion.Tag is not null &&
+                    !string.Equals(suggestion.Tag, "latest", StringComparison.OrdinalIgnoreCase))
+                {
+                    _applyingSuggestedTag = true;
+                    try
+                    {
+                        ModelReference = $"{name}:{suggestion.Tag}";
+                    }
+                    finally
+                    {
+                        _applyingSuggestedTag = false;
+                    }
+                }
+            });
+        }
+        catch (OperationCanceledException) when (token.IsCancellationRequested || generation != Volatile.Read(ref _assistGeneration))
+        {
+            // Superseded or cancelled — discard silently.
         }
         catch (OllamaRouterApiException ex) when (ex.Status == HttpStatusCode.NotFound)
         {
-            CatalogQuant = null;
-            TagProvenance = "no data — registry default";
-            FleetMessage = "Not in the fleet yet — will be pulled from the Ollama registry.";
-            FleetError = null;
+            if (generation != Volatile.Read(ref _assistGeneration) || !Assisted)
+            {
+                return;
+            }
+
+            await AppUiThread.RunOnUiAsync(() =>
+            {
+                if (generation != Volatile.Read(ref _assistGeneration) || !Assisted)
+                {
+                    return;
+                }
+
+                CatalogQuant = null;
+                TagProvenance = "no data — registry default";
+                FleetMessage = "Not in the fleet yet — will be pulled from the Ollama registry.";
+                FleetError = null;
+            });
         }
         catch (OllamaRouterApiException ex)
         {
-            FleetMessage = null;
-            FleetError = $"Router error {(int)ex.Status}: {ex.Error ?? "(no error body)"}";
+            if (generation != Volatile.Read(ref _assistGeneration) || !Assisted)
+            {
+                return;
+            }
+
+            await AppUiThread.RunOnUiAsync(() =>
+            {
+                if (generation != Volatile.Read(ref _assistGeneration) || !Assisted)
+                {
+                    return;
+                }
+
+                FleetMessage = null;
+                FleetError = $"Router error {(int)ex.Status}: {ex.Error ?? "(no error body)"}";
+            });
         }
         catch (Exception ex)
         {
-            FleetMessage = null;
-            FleetError = ex.Message;
+            if (generation != Volatile.Read(ref _assistGeneration) || !Assisted)
+            {
+                return;
+            }
+
+            await AppUiThread.RunOnUiAsync(() =>
+            {
+                if (generation != Volatile.Read(ref _assistGeneration) || !Assisted)
+                {
+                    return;
+                }
+
+                FleetMessage = null;
+                FleetError = ex.Message;
+            });
         }
-        finally
+    }
+
+    private void CancelAssist()
+    {
+        Interlocked.Increment(ref _assistGeneration);
+        var prev = Interlocked.Exchange(ref _assistCts, null);
+        if (prev is not null)
         {
-            _assisting = false;
+            try
+            {
+                prev.Cancel();
+            }
+            catch (ObjectDisposedException)
+            {
+            }
+
+            prev.Dispose();
         }
     }
 
@@ -227,5 +334,9 @@ public sealed partial class InstallModelStepViewModel : ObservableObject, IWizar
     public Task OnStepLeftAsync() => Task.CompletedTask;
 
     /// <inheritdoc />
-    public ValueTask DisposeAsync() => ValueTask.CompletedTask;
+    public ValueTask DisposeAsync()
+    {
+        CancelAssist();
+        return ValueTask.CompletedTask;
+    }
 }

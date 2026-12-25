@@ -19,6 +19,7 @@ namespace OllamaRouter.App.ViewModels.InstallModelWizard;
 public sealed partial class InstallModelWizardViewModel : ObservableObject, IAsyncDisposable
 {
     private readonly IWizardStep[] _steps;
+    private int _previousStep;
 
     public InstallModelWizardViewModel(Func<IOllamaRouterApiClient> clientAccessor)
     {
@@ -125,11 +126,21 @@ public sealed partial class InstallModelWizardViewModel : ObservableObject, IAsy
 
     partial void OnSelectedStepChanged(int value)
     {
+        var previous = _previousStep;
+        _previousStep = value;
         OnPropertyChanged(nameof(CurrentStep));
         OnPropertyChanged(nameof(Step0Active));
         OnPropertyChanged(nameof(Step1Active));
         OnPropertyChanged(nameof(Step2Active));
         NotifyNavigationStateChanged();
+
+        // Preserve user row edits (Selected, QuantTag, Context, UseMmap) when navigating
+        // Back from Review (2) to Targets (1) for the same model reference and mode.
+        if (previous == 2 && value == 1 && TargetsStep.HasLoadedStateForCurrentInputs())
+        {
+            return;
+        }
+
         _ = RunStepEnteredAsync(_steps[value]);
     }
 

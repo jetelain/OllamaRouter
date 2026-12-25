@@ -47,7 +47,7 @@ public sealed partial class InstallTargetRowVm : ObservableObject
         Enabled = enabled;
         OllamaType = ollamaType;
         HardwareText = hardwareText;
-        Present = present;
+        _present = present;
         _selected = selected;
         _context = context;
         _suggestionBadge = suggestionBadge;
@@ -95,8 +95,10 @@ public sealed partial class InstallTargetRowVm : ObservableObject
     private string _hardwareText = string.Empty;
 
     /// <summary>Whether the model is ALREADY present on this target (the cartography badge —
-    /// the pull is a fast no-op in that case, the alias step still runs).</summary>
-    public bool Present { get; }
+    /// the pull is a fast no-op in that case, the alias step still runs). Updated when
+    /// <see cref="QuantTag"/> changes.</summary>
+    [ObservableProperty]
+    private bool _present;
 
     /// <summary>Whether the row is pullable at all (Ollama type; the server re-validates
     /// enabled/online with a fresh liveness probe at pull time).</summary>
@@ -283,6 +285,10 @@ public sealed partial class InstallTargetsStepViewModel : ObservableObject, IWiz
     /// entry increments it; a fetch finishing after a newer entry started is superseded and
     /// discards its result (it must not touch Rows / Error / IsFetching / the gate).</summary>
     private int _fetchGeneration;
+    private CancellationTokenSource? _fetchCts;
+    private IReadOnlyList<CartographyModelRow> _lastCatalogModels = [];
+    private string? _loadedModelReference;
+    private bool? _loadedAssistedMode;
 
     public InstallTargetsStepViewModel(
         Func<IOllamaRouterApiClient> clientAccessor,
@@ -378,12 +384,38 @@ public sealed partial class InstallTargetsStepViewModel : ObservableObject, IWiz
     /// (case-insensitive, first occurrence wins) as defense in depth against a duplicated
     /// wire payload.
     /// </summary>
+    /// <summary>Whether rows are already loaded for the current model reference and mode.</summary>
+    internal bool HasLoadedStateForCurrentInputs() =>
+        Rows.Count > 0
+        && Error is null
+        && _loadedAssistedMode == _assistedMode()
+        && string.Equals(_loadedModelReference, _modelReference()?.Trim(), StringComparison.OrdinalIgnoreCase);
+
     public async Task OnStepEnteredAsync(CancellationToken ct = default)
     {
         // Claim this entry's generation BEFORE any state write or await: a newer entry
         // increments the field, and any superseded fetch observes the mismatch after its
         // last await and bails without touching shared state.
         var generation = Interlocked.Increment(ref _fetchGeneration);
+        var entryCts = new CancellationTokenSource();
+        var probeCt = entryCts.Token;
+        using var linkedCts = ct.CanBeCanceled
+            ? CancellationTokenSource.CreateLinkedTokenSource(ct, probeCt)
+            : null;
+        var fetchCt = linkedCts?.Token ?? probeCt;
+        var prevCts = Interlocked.Exchange(ref _fetchCts, entryCts);
+        if (prevCts is not null)
+        {
+            try
+            {
+                prevCts.Cancel();
+            }
+            catch (ObjectDisposedException)
+            {
+            }
+
+            prevCts.Dispose();
+        }
 
         IsFetching = true;
         Error = null;
@@ -393,9 +425,9 @@ public sealed partial class InstallTargetsStepViewModel : ObservableObject, IWiz
             var assisted = _assistedMode();
             var client = _clientAccessor();
 
-            var fleet = await client.GetFleetAsync(ct).ConfigureAwait(false);
-            var cartography = await client.GetCartographyAsync(ct).ConfigureAwait(false);
-            var config = await client.GetConfigAsync(ct).ConfigureAwait(false);
+            var fleet = await client.GetFleetAsync(fetchCt).ConfigureAwait(false);
+            var cartography = await client.GetCartographyAsync(fetchCt).ConfigureAwait(false);
+            var config = await client.GetConfigAsync(fetchCt).ConfigureAwait(false);
 
             // Task #144: the hardware profiles are fetched BEST-EFFORT (their absence only
             // loses the auto-population — the fleet rows still render their hardware line via
@@ -404,7 +436,7 @@ public sealed partial class InstallTargetsStepViewModel : ObservableObject, IWiz
             RouterFleetHardwareResponse? hardware = null;
             try
             {
-                hardware = await client.GetFleetHardwareAsync(ct).ConfigureAwait(false);
+                hardware = await client.GetFleetHardwareAsync(fetchCt).ConfigureAwait(false);
             }
             catch (Exception)
             {
@@ -418,7 +450,7 @@ public sealed partial class InstallTargetsStepViewModel : ObservableObject, IWiz
             RouterBenchmarkResultsResponse? benchmarks = null;
             try
             {
-                benchmarks = await client.GetBenchmarkResultsAsync(ct).ConfigureAwait(false);
+                benchmarks = await client.GetBenchmarkResultsAsync(fetchCt).ConfigureAwait(false);
             }
             catch (Exception)
             {
@@ -428,7 +460,7 @@ public sealed partial class InstallTargetsStepViewModel : ObservableObject, IWiz
             RouterModelDetailResponse? detail = null;
             try
             {
-                detail = await client.GetModelDetailAsync(model, ct).ConfigureAwait(false);
+                detail = await client.GetModelDetailAsync(model, fetchCt).ConfigureAwait(false);
             }
             catch (OllamaRouterApiException)
             {
@@ -436,9 +468,7 @@ public sealed partial class InstallTargetsStepViewModel : ObservableObject, IWiz
                 // case — no per-target ceilings for the assistance.
             }
 
-            var modelRow = cartography.Models.FirstOrDefault(m =>
-                string.Equals(m.Name, model, StringComparison.OrdinalIgnoreCase) ||
-                m.Name.StartsWith(model + ":", StringComparison.OrdinalIgnoreCase));
+            var modelRow = cartography.Models.FirstOrDefault(m => MatchesModelReference(m.Name, model));
 
             var rows = new List<InstallTargetRowVm>(fleet.Targets.Count);
             var emittedNames = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
@@ -558,6 +588,9 @@ public sealed partial class InstallTargetsStepViewModel : ObservableObject, IWiz
                     Rows.Add(row);
                 }
 
+                _lastCatalogModels = cartography.Models;
+                _loadedModelReference = model?.Trim();
+                _loadedAssistedMode = assisted;
                 SubscribeRows();
 
                 // Task #144 auto-probe pass — AFTER the latest-wins check above, so a
@@ -572,10 +605,14 @@ public sealed partial class InstallTargetsStepViewModel : ObservableObject, IWiz
                         var originalText = row.HardwareText;
                         row.HardwareText = ProbingHardwareText;
                         row.ProbingHardware = true;
-                        _ = ProbeRowAsync(row, generation, originalText);
+                        _ = ProbeRowAsync(row, generation, originalText, probeCt);
                     }
                 }
             });
+        }
+        catch (OperationCanceledException) when (generation != Volatile.Read(ref _fetchGeneration))
+        {
+            // Superseded or disposed — discard silently.
         }
         catch (OllamaRouterApiException ex)
         {
@@ -583,14 +620,26 @@ public sealed partial class InstallTargetsStepViewModel : ObservableObject, IWiz
             // latest entry's state).
             if (generation == Volatile.Read(ref _fetchGeneration))
             {
-                Error = $"Router error {(int)ex.Status}: {ex.Error ?? "(no error body)"}";
+                await AppUiThread.RunOnUiAsync(() =>
+                {
+                    if (generation == Volatile.Read(ref _fetchGeneration))
+                    {
+                        Error = $"Router error {(int)ex.Status}: {ex.Error ?? "(no error body)"}";
+                    }
+                });
             }
         }
         catch (Exception ex)
         {
             if (generation == Volatile.Read(ref _fetchGeneration))
             {
-                Error = ex.Message;
+                await AppUiThread.RunOnUiAsync(() =>
+                {
+                    if (generation == Volatile.Read(ref _fetchGeneration))
+                    {
+                        Error = ex.Message;
+                    }
+                });
             }
         }
         finally
@@ -600,9 +649,17 @@ public sealed partial class InstallTargetsStepViewModel : ObservableObject, IWiz
             // it while the newer fetch still runs).
             if (generation == Volatile.Read(ref _fetchGeneration))
             {
-                IsFetching = false;
-                RefreshAliasHints();
-                RaisePlanChanged();
+                await AppUiThread.RunOnUiAsync(() =>
+                {
+                    if (generation != Volatile.Read(ref _fetchGeneration))
+                    {
+                        return;
+                    }
+
+                    IsFetching = false;
+                    RefreshAliasHints();
+                    RaisePlanChanged();
+                });
             }
         }
     }
@@ -613,6 +670,21 @@ public sealed partial class InstallTargetsStepViewModel : ObservableObject, IWiz
     /// <inheritdoc />
     public ValueTask DisposeAsync()
     {
+        Interlocked.Increment(ref _fetchGeneration);
+        var prev = Interlocked.Exchange(ref _fetchCts, null);
+        if (prev is not null)
+        {
+            try
+            {
+                prev.Cancel();
+            }
+            catch (ObjectDisposedException)
+            {
+            }
+
+            prev.Dispose();
+        }
+
         UnsubscribeRows();
         return ValueTask.CompletedTask;
     }
@@ -630,12 +702,42 @@ public sealed partial class InstallTargetsStepViewModel : ObservableObject, IWiz
             or nameof(InstallTargetRowVm.Context)
             or nameof(InstallTargetRowVm.HasValidContext))
         {
+            if (e.PropertyName == nameof(InstallTargetRowVm.QuantTag) && sender is InstallTargetRowVm changedRow)
+            {
+                changedRow.Present = IsPresentOnTarget(changedRow.EffectiveModelRef, changedRow.Name);
+            }
+
             RaisePlanChanged();
             if (sender is InstallTargetRowVm row)
             {
                 row.AliasHint = CreateAlias ? row.ComputedAlias : null;
             }
         }
+    }
+
+    private bool IsPresentOnTarget(string modelRef, string targetName)
+    {
+        var modelRow = _lastCatalogModels.FirstOrDefault(m => MatchesModelReference(m.Name, modelRef));
+        return modelRow?.Deployments
+            .FirstOrDefault(d => string.Equals(d.Target, targetName, StringComparison.OrdinalIgnoreCase))?
+            .Present ?? false;
+    }
+
+    private static bool MatchesModelReference(string candidateName, string effectiveRef)
+    {
+        if (string.Equals(candidateName, effectiveRef, StringComparison.OrdinalIgnoreCase))
+        {
+            return true;
+        }
+
+        if (ModelPullNaming.TryParseModelReference(effectiveRef, out var refName, out var refTag)
+            && ModelPullNaming.TryParseModelReference(candidateName, out var candName, out var candTag))
+        {
+            return string.Equals(refName, candName, StringComparison.OrdinalIgnoreCase)
+                && string.Equals(refTag ?? "latest", candTag ?? "latest", StringComparison.OrdinalIgnoreCase);
+        }
+
+        return false;
     }
 
     private void SubscribeRows()
@@ -709,12 +811,12 @@ public sealed partial class InstallTargetsStepViewModel : ObservableObject, IWiz
     /// line reverts to the original unknown text (fail-soft: NO <see cref="Error"/>, NO gate
     /// impact, the re-probe affordance stays for a manual retry).
     /// </summary>
-    private async Task ProbeRowAsync(InstallTargetRowVm row, int generation, string originalText)
+    private async Task ProbeRowAsync(InstallTargetRowVm row, int generation, string originalText, CancellationToken ct)
     {
         NodeHardwareProfile? profile = null;
         try
         {
-            profile = await _clientAccessor().ProbeTargetHardwareAsync(row.Name, CancellationToken.None)
+            profile = await _clientAccessor().ProbeTargetHardwareAsync(row.Name, ct)
                 .ConfigureAwait(false);
         }
         catch (Exception)
@@ -732,6 +834,11 @@ public sealed partial class InstallTargetsStepViewModel : ObservableObject, IWiz
 
         await RunOnUiAsync(() =>
         {
+            if (generation != Volatile.Read(ref _fetchGeneration))
+            {
+                return;
+            }
+
             if (profile is not null)
             {
                 row.HardwareText = FormatHardwareProfile(profile);
@@ -762,10 +869,24 @@ public sealed partial class InstallTargetsStepViewModel : ObservableObject, IWiz
             return;
         }
 
+        var probeCt = ct;
+        var currentCts = Volatile.Read(ref _fetchCts);
+        if (currentCts is not null && !ct.CanBeCanceled)
+        {
+            try
+            {
+                probeCt = currentCts.Token;
+            }
+            catch (ObjectDisposedException)
+            {
+                return;
+            }
+        }
+
         var originalText = row.HardwareText;
         row.HardwareText = ProbingHardwareText;
         row.ProbingHardware = true;
-        _ = ProbeRowAsync(row, Volatile.Read(ref _fetchGeneration), originalText);
+        _ = ProbeRowAsync(row, Volatile.Read(ref _fetchGeneration), originalText, probeCt);
     }
 
     /// <summary>

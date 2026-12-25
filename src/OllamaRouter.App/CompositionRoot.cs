@@ -1,6 +1,7 @@
 using Avalonia.Controls;
 using Avalonia.Controls.ApplicationLifetimes;
 using OllamaRouter.App.Connection;
+using OllamaRouter.App.Logging;
 using OllamaRouter.App.ViewModels;
 using OllamaRouter.App.ViewModels.Wizard;
 using OllamaRouter.App.Views;
@@ -82,7 +83,10 @@ internal static class CompositionRoot
 
         // Task #151: the new Step 3 (Cloud & External Providers) — entry-refresh only (no
         // poller), so it needs no self-referential tick wiring.
-        var cloudStep = new WizardCloudStepViewModel(connection.GetClient, logger: Log.Logger);
+        var cloudStep = new WizardCloudStepViewModel(
+            connection.GetClient,
+            daemonBaseUrl: () => connection.Profile.BaseUrl,
+            logger: Log.Logger);
 
         WizardBenchmarkStepViewModel benchmarkStep = null!;
         benchmarkStep = new WizardBenchmarkStepViewModel(connection.GetClient, ct => benchmarkStep.RefreshAsync(ct),
@@ -91,7 +95,7 @@ internal static class CompositionRoot
         SetupWizardViewModel root = null!;
         // Task #151: the micro-benchmark is now step index 3 (Step 4).
         var recommendationsStep = new WizardRecommendationsStepViewModel(
-            connection.GetClient, goToBenchmark: () => _ = root.GoToAsync(3), logger: Log.Logger);
+            connection.GetClient, goToBenchmark: () => SafeRun.Run(() => root.GoToAsync(3)), logger: Log.Logger);
 
         root = new SetupWizardViewModel(
             connection, environmentStep, targetsStep, cloudStep, benchmarkStep, recommendationsStep,

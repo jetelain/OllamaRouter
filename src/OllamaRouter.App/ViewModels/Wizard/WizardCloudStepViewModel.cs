@@ -40,6 +40,7 @@ public sealed class WizardExternalProviderRow
 public sealed partial class WizardCloudStepViewModel : ObservableObject, IWizardStep
 {
     private readonly Func<IOllamaRouterApiClient> _clientAccessor;
+    private readonly Func<Uri>? _daemonBaseUrl;
     // Single-writer gate (task #151): the entry refresh and the toggle/model-persist commands
     // can overlap on the same state writes — serialize them the way WizardTargetsStepViewModel
     // and WizardBenchmarkStepViewModel do (task #130 addendum bug class). The gate wait is
@@ -59,9 +60,11 @@ public sealed partial class WizardCloudStepViewModel : ObservableObject, IWizard
 
     public WizardCloudStepViewModel(
         Func<IOllamaRouterApiClient> clientAccessor,
-        Serilog.ILogger? logger = null)
+        Serilog.ILogger? logger = null,
+        Func<Uri>? daemonBaseUrl = null)
     {
         _clientAccessor = clientAccessor ?? throw new ArgumentNullException(nameof(clientAccessor));
+        _daemonBaseUrl = daemonBaseUrl;
         _logger = logger ?? Serilog.Log.Logger;
     }
 
@@ -472,8 +475,7 @@ public sealed partial class WizardCloudStepViewModel : ObservableObject, IWizard
             _logger.Information("Wizard step 3: cloud default model → '{Model}'", model);
             await _clientAccessor().UpdateConfigAsync(
                     new UpdateRouterConfigRequest(
-                        Cloud: new UpdateCloudConfigRequest(Enabled: CloudEnabled, DefaultModel: model)))
-                .ConfigureAwait(false);
+                        Cloud: new UpdateCloudConfigRequest(Enabled: CloudEnabled, DefaultModel: model)));
 
             await _refreshGate.WaitAsync().ConfigureAwait(false);
             try
@@ -493,14 +495,14 @@ public sealed partial class WizardCloudStepViewModel : ObservableObject, IWizard
             Message = null;
             Error = $"Router error {(int)ex.Status}: {ex.Error ?? "(no error body)"}";
             _logger.Warning("Wizard step 3: persisting cloud default model '{Model}' failed: {Error}", model, Error);
-            RevertSelection();
+            await RevertSelectionAsync();
         }
         catch (System.Net.Http.HttpRequestException ex)
         {
             Message = null;
             Error = $"Connection failed: {ex.Message}";
             _logger.Warning("Wizard step 3: persisting cloud default model '{Model}' failed: {Error}", model, Error);
-            RevertSelection();
+            await RevertSelectionAsync();
         }
         catch (System.Net.Sockets.SocketException ex)
         {
@@ -508,7 +510,7 @@ public sealed partial class WizardCloudStepViewModel : ObservableObject, IWizard
             Message = null;
             Error = $"Connection failed: {ex.Message}";
             _logger.Warning("Wizard step 3: persisting cloud default model '{Model}' failed: {Error}", model, Error);
-            RevertSelection();
+            await RevertSelectionAsync();
         }
         catch (System.IO.IOException ex)
         {
@@ -516,7 +518,7 @@ public sealed partial class WizardCloudStepViewModel : ObservableObject, IWizard
             Message = null;
             Error = $"Connection failed: {ex.Message}";
             _logger.Warning("Wizard step 3: persisting cloud default model '{Model}' failed: {Error}", model, Error);
-            RevertSelection();
+            await RevertSelectionAsync();
         }
         finally
         {
@@ -525,19 +527,24 @@ public sealed partial class WizardCloudStepViewModel : ObservableObject, IWizard
     }
 
     /// <summary>Reverts the dropdown to the last PERSISTED default (under the remote-state
-    /// guard so the revert itself does not re-trigger a persist).</summary>
-    private void RevertSelection()
-    {
-        _applyingRemoteState = true;
-        try
+    /// guard so the revert itself does not re-trigger a persist), marshaled onto the UI
+    /// thread and matching the catalog list's canonical casing.</summary>
+    private Task RevertSelectionAsync() =>
+        RunOnUiAsync(() =>
         {
-            SelectedCloudModel = CloudDefaultModel;
-        }
-        finally
-        {
-            _applyingRemoteState = false;
-        }
-    }
+            _applyingRemoteState = true;
+            try
+            {
+                SelectedCloudModel = CloudDefaultModel is { } defaultModel
+                    ? CloudModels.FirstOrDefault(m =>
+                        string.Equals(m, defaultModel, StringComparison.OrdinalIgnoreCase)) ?? defaultModel
+                    : null;
+            }
+            finally
+            {
+                _applyingRemoteState = false;
+            }
+        });
 
     /// <summary>
     /// Adds a provider target through the main app's dedicated dialog (task #151 — the
@@ -561,13 +568,13 @@ public sealed partial class WizardCloudStepViewModel : ObservableObject, IWizard
         catch (OllamaRouterApiException ex)
         {
             Message = null;
-            Error = WizardTargetErrors.MapAddTarget(ex);
+            Error = WizardTargetErrors.MapAddTarget(ex, _daemonBaseUrl?.Invoke());
             _logger.Warning("Wizard step 3: adding provider '{ProviderName}' failed: {Error}", request.Name, Error);
         }
         catch (System.Net.Http.HttpRequestException ex)
         {
             Message = null;
-            Error = WizardTargetErrors.MapAddTarget(ex);
+            Error = WizardTargetErrors.MapAddTarget(ex, _daemonBaseUrl?.Invoke());
             _logger.Warning("Wizard step 3: adding provider '{ProviderName}' failed: {Error}", request.Name, Error);
         }
         catch (System.Net.Sockets.SocketException ex)

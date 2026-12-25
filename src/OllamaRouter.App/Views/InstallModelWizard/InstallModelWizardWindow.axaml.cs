@@ -66,6 +66,7 @@ public partial class InstallModelWizardWindow : Window
     {
         if (DataContext is InstallModelWizardViewModel viewModel)
         {
+            viewModel.CloseRequestedSignal -= OnCloseRequested;
             // base.OnClosed(e) stays AFTER the awaited disposal (today's exact ordering).
             SafeRun.Run(async () =>
             {

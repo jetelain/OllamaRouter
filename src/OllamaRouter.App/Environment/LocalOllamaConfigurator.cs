@@ -421,10 +421,12 @@ internal sealed class LocalOllamaConfigurator
         var probe = PortProbe ?? DefaultPortProbe;
 
         // 1. The CONFIRMED persisted value wins when its own probe opens (Windows: User env).
+        var (_, mac) = Platform();
         string? host;
         try
         {
-            host = (OllamaHostReader ?? DefaultOllamaHostReader)();
+            host = (OllamaHostReader ?? DefaultOllamaHostReader)()
+                ?? (mac ? (LaunchctlGetenv ?? DefaultLaunchctlGetenv)(HostEnvVar) : null);
         }
         catch
         {
@@ -481,22 +483,32 @@ internal sealed class LocalOllamaConfigurator
             var addresses = (NonLoopbackLocalAddresses ?? DefaultNonLoopbackAddresses)();
             if (addresses.Count > 0)
             {
-                try
+                var probe = LanBindProbe ?? DefaultLanBindProbe;
+                var sawFalse = false;
+                foreach (var address in addresses)
                 {
-                    var result = (LanBindProbe ?? DefaultLanBindProbe)(addresses[0].ToString(), port);
-                    if (result is true)
+                    try
                     {
-                        return OllamaLanState.Lan;
-                    }
+                        var result = probe(address.ToString(), port);
+                        if (result is true)
+                        {
+                            return OllamaLanState.Lan;
+                        }
 
-                    if (result is false)
+                        if (result is false)
+                        {
+                            sawFalse = true;
+                        }
+                    }
+                    catch
                     {
-                        return OllamaLanState.Loopback;
+                        // A throwing probe is treated as a probe error; check remaining addresses.
                     }
                 }
-                catch
+
+                if (sawFalse)
                 {
-                    // A throwing probe is treated as a probe error (fall through to the env rule).
+                    return OllamaLanState.Loopback;
                 }
             }
         }
@@ -544,6 +556,26 @@ internal sealed class LocalOllamaConfigurator
     /// (Ollama's default bind); null / empty → Loopback; anything else (e.g.
     /// <c>"192.168.1.5"</c>) → <see cref="OllamaLanState.Unknown"/>.
     /// </summary>
+    private static string StripScheme(string trimmed)
+    {
+        var schemeEnd = trimmed.IndexOf("://", StringComparison.Ordinal);
+        if (schemeEnd >= 0)
+        {
+            trimmed = trimmed[(schemeEnd + 3)..];
+        }
+
+        var slash = trimmed.IndexOf('/');
+        if (slash >= 0)
+        {
+            trimmed = trimmed[..slash];
+        }
+
+        return trimmed;
+    }
+
+    private static string UnwrapBrackets(string host) =>
+        host.Length >= 2 && host[0] == '[' && host[^1] == ']' ? host[1..^1] : host;
+
     internal static OllamaLanState TryParseOllamaHostLanState(string? host)
     {
         if (string.IsNullOrWhiteSpace(host))
@@ -551,7 +583,24 @@ internal sealed class LocalOllamaConfigurator
             return OllamaLanState.Loopback; // unset → Ollama's default bind (loopback)
         }
 
-        var trimmed = host.Trim();
+        var trimmed = StripScheme(host.Trim());
+        if (trimmed.Length == 0)
+        {
+            return OllamaLanState.Unknown;
+        }
+
+        // Bare host values (including IPv6 "::" / "[::]" / "[::1]" without a port).
+        var bare = UnwrapBrackets(trimmed);
+        if (bare is "0.0.0.0" or "::" or "*")
+        {
+            return OllamaLanState.Lan;
+        }
+
+        if (bare is "127.0.0.1" or "::1" || string.Equals(bare, "localhost", StringComparison.OrdinalIgnoreCase))
+        {
+            return OllamaLanState.Loopback;
+        }
+
         var colon = trimmed.LastIndexOf(':');
         if (colon < 0)
         {
@@ -562,15 +611,10 @@ internal sealed class LocalOllamaConfigurator
                 : OllamaLanState.Unknown;
         }
 
-        var hostPart = trimmed[..colon];
-        if (hostPart.Length >= 2 && hostPart[0] == '[' && hostPart[^1] == ']')
+        var hostPart = UnwrapBrackets(trimmed[..colon]);
+        return hostPart.ToLowerInvariant() switch
         {
-            hostPart = hostPart[1..^1]; // bracketed IPv6: "[::]" → "::"
-        }
-
-        return hostPart switch
-        {
-            "" or "127.0.0.1" or "localhost" => OllamaLanState.Loopback,
+            "" or "127.0.0.1" or "localhost" or "::1" => OllamaLanState.Loopback,
             "0.0.0.0" or "::" or "*" => OllamaLanState.Lan,
             _ => OllamaLanState.Unknown,
         };
@@ -578,8 +622,8 @@ internal sealed class LocalOllamaConfigurator
 
     /// <summary>
     /// Pure OLLAMA_HOST port parser (task #150 — unit-testable): <c>"127.0.0.1:11435"</c> /
-    /// <c>"0.0.0.0:11435"</c> / <c>":11435"</c> / <c>"11435"</c> → 11435; null / empty /
-    /// junk / <c>"127.0.0.1:"</c> / out-of-range → null.
+    /// <c>"0.0.0.0:11435"</c> / <c>":11435"</c> / <c>"11435"</c> → 11435; bare hosts default
+    /// to <c>11434</c>; null / empty / junk / <c>"127.0.0.1:"</c> / out-of-range → null.
     /// </summary>
     internal static int? TryParseOllamaHostPort(string? host)
     {
@@ -588,7 +632,19 @@ internal sealed class LocalOllamaConfigurator
             return null;
         }
 
-        var trimmed = host.Trim();
+        var trimmed = StripScheme(host.Trim());
+        if (trimmed.Length == 0)
+        {
+            return null;
+        }
+
+        var bare = UnwrapBrackets(trimmed);
+        if (bare is "0.0.0.0" or "::" or "*" or "127.0.0.1" or "::1"
+            || string.Equals(bare, "localhost", StringComparison.OrdinalIgnoreCase))
+        {
+            return RouterPort;
+        }
+
         var colon = trimmed.LastIndexOf(':');
         var portText = colon >= 0 ? trimmed[(colon + 1)..] : trimmed;
         if (portText.Length is 0 or > 5)
@@ -704,7 +760,7 @@ internal sealed class LocalOllamaConfigurator
     {
         var (win, _) = Platform();
         var names = win
-            ? new[] { "ollama", "ollama app" }
+            ? new[] { "ollama app", "ollama" }
             : new[] { "Ollama", "ollama" };
         var lookup = ProcessNames ?? DefaultProcessNames;
         var killer = ProcessKiller ?? DefaultProcessKiller;
@@ -1239,17 +1295,21 @@ internal sealed class LocalOllamaConfigurator
     {
         using var process = Process.Start(startInfo)
             ?? throw new InvalidOperationException($"Failed to start '{startInfo.FileName}'.");
-        await process.WaitForExitAsync(ct).ConfigureAwait(false);
 
         // UseShellExecute=true (the Windows UAC case) forbids stream redirection — the tails
         // stay empty there (the exit code still drives the result).
         if (!startInfo.RedirectStandardOutput || !startInfo.RedirectStandardError)
         {
+            await process.WaitForExitAsync(ct).ConfigureAwait(false);
             return new ProcessRunResult(process.ExitCode, string.Empty, string.Empty);
         }
 
-        var stdout = await process.StandardOutput.ReadToEndAsync(ct).ConfigureAwait(false);
-        var stderr = await process.StandardError.ReadToEndAsync(ct).ConfigureAwait(false);
+        // Drain stdout and stderr concurrently before WaitForExitAsync to prevent pipe deadlocks.
+        var stdoutTask = process.StandardOutput.ReadToEndAsync(ct);
+        var stderrTask = process.StandardError.ReadToEndAsync(ct);
+        await process.WaitForExitAsync(ct).ConfigureAwait(false);
+        var stdout = await stdoutTask.ConfigureAwait(false);
+        var stderr = await stderrTask.ConfigureAwait(false);
         return new ProcessRunResult(process.ExitCode, Tail(stdout), Tail(stderr));
     }
 

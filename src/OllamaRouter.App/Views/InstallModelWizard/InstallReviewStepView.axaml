@@ -30,7 +30,7 @@
               BorderBrush="{DynamicResource SemiColorBorder}"
               BorderThickness="1">
         <StackPanel Spacing="4">
-          <CheckBox IsChecked="{Binding RunBenchmarkAfterInstall}" VerticalAlignment="Center">
+          <CheckBox IsChecked="{Binding RunBenchmarkAfterInstall}" IsEnabled="{Binding !IsRunning}" VerticalAlignment="Center">
             <TextBlock Text="Run micro-benchmark after install" />
           </CheckBox>
           <TextBlock TextWrapping="Wrap"
@@ -47,12 +47,12 @@
             <Border Padding="8,6" CornerRadius="6" Margin="0,2" Background="{DynamicResource NightCodeBgSurface}"
                     BorderBrush="{DynamicResource SemiColorBorder}" BorderThickness="1">
               <StackPanel Spacing="4">
-                <StackPanel Orientation="Horizontal" Spacing="10">
-                  <TextBlock Text="{Binding Target}" Width="140" FontWeight="SemiBold" VerticalAlignment="Center" />
-                  <TextBlock Text="{Binding Summary}" TextTrimming="CharacterEllipsis" VerticalAlignment="Center" Opacity="0.85" />
-                  <TextBlock Text="{Binding StatusText}" Width="230" TextTrimming="CharacterEllipsis"
-                             VerticalAlignment="Center" Foreground="{DynamicResource SemiColorText2}" />
-                </StackPanel>
+                <Grid ColumnDefinitions="140,*,230" ColumnSpacing="10">
+                  <TextBlock Grid.Column="0" Text="{Binding Target}" TextTrimming="CharacterEllipsis" FontWeight="SemiBold" VerticalAlignment="Center" />
+                  <TextBlock Grid.Column="1" Text="{Binding Summary}" TextTrimming="CharacterEllipsis" VerticalAlignment="Center" Opacity="0.85" ToolTip.Tip="{Binding Summary}" />
+                  <TextBlock Grid.Column="2" Text="{Binding StatusText}" TextTrimming="CharacterEllipsis"
+                             VerticalAlignment="Center" Foreground="{DynamicResource SemiColorText2}" ToolTip.Tip="{Binding StatusText}" />
+                </Grid>
                 <ProgressBar Value="{Binding ProgressValue}" Minimum="0" Maximum="100" Height="6"
                              IsIndeterminate="{Binding ProgressIndeterminate}"
                              IsVisible="{Binding ShowInstallProgress}" />
@@ -63,7 +63,7 @@
                            IsVisible="{Binding HasBenchmarkNote}" />
                 <ProgressBar Value="{Binding BenchmarkProgressValue}" Minimum="0" Maximum="100" Height="4"
                              IsIndeterminate="{Binding BenchmarkProgressIndeterminate}"
-                             IsVisible="{Binding HasBenchmarkProgress}" />
+                             IsVisible="{Binding ShowBenchmarkProgressBar}" />
                 <TextBlock Text="{Binding BenchmarkSummaryText}"
                            Foreground="{DynamicResource SemiColorText2}" FontSize="11" TextWrapping="Wrap"
                            IsVisible="{Binding HasBenchmarkSummary}" />

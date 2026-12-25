@@ -266,8 +266,9 @@ public sealed partial class WizardRecommendationsStepViewModel : ObservableObjec
     private readonly Action? _goToBenchmark;
     // Task #159: the resolved logger (the seam defaults to the static Serilog.Log.Logger).
     private readonly Serilog.ILogger _logger;
+    private readonly CancellationTokenSource _disposeCts = new();
     private bool _canGoToBenchmark;
-    private bool _disposed;
+    private int _disposed;
 
     public WizardRecommendationsStepViewModel(
         Func<IOllamaRouterApiClient> clientAccessor,
@@ -371,6 +372,16 @@ public sealed partial class WizardRecommendationsStepViewModel : ObservableObjec
             MessageIsError = true;
             Message = $"Connection failed: {ex.Message}";
         }
+        catch (System.Net.Sockets.SocketException ex)
+        {
+            MessageIsError = true;
+            Message = $"Connection failed: {ex.Message}";
+        }
+        catch (System.IO.IOException ex)
+        {
+            MessageIsError = true;
+            Message = $"Connection failed: {ex.Message}";
+        }
     }
 
     /// <summary>Generates recommendations from benchmark results and immediately applies
@@ -378,6 +389,11 @@ public sealed partial class WizardRecommendationsStepViewModel : ObservableObjec
     [RelayCommand(CanExecute = nameof(CanAct))]
     private async Task GenerateAndApply()
     {
+        if (!TryGetDisposeToken(out var disposeToken))
+        {
+            return;
+        }
+
         IsBusy = true;
         var generatedOk = false;
         try
@@ -390,11 +406,7 @@ public sealed partial class WizardRecommendationsStepViewModel : ObservableObjec
                 GoToBenchmarkCommand.NotifyCanExecuteChanged();
                 OnPropertyChanged(nameof(ShowGoToBenchmark));
             });
-            GeneratedAt = generated.GeneratedAt;
-            RolesAssigned = generated.Recommendations.Roles.Count;
-            NodesConfigured = generated.Targets.Count;
-            TotalContextCeilings = generated.Recommendations.Roles.Values.Sum(r => r.Nodes.Count);
-            await RunOnUiAsync(() => LoadMatrix(generated.Recommendations));
+            await RunOnUiAsync(() => LoadMatrix(generated.Recommendations, generated.Targets.Count));
             _logger.Information(
                 "Wizard step 5: recommendations generated ({Roles} role(s), {Nodes} node(s))",
                 RolesAssigned, NodesConfigured);
@@ -424,7 +436,7 @@ public sealed partial class WizardRecommendationsStepViewModel : ObservableObjec
             // freshly generated matrix (no extra round-trip); one failing pair does NOT stop
             // the rest, and the wizard-wide IsAnyStepBusy nav lock gates the run.
             var (aliasesCreated, aliasesFailed, aliasFailures) =
-                await CreateAliasesForMatrixAsync(generated.Recommendations).ConfigureAwait(false);
+                await CreateAliasesForMatrixAsync(generated.Recommendations, disposeToken).ConfigureAwait(false);
             if (aliasesFailed > 0)
             {
                 MessageIsError = true;
@@ -475,6 +487,18 @@ public sealed partial class WizardRecommendationsStepViewModel : ObservableObjec
             MessageIsError = true;
             Message = $"Connection failed: {ex.Message}";
         }
+        catch (System.Net.Sockets.SocketException ex)
+        {
+            _logger.Warning("Wizard step 5: recommendations generate/apply failed: {Message}", ex.Message);
+            MessageIsError = true;
+            Message = $"Connection failed: {ex.Message}";
+        }
+        catch (System.IO.IOException ex)
+        {
+            _logger.Warning("Wizard step 5: recommendations generate/apply failed: {Message}", ex.Message);
+            MessageIsError = true;
+            Message = $"Connection failed: {ex.Message}";
+        }
         finally
         {
             IsBusy = false;
@@ -495,12 +519,8 @@ public sealed partial class WizardRecommendationsStepViewModel : ObservableObjec
                 GoToBenchmarkCommand.NotifyCanExecuteChanged();
                 OnPropertyChanged(nameof(ShowGoToBenchmark));
             });
-            GeneratedAt = response.GeneratedAt;
-            RolesAssigned = response.Recommendations.Roles.Count;
-            NodesConfigured = response.Targets.Count;
-            TotalContextCeilings = response.Recommendations.Roles.Values.Sum(r => r.Nodes.Count);
             // Task #163: the rebuild runs on the UI thread (the FleetTargetsViewModel pattern).
-            await RunOnUiAsync(() => LoadMatrix(response.Recommendations));
+            await RunOnUiAsync(() => LoadMatrix(response.Recommendations, response.Targets.Count));
             _logger.Information(
                 "Wizard step 5: recommendations generated ({Roles} role(s), {Nodes} node(s))",
                 RolesAssigned, NodesConfigured);
@@ -514,7 +534,11 @@ public sealed partial class WizardRecommendationsStepViewModel : ObservableObjec
             MessageIsError = true;
             Message = "No benchmark results available — run the Step 4 micro-benchmark first";
             _canGoToBenchmark = true;
-            AppUiThread.InvokeOrPost(() => GoToBenchmarkCommand.NotifyCanExecuteChanged());
+            AppUiThread.InvokeOrPost(() =>
+            {
+                GoToBenchmarkCommand.NotifyCanExecuteChanged();
+                OnPropertyChanged(nameof(ShowGoToBenchmark));
+            });
         }
         catch (OllamaRouterApiException ex)
         {
@@ -523,6 +547,18 @@ public sealed partial class WizardRecommendationsStepViewModel : ObservableObjec
             Message = $"Router error {(int)ex.Status}: {ex.Error ?? "(no error body)"}";
         }
         catch (System.Net.Http.HttpRequestException ex)
+        {
+            _logger.Warning("Wizard step 5: recommendations generate failed: {Message}", ex.Message);
+            MessageIsError = true;
+            Message = $"Connection failed: {ex.Message}";
+        }
+        catch (System.Net.Sockets.SocketException ex)
+        {
+            _logger.Warning("Wizard step 5: recommendations generate failed: {Message}", ex.Message);
+            MessageIsError = true;
+            Message = $"Connection failed: {ex.Message}";
+        }
+        catch (System.IO.IOException ex)
         {
             _logger.Warning("Wizard step 5: recommendations generate failed: {Message}", ex.Message);
             MessageIsError = true;
@@ -538,6 +574,11 @@ public sealed partial class WizardRecommendationsStepViewModel : ObservableObjec
     [RelayCommand(CanExecute = nameof(CanAct))]
     private async Task Apply()
     {
+        if (!TryGetDisposeToken(out var disposeToken))
+        {
+            return;
+        }
+
         IsBusy = true;
         try
         {
@@ -556,6 +597,7 @@ public sealed partial class WizardRecommendationsStepViewModel : ObservableObjec
                     }
                 }
                 OnPropertyChanged(nameof(HasAppliedTargets));
+                OnPropertyChanged(nameof(IsGenerateAndApplyPrimary));
             });
 
             var baseMessage = response.Targets is null || response.Targets.Count == 0
@@ -581,6 +623,14 @@ public sealed partial class WizardRecommendationsStepViewModel : ObservableObjec
             {
                 _logger.Warning("Wizard step 5: post-apply matrix fetch failed — alias creation skipped: {Message}", ex.Message);
             }
+            catch (System.Net.Sockets.SocketException ex)
+            {
+                _logger.Warning("Wizard step 5: post-apply matrix fetch failed — alias creation skipped: {Message}", ex.Message);
+            }
+            catch (System.IO.IOException ex)
+            {
+                _logger.Warning("Wizard step 5: post-apply matrix fetch failed — alias creation skipped: {Message}", ex.Message);
+            }
 
             if (liveMatrix is null)
             {
@@ -590,7 +640,9 @@ public sealed partial class WizardRecommendationsStepViewModel : ObservableObjec
             }
             else
             {
-                var (aliasesCreated, aliasesFailed, aliasFailures) = await CreateAliasesForMatrixAsync(liveMatrix).ConfigureAwait(false);
+                await RunOnUiAsync(() => LoadMatrix(liveMatrix));
+                var (aliasesCreated, aliasesFailed, aliasFailures) =
+                    await CreateAliasesForMatrixAsync(liveMatrix, disposeToken).ConfigureAwait(false);
                 if (aliasesFailed > 0)
                 {
                     var lead = response.Targets is null || response.Targets.Count == 0
@@ -629,6 +681,18 @@ public sealed partial class WizardRecommendationsStepViewModel : ObservableObjec
             MessageIsError = true;
             Message = $"Connection failed: {ex.Message}";
         }
+        catch (System.Net.Sockets.SocketException ex)
+        {
+            _logger.Warning("Wizard step 5: recommendations apply failed: {Message}", ex.Message);
+            MessageIsError = true;
+            Message = $"Connection failed: {ex.Message}";
+        }
+        catch (System.IO.IOException ex)
+        {
+            _logger.Warning("Wizard step 5: recommendations apply failed: {Message}", ex.Message);
+            MessageIsError = true;
+            Message = $"Connection failed: {ex.Message}";
+        }
         finally
         {
             IsBusy = false;
@@ -646,9 +710,16 @@ public sealed partial class WizardRecommendationsStepViewModel : ObservableObjec
 
     private bool CanGoToBenchmark() => _canGoToBenchmark && !IsBusy;
 
-    private void LoadMatrix(FleetRecommendations matrix)
+    private void LoadMatrix(FleetRecommendations matrix, int? nodesConfiguredOverride = null)
     {
         GeneratedAt = matrix.GeneratedAt;
+        RolesAssigned = matrix.Roles.Count;
+        NodesConfigured = nodesConfiguredOverride ?? matrix.Roles.Values
+            .SelectMany(r => r.Nodes)
+            .Select(n => n.Target)
+            .Distinct(StringComparer.OrdinalIgnoreCase)
+            .Count();
+        TotalContextCeilings = matrix.Roles.Values.Sum(r => r.Nodes.Count);
 
         RoleRows.Clear();
         foreach (var role in RoleOrder)
@@ -716,7 +787,8 @@ public sealed partial class WizardRecommendationsStepViewModel : ObservableObjec
     /// the (created, failed) counts and the per-target failure lines
     /// (<c>"{target}: {error}"</c>, run order).
     /// </summary>
-    private async Task<(int Created, int Failed, List<string> Failures)> CreateAliasesForMatrixAsync(FleetRecommendations matrix)
+    private async Task<(int Created, int Failed, List<string> Failures)> CreateAliasesForMatrixAsync(
+        FleetRecommendations matrix, CancellationToken ct)
     {
         // Plan: the engine guarantees unique (model, node) pairs within a model's list, so
         // no de-duplication is needed. The (model, target, context) triple is exactly what
@@ -741,6 +813,11 @@ public sealed partial class WizardRecommendationsStepViewModel : ObservableObjec
         var failures = new List<string>();
         foreach (var (model, target, context, alias, useMmap) in plan)
         {
+            if (Volatile.Read(ref _disposed) != 0 || ct.IsCancellationRequested)
+            {
+                break;
+            }
+
             // Every role that won this model renders its OWN row for the same (model, target)
             // (the engine shares one node list) — the run broadcasts the live state to all of
             // them (OrdinalIgnoreCase match, like the server-side target matching).
@@ -777,7 +854,7 @@ public sealed partial class WizardRecommendationsStepViewModel : ObservableObjec
                 // Task #185: mmap nodes pin use_mmap = true on the alias Modelfile; every
                 // other pair sends null (the request DTO omits the flag — WhenWritingNull).
                 var result = await client.PullModelAsync(
-                    model, target, context, progress, CancellationToken.None,
+                    model, target, context, progress, ct,
                     useMmap: useMmap ? true : null)
                     .ConfigureAwait(false);
                 if (result.Succeeded)
@@ -804,6 +881,17 @@ public sealed partial class WizardRecommendationsStepViewModel : ObservableObjec
                         }
                     });
                 }
+            }
+            catch (OperationCanceledException) when (ct.IsCancellationRequested)
+            {
+                await RunOnUiAsync(() =>
+                {
+                    foreach (var row in rows)
+                    {
+                        row.SetCancelled();
+                    }
+                });
+                break;
             }
             catch (OllamaRouterApiException ex)
             {
@@ -882,15 +970,36 @@ public sealed partial class WizardRecommendationsStepViewModel : ObservableObjec
         }
     }
 
+    private bool TryGetDisposeToken(out CancellationToken token)
+    {
+        if (Volatile.Read(ref _disposed) != 0)
+        {
+            token = default;
+            return false;
+        }
+
+        try
+        {
+            token = _disposeCts.Token;
+            return true;
+        }
+        catch (ObjectDisposedException)
+        {
+            token = default;
+            return false;
+        }
+    }
+
     /// <inheritdoc />
     public ValueTask DisposeAsync()
     {
-        if (_disposed)
+        if (Interlocked.Exchange(ref _disposed, 1) != 0)
         {
             return ValueTask.CompletedTask;
         }
 
-        _disposed = true;
+        _disposeCts.Cancel();
+        _disposeCts.Dispose();
         return ValueTask.CompletedTask;
     }
 }

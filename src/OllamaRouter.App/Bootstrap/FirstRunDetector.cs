@@ -60,11 +60,69 @@ internal static class FirstRunDetector
 
     /// <summary>
     /// The canonical user-config path the Setup Wizard persists its completion scaffold to
-    /// (task #208): <see cref="AppContext.BaseDirectory"/> is probe root #2, so a scaffold here
-    /// makes <see cref="NeedsSetupWizard"/> resolve to <c>false</c> on the next launch
-    /// regardless of the env/platform roots.
+    /// (task #208): honors <c>$OLLAMAROUTER_HOME</c> first (probe root #1), else
+    /// <see cref="AppContext.BaseDirectory"/> (probe root #2), so a scaffold here makes
+    /// <see cref="NeedsSetupWizard"/> resolve to <c>false</c> on the next launch.
     /// </summary>
-    internal static string DefaultConfigFilePath() => Path.Combine(AppContext.BaseDirectory, ConfigFileRelativePath);
+    internal static string DefaultConfigFilePath()
+    {
+        var home = Environment.GetEnvironmentVariable(HomeEnvironmentVariable);
+        var root = !string.IsNullOrWhiteSpace(home) ? home : AppContext.BaseDirectory;
+        return Path.Combine(root, ConfigFileRelativePath);
+    }
+
+    /// <summary>
+    /// Writes the wizard-completion scaffold to <see cref="DefaultConfigFilePath"/>, falling
+    /// back to the per-user platform root if the primary location is unwritable.
+    /// </summary>
+    internal static bool TryWriteDefaultCompletionScaffold() =>
+        TryWriteCompletionScaffold(DefaultCompletionScaffoldCandidates());
+
+    /// <summary>
+    /// Tries writing the completion scaffold to <paramref name="candidatePaths"/> in order,
+    /// stopping immediately if a candidate already exists or a write succeeds.
+    /// </summary>
+    internal static bool TryWriteCompletionScaffold(IEnumerable<string> candidatePaths)
+    {
+        foreach (var path in candidatePaths)
+        {
+            if (string.IsNullOrWhiteSpace(path))
+            {
+                continue;
+            }
+
+            try
+            {
+                if (File.Exists(path))
+                {
+                    return false; // already configured — do not write a fallback scaffold
+                }
+            }
+            catch (Exception)
+            {
+                continue;
+            }
+
+            if (TryWriteCompletionScaffold(path))
+            {
+                return true;
+            }
+
+            try
+            {
+                if (File.Exists(path))
+                {
+                    return false; // a concurrent writer created the file first
+                }
+            }
+            catch (Exception)
+            {
+                // Unwritable path — fall through to the next candidate.
+            }
+        }
+
+        return false;
+    }
 
     /// <summary>
     /// Writes the wizard-completion scaffold (<c>{}</c>) at <paramref name="configFilePath"/>
@@ -119,6 +177,17 @@ internal static class FirstRunDetector
         }
     }
 
+    private static IEnumerable<string> DefaultCompletionScaffoldCandidates()
+    {
+        yield return DefaultConfigFilePath();
+        yield return Path.Combine(PlatformDefaultRoot(), ConfigFileRelativePath);
+    }
+
+    private static string PlatformDefaultRoot() =>
+        OperatingSystem.IsWindows()
+            ? Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "OllamaRouter")
+            : Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), ".ollamarouter");
+
     private static IEnumerable<string> DefaultRoots()
     {
         var home = Environment.GetEnvironmentVariable(HomeEnvironmentVariable);
@@ -128,8 +197,6 @@ internal static class FirstRunDetector
         }
 
         yield return AppContext.BaseDirectory;
-        yield return OperatingSystem.IsWindows()
-            ? Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "OllamaRouter")
-            : Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), ".ollamarouter");
+        yield return PlatformDefaultRoot();
     }
 }

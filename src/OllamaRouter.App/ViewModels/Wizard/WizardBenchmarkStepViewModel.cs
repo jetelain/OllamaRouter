@@ -554,6 +554,7 @@ public sealed partial class WizardBenchmarkStepViewModel : ObservableObject, IWi
                 _refreshGate.Release();
             }
 
+            Error = null;
             Message = "Benchmark results cleared.";
             _logger.Information("Wizard step 4: results cleared");
             await RefreshAsync(CancellationToken.None).ConfigureAwait(false);
@@ -591,7 +592,7 @@ public sealed partial class WizardBenchmarkStepViewModel : ObservableObject, IWi
         }
     }
 
-    private bool CanRun() => !IsBusy && HasSelectedCandidate;
+    private bool CanRun() => !IsBusy && HasSelectedCandidate && !IsBenchmarkRunning;
 
     /// <summary>
     /// Whether at least one candidate model is selected (task #152): the Run button's
@@ -608,7 +609,7 @@ public sealed partial class WizardBenchmarkStepViewModel : ObservableObject, IWi
         }
     }
 
-    private bool CanClear() => !IsBusy;
+    private bool CanClear() => !IsBusy && !IsBenchmarkRunning && HasResultRows;
 
     /// <summary>
     /// The poller tick / on-demand refresh: the one-shot-per-entry candidate load (task
@@ -902,7 +903,7 @@ public sealed partial class WizardBenchmarkStepViewModel : ObservableObject, IWi
                     Role = result.Role.ToString(),
                     NumCtx = result.NumCtx,
                     DecodeTokensPerSecond = result.DecodeTokensPerSecond,
-                    Viable = result.DecodeTokensPerSecond >= MinViableTokensPerSecond,
+                    Viable = result.Viable,
                     Reason = result.Reason,
                     // Task #185: the per-rung mmap latch rides the ContextText badge.
                     UseMmap = result.UseMmap,
@@ -932,16 +933,21 @@ public sealed partial class WizardBenchmarkStepViewModel : ObservableObject, IWi
 
     private void NotifyBenchmarkProgressChanged()
     {
-        OnPropertyChanged(nameof(HasBenchmarkRows));
-        OnPropertyChanged(nameof(HasResultRows));
-        OnPropertyChanged(nameof(IsBenchmarkRunning));
-        OnPropertyChanged(nameof(IsRunPrimary));
-        OnPropertyChanged(nameof(ShowProgressBar));
-        OnPropertyChanged(nameof(ShowIdleHint));
-        OnPropertyChanged(nameof(IdleHintText));
-        OnPropertyChanged(nameof(ShowCompletionBanner));
-        OnPropertyChanged(nameof(ProgressPercent));
-        OnPropertyChanged(nameof(ProgressSummaryText));
+        AppUiThread.InvokeOrPost(() =>
+        {
+            OnPropertyChanged(nameof(HasBenchmarkRows));
+            OnPropertyChanged(nameof(HasResultRows));
+            OnPropertyChanged(nameof(IsBenchmarkRunning));
+            OnPropertyChanged(nameof(IsRunPrimary));
+            OnPropertyChanged(nameof(ShowProgressBar));
+            OnPropertyChanged(nameof(ShowIdleHint));
+            OnPropertyChanged(nameof(IdleHintText));
+            OnPropertyChanged(nameof(ShowCompletionBanner));
+            OnPropertyChanged(nameof(ProgressPercent));
+            OnPropertyChanged(nameof(ProgressSummaryText));
+            RunBenchmarksCommand.NotifyCanExecuteChanged();
+            ClearResultsCommand.NotifyCanExecuteChanged();
+        });
     }
 
     /// <summary>

@@ -57,7 +57,7 @@ public sealed partial class SetupWizardViewModel : ObservableObject, IAsyncDispo
         // persisted) no longer re-opens the wizard on every relaunch. The seam is injectable for
         // tests; null ⇒ the real FirstRunDetector scaffold write.
         _persistCompletionScaffold = persistCompletionScaffold
-            ?? (() => { FirstRunDetector.TryWriteCompletionScaffold(FirstRunDetector.DefaultConfigFilePath()); });
+            ?? (() => { FirstRunDetector.TryWriteDefaultCompletionScaffold(); });
 
         BackCommand = new AsyncRelayCommand(() => GoToAsync(SelectedStep - 1), () => CanGoBack);
         NextCommand = new AsyncRelayCommand(() => GoToAsync(SelectedStep + 1), () => CanGoNext);
@@ -307,7 +307,7 @@ public sealed partial class SetupWizardViewModel : ObservableObject, IAsyncDispo
         // re-check keeps a stale navigation a no-op.
         if (SelectedStep == 0 && !InitialStepEntry.IsCompleted)
         {
-            await InitialStepEntry.ConfigureAwait(false);
+            await InitialStepEntry;
             if (newStep == SelectedStep || IsAnyStepBusy)
             {
                 return;
