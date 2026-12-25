@@ -248,7 +248,8 @@ public sealed partial class SettingsPricingForm : ObservableObject
             return null;
         }
 
-        if (!double.TryParse(raw, NumberStyles.Float, CultureInfo.InvariantCulture, out var value) || value < 0)
+        if (!double.TryParse(raw, NumberStyles.Float, CultureInfo.InvariantCulture, out var value) ||
+            !double.IsFinite(value) || value < 0)
         {
             error = $"\"{raw}\" must be a non-negative number (or blank).";
             return null;
@@ -261,7 +262,7 @@ public sealed partial class SettingsPricingForm : ObservableObject
 /// <summary>
 /// The Cloud section form (task #102, spec §5.4). Wire semantics of
 /// <c>defaultModel</c> / <c>preferredRelayTarget</c> on save: null/absent = no change,
-/// <c>""</c> = clear.
+/// <c>""</c> = clear (blank form fields emit <c>""</c> to clear the persisted setting).
 /// </summary>
 public sealed partial class SettingsCloudForm : ObservableObject
 {
@@ -273,15 +274,14 @@ public sealed partial class SettingsCloudForm : ObservableObject
     /// <summary><c>enabled</c> (always applied on save).</summary>
     public bool Enabled { get => _enabled; set => SetProperty(ref _enabled, value); }
 
-    /// <summary><c>defaultModel</c> (null/blank = no change; explicit "" clears).</summary>
+    /// <summary><c>defaultModel</c> (blank emits <c>""</c> to clear the persisted model).</summary>
     public string DefaultModel
     {
         get => _defaultModel;
         set => SetProperty(ref _defaultModel, value);
     }
 
-    /// <summary><c>preferredRelayTarget</c> (null/blank = no change; explicit "" clears to
-    /// "Local").</summary>
+    /// <summary><c>preferredRelayTarget</c> (blank emits <c>""</c> to clear to "Local").</summary>
     public string PreferredRelayTarget
     {
         get => _preferredRelayTarget;
@@ -301,13 +301,13 @@ public sealed partial class SettingsCloudForm : ObservableObject
     }
 
     /// <summary>
-    /// Builds the PUT wire section: <c>defaultModel</c> / <c>preferredRelayTarget</c> are sent
-    /// exactly as typed (the wire distinguishes null = no change from "" = clear).
+    /// Builds the PUT wire section: blank <c>defaultModel</c> / <c>preferredRelayTarget</c>
+    /// values emit <c>""</c> (clear on the server); non-blank values are trimmed.
     /// </summary>
     public UpdateCloudConfigRequest Build() => new(
         Enabled,
-        string.IsNullOrWhiteSpace(DefaultModel) ? null : DefaultModel.Trim(),
-        string.IsNullOrWhiteSpace(PreferredRelayTarget) ? null : PreferredRelayTarget.Trim());
+        string.IsNullOrWhiteSpace(DefaultModel) ? string.Empty : DefaultModel.Trim(),
+        string.IsNullOrWhiteSpace(PreferredRelayTarget) ? string.Empty : PreferredRelayTarget.Trim());
 }
 
 /// <summary>
@@ -382,6 +382,24 @@ public sealed partial class SettingsViewModel : RouterTabViewModel
     [ObservableProperty]
     private bool _isLoaded;
 
+    /// <summary>
+    /// Clears connection-scoped state (one-time key panels, cached keys, and loaded flag)
+    /// when switching to a different router instance.
+    /// </summary>
+    public void ResetForConnectionSwitch()
+    {
+        AppUiThread.InvokeOrPost(() =>
+        {
+            CreatedKeyName = null;
+            CreatedKey = null;
+            IsCreatedKeyPanelVisible = false;
+            RotatedKey = null;
+            IsRotatedKeyPanelVisible = false;
+            IsLoaded = false;
+            ApiKeys.Clear();
+        });
+    }
+
     /// <inheritdoc />
     protected override async Task RefreshCoreAsync(CancellationToken ct)
     {
@@ -389,21 +407,24 @@ public sealed partial class SettingsViewModel : RouterTabViewModel
         var config = await client.GetConfigAsync(ct).ConfigureAwait(false);
         var keys = await client.GetApiKeysAsync(ct).ConfigureAwait(false);
 
-        DynamicContext.Populate(config.DynamicContext);
-        Resilience.Populate(config.Resilience);
-        Pricing.Populate(config.Pricing);
-        Cloud.Populate(config.Cloud);
-
-        RequireKeyForAllEndpoints = config.ApiSecurity.RequireKeyForAllEndpoints;
-        DefaultKeyRotationHours = config.ApiSecurity.DefaultKeyRotationHours;
-
-        ApiKeys.Clear();
-        foreach (var key in keys.Keys)
+        await AppUiThread.RunOnUiAsync(() =>
         {
-            ApiKeys.Add(key);
-        }
+            DynamicContext.Populate(config.DynamicContext);
+            Resilience.Populate(config.Resilience);
+            Pricing.Populate(config.Pricing);
+            Cloud.Populate(config.Cloud);
 
-        IsLoaded = true;
+            RequireKeyForAllEndpoints = config.ApiSecurity.RequireKeyForAllEndpoints;
+            DefaultKeyRotationHours = config.ApiSecurity.DefaultKeyRotationHours;
+
+            ApiKeys.Clear();
+            foreach (var key in keys.Keys)
+            {
+                ApiKeys.Add(key);
+            }
+
+            IsLoaded = true;
+        }).ConfigureAwait(false);
     }
 
     /// <summary>
@@ -432,17 +453,20 @@ public sealed partial class SettingsViewModel : RouterTabViewModel
                 Resilience: resilience,
                 Pricing: pricing), ct).ConfigureAwait(false);
 
-            if (response.Config is not null)
+            await AppUiThread.RunOnUiAsync(() =>
             {
-                DynamicContext.Populate(response.Config.DynamicContext);
-                Resilience.Populate(response.Config.Resilience);
-                Pricing.Populate(response.Config.Pricing);
-                Cloud.Populate(response.Config.Cloud);
-                RequireKeyForAllEndpoints = response.Config.ApiSecurity.RequireKeyForAllEndpoints;
-                DefaultKeyRotationHours = response.Config.ApiSecurity.DefaultKeyRotationHours;
-            }
+                if (response.Config is not null)
+                {
+                    DynamicContext.Populate(response.Config.DynamicContext);
+                    Resilience.Populate(response.Config.Resilience);
+                    Pricing.Populate(response.Config.Pricing);
+                    Cloud.Populate(response.Config.Cloud);
+                    RequireKeyForAllEndpoints = response.Config.ApiSecurity.RequireKeyForAllEndpoints;
+                    DefaultKeyRotationHours = response.Config.ApiSecurity.DefaultKeyRotationHours;
+                }
 
-            SetError(null);
+                SetError(null);
+            }).ConfigureAwait(false);
         }
         catch (OllamaRouterApiException ex)
         {
@@ -493,10 +517,13 @@ public sealed partial class SettingsViewModel : RouterTabViewModel
             var created = await ClientAccessor()
                 .CreateApiKeyAsync(new ApiKeyCreateRequest(CreateKeyName.Trim(), validForHours), ct)
                 .ConfigureAwait(false);
-            CreatedKeyName = created.Name;
-            CreatedKey = created.Key;
-            IsCreatedKeyPanelVisible = true;
-            SetError(null);
+            await AppUiThread.RunOnUiAsync(() =>
+            {
+                CreatedKeyName = created.Name;
+                CreatedKey = created.Key;
+                IsCreatedKeyPanelVisible = true;
+                SetError(null);
+            }).ConfigureAwait(false);
             await RefreshKeysOnlyAsync(ct).ConfigureAwait(false);
         }
         catch (OllamaRouterApiException ex)
@@ -550,9 +577,12 @@ public sealed partial class SettingsViewModel : RouterTabViewModel
         try
         {
             var rotated = await ClientAccessor().RotateDefaultKeyAsync(ct).ConfigureAwait(false);
-            RotatedKey = rotated.Key;
-            IsRotatedKeyPanelVisible = true;
-            SetError(null);
+            await AppUiThread.RunOnUiAsync(() =>
+            {
+                RotatedKey = rotated.Key;
+                IsRotatedKeyPanelVisible = true;
+                SetError(null);
+            }).ConfigureAwait(false);
         }
         catch (OllamaRouterApiException ex)
         {
@@ -568,11 +598,14 @@ public sealed partial class SettingsViewModel : RouterTabViewModel
     private async Task RefreshKeysOnlyAsync(CancellationToken ct)
     {
         var keys = await ClientAccessor().GetApiKeysAsync(ct).ConfigureAwait(false);
-        ApiKeys.Clear();
-        foreach (var key in keys.Keys)
+        await AppUiThread.RunOnUiAsync(() =>
         {
-            ApiKeys.Add(key);
-        }
+            ApiKeys.Clear();
+            foreach (var key in keys.Keys)
+            {
+                ApiKeys.Add(key);
+            }
+        }).ConfigureAwait(false);
     }
 
     internal static bool ValidateKeyName(string? name, out string? error)

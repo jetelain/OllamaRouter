@@ -280,25 +280,6 @@ public sealed partial class FleetTargetsViewModel : RouterTabViewModel
     /// Edit/Add/Delete of that target and by a VM rebuild.</summary>
     private readonly HashSet<string> _autoProbeNoRetry = new(StringComparer.OrdinalIgnoreCase);
 
-    private static async Task RunOnUiAsync(Action action)
-    {
-        try
-        {
-            if (Avalonia.Application.Current is null || Avalonia.Threading.Dispatcher.UIThread.CheckAccess())
-            {
-                action();
-            }
-            else
-            {
-                await Avalonia.Threading.Dispatcher.UIThread.InvokeAsync(action);
-            }
-        }
-        catch
-        {
-            action();
-        }
-    }
-
     /// <inheritdoc />
     protected override async Task RefreshCoreAsync(CancellationToken ct)
     {
@@ -312,7 +293,7 @@ public sealed partial class FleetTargetsViewModel : RouterTabViewModel
         var hardwareByName = hardware.Nodes.ToDictionary(n => n.Target, StringComparer.OrdinalIgnoreCase);
 
         var eligibleNames = new List<string>();
-        await RunOnUiAsync(() =>
+        await AppUiThread.RunOnUiAsync(() =>
         {
             Rows.Clear();
             // Config order is the canonical row order.
@@ -472,7 +453,7 @@ public sealed partial class FleetTargetsViewModel : RouterTabViewModel
         // The per-row busy state is set on the CURRENT row immediately (UI-marshalled — the
         // probe may be fired from a non-UI context; in tests there is no Avalonia application
         // so the marshal runs inline).
-        await RunOnUiAsync(() =>
+        await AppUiThread.RunOnUiAsync(() =>
         {
             var row = Rows.FirstOrDefault(r => string.Equals(r.Name, name, StringComparison.OrdinalIgnoreCase));
             if (row is not null)
@@ -528,7 +509,7 @@ public sealed partial class FleetTargetsViewModel : RouterTabViewModel
 
             // The rows are rebuilt under this task (the 5 s poll) — resolve the CURRENT row
             // by name and marshal the busy-state release to the UI thread.
-            await RunOnUiAsync(() =>
+            await AppUiThread.RunOnUiAsync(() =>
             {
                 var row = Rows.FirstOrDefault(r => string.Equals(r.Name, name, StringComparison.OrdinalIgnoreCase));
                 if (row is null)
@@ -685,11 +666,15 @@ public sealed partial class FleetTargetsViewModel : RouterTabViewModel
         }
         catch (OllamaRouterApiException ex)
         {
-            SetError(ex.Error ?? ex.Message);
+            var error = ex.Error ?? ex.Message;
+            await RefreshAsync(ct).ConfigureAwait(false);
+            SetError(error);
         }
         catch (Exception ex)
         {
-            SetError(ex.Message);
+            var error = ex.Message;
+            await RefreshAsync(ct).ConfigureAwait(false);
+            SetError(error);
         }
     }
 

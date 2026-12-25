@@ -105,8 +105,14 @@ public sealed class AppConnectionService : IAppConnectionService
 
         var normalized = NormalizeOrLog(profile);
         var fromMode = _profile.Mode;
-        DisposeCurrent();
-        (_profile, (_client, _daemonLauncher)) = (normalized, Build(normalized));
+        var (newClient, newLauncher) = Build(normalized);
+        var oldClient = _client;
+        var oldLauncher = _daemonLauncher;
+        _profile = normalized;
+        _client = newClient;
+        _daemonLauncher = newLauncher;
+        (oldClient as IDisposable)?.Dispose();
+        (oldLauncher as IDisposable)?.Dispose();
         // Task #159 connection lifecycle: the API key value NEVER reaches the log directly —
         // only through SecretsMasker.Mask (AC7 privacy choke point).
         _logger.Information(

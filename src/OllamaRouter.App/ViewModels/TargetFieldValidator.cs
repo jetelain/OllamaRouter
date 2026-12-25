@@ -87,7 +87,8 @@ internal static class TargetFieldValidator
     {
         if (!string.IsNullOrWhiteSpace(value) &&
             (!double.TryParse(value, System.Globalization.NumberStyles.Float,
-                System.Globalization.CultureInfo.InvariantCulture, out var watts) || watts < 0))
+                System.Globalization.CultureInfo.InvariantCulture, out var watts) ||
+             !double.IsFinite(watts) || watts < 0))
         {
             error = "powerWatts must be a non-negative number (or blank).";
             return false;

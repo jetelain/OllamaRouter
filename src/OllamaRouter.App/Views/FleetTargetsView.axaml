@@ -103,6 +103,12 @@
                   <TextBlock Text="no hardware profile yet" Foreground="{DynamicResource SemiColorText2}"
                              IsVisible="{Binding HasHardwareProfile, Converter={x:Static converters:BoolNegateConverter.Instance}}"/>
                 </StackPanel>
+
+                <!-- Transient explicit hardware-probe error (task #144) -->
+                <TextBlock Text="{Binding ProbeError}"
+                           Foreground="{DynamicResource NightCodeAccentCrimsonLightText}"
+                           TextWrapping="Wrap"
+                           IsVisible="{Binding ProbeError, Converter={x:Static StringConverters.IsNotNullOrEmpty}}"/>
               </StackPanel>
             </Border>
           </DataTemplate>

@@ -31,8 +31,36 @@ public partial class EditExternalProviderDialog : Window
         DataContext = form ?? throw new ArgumentNullException(nameof(form));
     }
 
-    private void OnSaveClick(object? sender, RoutedEventArgs e) =>
-        Close(true);
+    /// <summary>
+    /// Validates the form BEFORE any close: on error reports it through the form's inline
+    /// banner (<see cref="ExternalProviderEditFormViewModel.ReportError"/>) and returns
+    /// <c>false</c> WITHOUT closing — Avalonia cannot re-show a closed window, so the Save
+    /// handler must never close on an invalid form. On success returns <c>true</c>.
+    /// </summary>
+    internal bool TryValidateForSave()
+    {
+        if (DataContext is not ExternalProviderEditFormViewModel form)
+        {
+            return false;
+        }
+
+        var (_, error) = form.BuildUpdateRequest();
+        if (error is not null)
+        {
+            form.ReportError(error);
+            return false;
+        }
+
+        return true;
+    }
+
+    private void OnSaveClick(object? sender, RoutedEventArgs e)
+    {
+        if (TryValidateForSave())
+        {
+            Close(true);
+        }
+    }
 
     private void OnCancelClick(object? sender, RoutedEventArgs e) =>
         Close(false);

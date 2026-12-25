@@ -151,6 +151,18 @@ public sealed partial class EditAgentWalletDialogViewModel : ObservableObject
         OnPropertyChanged(string.Empty);
     }
 
+    partial void OnIsBusyChanged(bool value)
+    {
+        AppUiThread.InvokeOrPost(() =>
+        {
+            SavePolicyCommand?.NotifyCanExecuteChanged();
+            TopUpCommand?.NotifyCanExecuteChanged();
+            SetAdjustmentCommand?.NotifyCanExecuteChanged();
+            ResetGlobalCommand?.NotifyCanExecuteChanged();
+            DeleteCommand?.NotifyCanExecuteChanged();
+        });
+    }
+
     // ------------------------------------------------------------------
     //  Actions (each guarded by the busy flag; validation mirrors the server 400 rules)
     // ------------------------------------------------------------------
@@ -305,6 +317,7 @@ public sealed partial class EditAgentWalletDialogViewModel : ObservableObject
             var response = await _clientAccessor().AdjustWalletAsync(
                 AgentId, new AdjustWalletRequest { AddUsd = addUsd });
             ApplyMutation("Credit adjusted.", response);
+            AddUsdText = string.Empty;
         });
     }
 
@@ -333,6 +346,7 @@ public sealed partial class EditAgentWalletDialogViewModel : ObservableObject
             var response = await _clientAccessor().AdjustWalletAsync(
                 AgentId, new AdjustWalletRequest { SetAdjustmentUsd = setAdjustment });
             ApplyMutation("Credit adjustment set.", response);
+            SetAdjustmentText = string.Empty;
         });
     }
 
@@ -368,6 +382,10 @@ public sealed partial class EditAgentWalletDialogViewModel : ObservableObject
         {
             var response = await _clientAccessor().DeleteWalletPolicyAsync(AgentId);
             ApplyMutation("Wallet deleted (clean slate).", response);
+            GlobalLimitText = string.Empty;
+            WindowLimitText = string.Empty;
+            WindowDaysText = string.Empty;
+            SelectedEnforcement = "warn";
         });
     }
 

@@ -62,8 +62,14 @@ public partial class MainWindow : Window
             // ordering — SafeRun never reorders the body).
             SafeRun.Run(async () =>
             {
-                await viewModel.DisposeAsync();
-                base.OnClosed(e);
+                try
+                {
+                    await viewModel.DisposeAsync();
+                }
+                finally
+                {
+                    base.OnClosed(e);
+                }
             });
         }
         else

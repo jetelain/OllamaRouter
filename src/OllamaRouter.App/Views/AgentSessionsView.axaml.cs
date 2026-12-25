@@ -1,5 +1,6 @@
 using Avalonia.Controls;
 using Avalonia.Interactivity;
+using OllamaRouter.App.Logging;
 using OllamaRouter.App.ViewModels;
 using OllamaRouter.App.Views.Dialogs;
 
@@ -33,10 +34,17 @@ public partial class AgentSessionsView : UserControl
             return;
         }
 
+        EditAgentWalletDialog? dialog = null;
         var dialogViewModel = viewModel.CreateEditAgentWalletDialogViewModel(
             row,
-            (message, title) => Confirm.ShowAsync(owner, message, title));
-        var dialog = new EditAgentWalletDialog(dialogViewModel);
-        _ = dialog.ShowDialog(owner);
+            (message, title) => Confirm.ShowAsync(dialog ?? owner, message, title));
+        dialog = new EditAgentWalletDialog(dialogViewModel);
+        SafeRun.Run(
+            () => dialog.ShowDialog(owner),
+            surfaceError: message =>
+            {
+                viewModel.LastError = message;
+                viewModel.IsErrorVisible = true;
+            });
     }
 }

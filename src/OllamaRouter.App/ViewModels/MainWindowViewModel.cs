@@ -27,7 +27,11 @@ public sealed partial class MainWindowViewModel : ObservableObject, IAsyncDispos
     // Task #159: the observed RouterDaemonState transition gate (D8): log STATE CHANGES only
     // (null = not yet observed) — a stopped/running daemon must not re-log every 2–3 s probe.
     private RouterDaemonState? _lastDaemonState;
+    private readonly object _statusPollGate = new();
     private bool _disposed;
+    private bool _suppressConnectionChangedRefresh;
+    private CancellationTokenSource? _statusPollCts;
+    private Task? _statusPollTask;
     // Task #159: the resolved logger (the seam defaults to the static Serilog.Log.Logger).
     private readonly ILogger _logger;
 
@@ -253,10 +257,20 @@ public sealed partial class MainWindowViewModel : ObservableObject, IAsyncDispos
         await RunGuardedAsync(async token =>
         {
             _logger.Information("Connecting to local daemon");
-            await _connection
-                .SwitchConnectionAsync(AppConnectionService.LocalProfile(), token).ConfigureAwait(false);
+            _suppressConnectionChangedRefresh = true;
+            try
+            {
+                await _connection
+                    .SwitchConnectionAsync(AppConnectionService.LocalProfile(), token).ConfigureAwait(false);
+            }
+            finally
+            {
+                _suppressConnectionChangedRefresh = false;
+            }
+
             IsLocalModeChanged();
             await LocalInitializeAsync(token).ConfigureAwait(false);
+            await SettingsTab.RefreshAsync(token).ConfigureAwait(false);
         }, ct);
     }
 
@@ -286,12 +300,22 @@ public sealed partial class MainWindowViewModel : ObservableObject, IAsyncDispos
             _logger.Information(
                 "Connecting to remote router at {BaseUrl} (API key: {ApiKey})",
                 uri, SecretsMasker.Mask(RemoteApiKey));
-            await _connection
-                .SwitchConnectionAsync(
-                    new RouterConnectionProfile(RouterConnectionMode.Remote, uri, RemoteApiKey), token)
-                .ConfigureAwait(false);
+            _suppressConnectionChangedRefresh = true;
+            try
+            {
+                await _connection
+                    .SwitchConnectionAsync(
+                        new RouterConnectionProfile(RouterConnectionMode.Remote, uri, RemoteApiKey), token)
+                    .ConfigureAwait(false);
+            }
+            finally
+            {
+                _suppressConnectionChangedRefresh = false;
+            }
+
             IsLocalModeChanged();
             await ProbeRemoteAsync(token).ConfigureAwait(false);
+            await SettingsTab.RefreshAsync(token).ConfigureAwait(false);
         }, ct);
     }
 
@@ -324,6 +348,7 @@ public sealed partial class MainWindowViewModel : ObservableObject, IAsyncDispos
             var cartographyTask = CartographyTab.StartPollingAsync(ct);
             var settingsTask = SettingsTab.RefreshAsync(ct);
             await Task.WhenAll(monitorTask, sessionsTask, fleetTask, cartographyTask, settingsTask).ConfigureAwait(false);
+            StartStatusPolling();
         }
         finally
         {
@@ -335,20 +360,85 @@ public sealed partial class MainWindowViewModel : ObservableObject, IAsyncDispos
     /// <inheritdoc />
     public async ValueTask DisposeAsync()
     {
-        if (_disposed)
+        CancellationTokenSource? statusPollCts;
+        Task? statusPollTask;
+        lock (_statusPollGate)
         {
-            return;
+            if (Volatile.Read(ref _disposed))
+            {
+                return;
+            }
+
+            Volatile.Write(ref _disposed, true);
+            statusPollCts = _statusPollCts;
+            _statusPollCts = null;
+            statusPollTask = _statusPollTask;
+            _statusPollTask = null;
         }
 
-        _disposed = true;
         _connection.ConnectionChanged -= OnConnectionChanged;
-        _commandGate.Dispose();
+
+        if (statusPollCts is not null)
+        {
+            await statusPollCts.CancelAsync().ConfigureAwait(false);
+        }
+
+        if (statusPollTask is not null)
+        {
+            try
+            {
+                await statusPollTask.ConfigureAwait(false);
+            }
+            catch (OperationCanceledException)
+            {
+                // Expected on shutdown.
+            }
+        }
+
+        statusPollCts?.Dispose();
+        _connection.Dispose();
         await MonitorTab.DisposeAsync().ConfigureAwait(false);
         await SessionsTab.DisposeAsync().ConfigureAwait(false);
         await FleetTab.DisposeAsync().ConfigureAwait(false);
         await CartographyTab.DisposeAsync().ConfigureAwait(false);
         await SettingsTab.DisposeAsync().ConfigureAwait(false);
         GC.SuppressFinalize(this);
+    }
+
+    private void StartStatusPolling()
+    {
+        lock (_statusPollGate)
+        {
+            if (Volatile.Read(ref _disposed) || _statusPollCts is not null)
+            {
+                return;
+            }
+
+            var cts = new CancellationTokenSource();
+            _statusPollCts = cts;
+            _statusPollTask = PollStatusLoopAsync(cts.Token);
+        }
+    }
+
+    private async Task PollStatusLoopAsync(CancellationToken ct)
+    {
+        using var timer = new PeriodicTimer(TimeSpan.FromSeconds(10));
+        try
+        {
+            while (await timer.WaitForNextTickAsync(ct).ConfigureAwait(false))
+            {
+                if (Volatile.Read(ref _disposed) || ct.IsCancellationRequested)
+                {
+                    break;
+                }
+
+                await RefreshStatusAsync(ct).ConfigureAwait(false);
+            }
+        }
+        catch (OperationCanceledException) when (ct.IsCancellationRequested)
+        {
+            // Normal shutdown.
+        }
     }
 
     // -- Internals ---------------------------------------------------------------
@@ -587,6 +677,8 @@ public sealed partial class MainWindowViewModel : ObservableObject, IAsyncDispos
 
     private void IsLocalModeChanged()
     {
+        OnPropertyChanged(nameof(IsLocalMode));
+        OnPropertyChanged(nameof(BaseUrl));
         RaiseCommandAvailability();
         RaiseButtonVisibility();
     }
@@ -632,7 +724,7 @@ public sealed partial class MainWindowViewModel : ObservableObject, IAsyncDispos
     /// </summary>
     private async Task RunGuardedAsync(Func<CancellationToken, Task> action, CancellationToken ct)
     {
-        if (_disposed)
+        if (Volatile.Read(ref _disposed))
         {
             return;
         }
@@ -646,36 +738,49 @@ public sealed partial class MainWindowViewModel : ObservableObject, IAsyncDispos
             return; // The view model was disposed while the command was queued.
         }
 
-        if (_disposed)
-        {
-            return; // The view model was disposed while the command was queued.
-        }
-
-        IsBusy = true;
-        RaiseCommandAvailability();
         try
         {
+            if (Volatile.Read(ref _disposed))
+            {
+                return; // The view model was disposed while the command was queued.
+            }
+
+            IsBusy = true;
+            RaiseCommandAvailability();
             await action(ct).ConfigureAwait(false);
         }
         finally
         {
             IsBusy = false;
             RaiseCommandAvailability();
-            _commandGate.Release();
+            try
+            {
+                _commandGate.Release();
+            }
+            catch (ObjectDisposedException)
+            {
+                // Ignore if disposed concurrently.
+            }
         }
     }
 
     private void OnConnectionChanged()
     {
-        if (_disposed)
+        if (Volatile.Read(ref _disposed))
         {
             return;
         }
 
+        Views.TargetLocationVisuals.Clear();
+        SettingsTab.ResetForConnectionSwitch();
         IsLocalModeChanged();
         SetStatus(DaemonStatus.Connecting, string.Empty);
         IsDaemonRunning = false;
         RaiseCommandAvailability();
-        _ = RefreshStatusAsync(CancellationToken.None);
+        if (!_suppressConnectionChangedRefresh)
+        {
+            _ = RefreshStatusAsync(CancellationToken.None);
+            _ = SettingsTab.RefreshAsync(CancellationToken.None);
+        }
     }
 }

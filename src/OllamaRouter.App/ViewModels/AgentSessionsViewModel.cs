@@ -59,15 +59,30 @@ public sealed record AgentWalletRow(
 
     /// <summary>The wallet limit text ("$X global · $Y/Dd"; "No caps" for a policy without
     /// caps; "Unlimited" for an agent without a policy).</summary>
-    public string FormattedLimit => Wallet.Policy is not { } policy
-        ? "Unlimited"
-        : policy.GlobalLimitUsd is { } global || policy.WindowLimitUsd is { } window
-            ? string.Join(" · ",
-                policy.GlobalLimitUsd is { } g ? $"global {EditAgentWalletDialogViewModel.FormatUsd(g)}" : null,
-                policy.WindowLimitUsd is { } w
-                    ? $"window {EditAgentWalletDialogViewModel.FormatUsd(w)}/{policy.WindowDays?.ToString(CultureInfo.InvariantCulture) ?? "-"}d"
-                    : null) ?? string.Empty
-            : "No caps";
+    public string FormattedLimit
+    {
+        get
+        {
+            if (Wallet.Policy is not { } policy)
+            {
+                return "Unlimited";
+            }
+
+            var parts = new List<string>(2);
+            if (policy.GlobalLimitUsd is { } g)
+            {
+                parts.Add($"global {EditAgentWalletDialogViewModel.FormatUsd(g)}");
+            }
+
+            if (policy.WindowLimitUsd is { } w)
+            {
+                var days = policy.WindowDays?.ToString(CultureInfo.InvariantCulture) ?? "-";
+                parts.Add($"window {EditAgentWalletDialogViewModel.FormatUsd(w)}/{days}d");
+            }
+
+            return parts.Count > 0 ? string.Join(" · ", parts) : "No caps";
+        }
+    }
 
     /// <summary>The governing remaining budget ("Unlimited" when null = no caps).</summary>
     public string FormattedRemaining => Wallet.RemainingUsd is { } remaining
@@ -295,6 +310,8 @@ public sealed partial class AgentSessionsViewModel : RouterTabViewModel
     [ObservableProperty]
     private string? _walletDetailNote;
 
+    private int _walletGeneration;
+
     /// <summary>
     /// Formats a SERVER-computed cost figure for display: <c>"{currency} {value:F2}"</c>
     /// (invariant culture; a missing currency symbol falls back to "$" like the Monitor tab);
@@ -349,25 +366,6 @@ public sealed partial class AgentSessionsViewModel : RouterTabViewModel
             totalCloudValue);
     }
 
-    private static async Task RunOnUiAsync(Action action)
-    {
-        try
-        {
-            if (Avalonia.Application.Current is null || Avalonia.Threading.Dispatcher.UIThread.CheckAccess())
-            {
-                action();
-            }
-            else
-            {
-                await Avalonia.Threading.Dispatcher.UIThread.InvokeAsync(action);
-            }
-        }
-        catch
-        {
-            action();
-        }
-    }
-
     /// <inheritdoc />
     protected override async Task RefreshCoreAsync(CancellationToken ct)
     {
@@ -376,7 +374,7 @@ public sealed partial class AgentSessionsViewModel : RouterTabViewModel
             var response = await ClientAccessor().GetSessionsAsync(ct).ConfigureAwait(false);
             var previousAgentId = SelectedRow?.AgentId;
 
-            await RunOnUiAsync(() =>
+            await AppUiThread.RunOnUiAsync(() =>
             {
                 Sessions.Clear();
                 foreach (var item in response.Sessions)
@@ -414,7 +412,11 @@ public sealed partial class AgentSessionsViewModel : RouterTabViewModel
             // Task #204: the wallet section runs in its OWN try/catch (inline
             // WalletSectionError; last-good rows preserved) — also when the session fetch
             // above failed (the exception still propagates to the base-class banner).
-            await RefreshWalletSectionCoreAsync(ct).ConfigureAwait(false);
+            // Skip when the refresh itself was cancelled.
+            if (!ct.IsCancellationRequested)
+            {
+                await RefreshWalletSectionCoreAsync(ct).ConfigureAwait(false);
+            }
         }
     }
 
@@ -436,6 +438,7 @@ public sealed partial class AgentSessionsViewModel : RouterTabViewModel
         // default-assignment path is guarded: the field initialiser never fires this hook
         // before the collection exists because the setter runs on the UI thread only when
         // the value actually changes).
+        Interlocked.Increment(ref _walletGeneration);
         _ = RefreshWalletSectionCoreAsync(CancellationToken.None);
     }
 
@@ -449,17 +452,33 @@ public sealed partial class AgentSessionsViewModel : RouterTabViewModel
     /// </summary>
     private async Task RefreshWalletSectionCoreAsync(CancellationToken ct)
     {
+        if (ct.IsCancellationRequested)
+        {
+            return;
+        }
+
+        var generation = Interlocked.Increment(ref _walletGeneration);
+        var periodDays = SelectedWalletPeriod.Days;
         RouterWalletListResponse wallets;
         RouterAgentUsageListResponse usage;
         try
         {
             wallets = await ClientAccessor().GetWalletsAsync(ct).ConfigureAwait(false);
-            usage = await ClientAccessor().GetAgentsAsync(SelectedWalletPeriod.Days, ct).ConfigureAwait(false);
+            usage = await ClientAccessor().GetAgentsAsync(periodDays, ct).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException) when (ct.IsCancellationRequested)
+        {
+            return;
         }
         catch (OllamaRouterApiException ex) when (ex.Status == HttpStatusCode.NotFound)
         {
-            await RunOnUiAsync(() =>
+            await AppUiThread.RunOnUiAsync(() =>
             {
+                if (generation != Volatile.Read(ref _walletGeneration))
+                {
+                    return;
+                }
+
                 WalletRows.Clear();
                 SelectedWalletRow = null;
                 HasWalletRows = false;
@@ -469,12 +488,25 @@ public sealed partial class AgentSessionsViewModel : RouterTabViewModel
         }
         catch (Exception ex)
         {
-            await RunOnUiAsync(() => WalletSectionError = $"Wallet section unavailable: {ex.Message}");
+            await AppUiThread.RunOnUiAsync(() =>
+            {
+                if (generation != Volatile.Read(ref _walletGeneration))
+                {
+                    return;
+                }
+
+                WalletSectionError = $"Wallet section unavailable: {ex.Message}";
+            });
             return;
         }
 
-        await RunOnUiAsync(() =>
+        await AppUiThread.RunOnUiAsync(() =>
         {
+            if (generation != Volatile.Read(ref _walletGeneration))
+            {
+                return;
+            }
+
             var previousAgentId = SelectedWalletRow?.AgentId;
 
             var usageById = new Dictionary<string, RouterAgentUsageItem>(StringComparer.OrdinalIgnoreCase);
@@ -523,17 +555,19 @@ public sealed partial class AgentSessionsViewModel : RouterTabViewModel
     /// </summary>
     private async Task LoadWalletDetailAsync(AgentWalletRow row)
     {
+        var period = SelectedWalletPeriod;
         try
         {
             var detail = await ClientAccessor()
-                .GetAgentDetailAsync(row.AgentId, SelectedWalletPeriod.Days, CancellationToken.None)
+                .GetAgentDetailAsync(row.AgentId, period.Days, CancellationToken.None)
                 .ConfigureAwait(false);
 
-            await RunOnUiAsync(() =>
+            await AppUiThread.RunOnUiAsync(() =>
             {
-                if (SelectedWalletRow?.AgentId != row.AgentId)
+                if (!string.Equals(SelectedWalletRow?.AgentId, row.AgentId, StringComparison.OrdinalIgnoreCase)
+                    || SelectedWalletPeriod.Period != period.Period)
                 {
-                    return; // the selection moved on while the fetch was in flight
+                    return; // the selection or period moved on while the fetch was in flight
                 }
 
                 SelectedWalletModelRows.Clear();
@@ -554,9 +588,10 @@ public sealed partial class AgentSessionsViewModel : RouterTabViewModel
         }
         catch (OllamaRouterApiException ex) when (ex.Status == HttpStatusCode.NotFound)
         {
-            await RunOnUiAsync(() =>
+            await AppUiThread.RunOnUiAsync(() =>
             {
-                if (SelectedWalletRow?.AgentId != row.AgentId)
+                if (!string.Equals(SelectedWalletRow?.AgentId, row.AgentId, StringComparison.OrdinalIgnoreCase)
+                    || SelectedWalletPeriod.Period != period.Period)
                 {
                     return;
                 }
@@ -568,9 +603,10 @@ public sealed partial class AgentSessionsViewModel : RouterTabViewModel
         }
         catch (Exception ex)
         {
-            await RunOnUiAsync(() =>
+            await AppUiThread.RunOnUiAsync(() =>
             {
-                if (SelectedWalletRow?.AgentId != row.AgentId)
+                if (!string.Equals(SelectedWalletRow?.AgentId, row.AgentId, StringComparison.OrdinalIgnoreCase)
+                    || SelectedWalletPeriod.Period != period.Period)
                 {
                     return;
                 }
@@ -619,7 +655,7 @@ public sealed partial class AgentSessionsViewModel : RouterTabViewModel
                 .GetSessionDetailAsync(row.AgentId, CancellationToken.None)
                 .ConfigureAwait(false);
 
-            await RunOnUiAsync(() =>
+            await AppUiThread.RunOnUiAsync(() =>
             {
                 if (SelectedRow?.AgentId != row.AgentId)
                 {
@@ -652,7 +688,7 @@ public sealed partial class AgentSessionsViewModel : RouterTabViewModel
 
     private async Task SetDetailErrorAsync(AgentSessionRow row, string message)
     {
-        await RunOnUiAsync(() =>
+        await AppUiThread.RunOnUiAsync(() =>
         {
             if (SelectedRow?.AgentId != row.AgentId)
             {

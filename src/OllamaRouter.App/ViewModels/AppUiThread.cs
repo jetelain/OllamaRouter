@@ -41,25 +41,18 @@ internal static class AppUiThread
     /// with no <see cref="Avalonia.Application.Current"/> or when already on the UI thread the
     /// action runs SYNCHRONOUSLY inline (headless tests stay deterministic); otherwise the
     /// action is awaited via <see cref="Avalonia.Threading.Dispatcher.UIThread.InvokeAsync"/>.
-    /// A dispatch failure falls back to a last-resort inline run so an update is never
-    /// silently dropped.
+    /// Exceptions from <paramref name="action"/> propagate to the caller instead of
+    /// re-executing on the calling background thread.
     /// </summary>
     public static async Task RunOnUiAsync(Action action)
     {
-        try
+        if (Avalonia.Application.Current is null || Avalonia.Threading.Dispatcher.UIThread.CheckAccess())
         {
-            if (Avalonia.Application.Current is null || Avalonia.Threading.Dispatcher.UIThread.CheckAccess())
-            {
-                action();
-            }
-            else
-            {
-                await Avalonia.Threading.Dispatcher.UIThread.InvokeAsync(action);
-            }
+            action();
         }
-        catch
+        else
         {
-            action(); // an inline fallback if the dispatch throws (never drop an update)
+            await Avalonia.Threading.Dispatcher.UIThread.InvokeAsync(action);
         }
     }
 }

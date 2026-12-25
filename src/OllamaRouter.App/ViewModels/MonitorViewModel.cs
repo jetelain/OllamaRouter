@@ -363,32 +363,18 @@ public sealed partial class MonitorViewModel : RouterTabViewModel
     [ObservableProperty]
     private string? _reclaimResultText;
 
-    private static async Task RunOnUiAsync(Action action)
-    {
-        try
-        {
-            if (Avalonia.Application.Current is null || Avalonia.Threading.Dispatcher.UIThread.CheckAccess())
-            {
-                action();
-            }
-            else
-            {
-                await Avalonia.Threading.Dispatcher.UIThread.InvokeAsync(action);
-            }
-        }
-        catch
-        {
-            action();
-        }
-    }
-
     /// <inheritdoc />
     protected override async Task RefreshCoreAsync(CancellationToken ct)
     {
         var state = await ClientAccessor().GetMonitorStateAsync(ct).ConfigureAwait(false);
 
-        await RunOnUiAsync(() =>
+        await AppUiThread.RunOnUiAsync(() =>
         {
+            foreach (var item in state.Fleet)
+            {
+                Views.TargetLocationVisuals.Register(item.Name, item.Location);
+            }
+
             ActiveRequests.Clear();
             foreach (var item in state.InProgress)
             {
@@ -518,7 +504,6 @@ public sealed partial class MonitorViewModel : RouterTabViewModel
             FleetRows.Clear();
             foreach (var item in state.Fleet)
             {
-                Views.TargetLocationVisuals.Register(item.Name, item.Location);
                 var row = new MonitorFleetRow(
                     item.Name, item.Enabled, item.Liveness, item.InFlightRequests, item.ActiveModel,
                     item.ResidentModels ?? (IReadOnlyList<string>)Array.Empty<string>(), item.Location, item.Url,

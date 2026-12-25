@@ -136,7 +136,7 @@ public sealed partial class UninstallDialogViewModel : ObservableObject
             var response = await _clientAccessor()
                 .UninstallModelAsync(ModelName, selected.Select(t => t.Target).ToList(), ct)
                 .ConfigureAwait(false);
-            foreach (var row in Targets)
+            foreach (var row in selected)
             {
                 var result = response.Targets.FirstOrDefault(t =>
                     string.Equals(t.Target, row.Target, StringComparison.OrdinalIgnoreCase));

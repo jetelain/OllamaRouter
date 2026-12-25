@@ -237,14 +237,24 @@ public sealed class InstallTargetsStepViewModelTests
         vm.NextCommand.Execute(null);
         Assert.Equal(2, vm.SelectedStep);
 
-        // 2 → 1: fetch B starts (gated, stays IN FLIGHT)...
+        // 2 → 1: returning from Review for the SAME model preserves cached state (Stream 3 I4;
+        // no refetch).
         vm.BackCommand.Execute(null);
         Assert.Equal(1, vm.SelectedStep);
-        await WaitUntilAsync(() => FleetCalls(fake) == 2);
-        // ...1 → 0 (B still in flight), then 0 → 1: fetch C re-enters the SAME step
-        // while B is in flight (gated) — the re-entrancy burst from the bug report.
+        Assert.Equal(1, FleetCalls(fake));
+
+        // 1 → 0, change ModelReference, then 0 → 1: fetch B starts (gated, stays IN FLIGHT)...
         vm.BackCommand.Execute(null);
         Assert.Equal(0, vm.SelectedStep);
+        vm.ModelStep.ModelReference = "gemma3:4b";
+        vm.NextCommand.Execute(null);
+        Assert.Equal(1, vm.SelectedStep);
+        await WaitUntilAsync(() => FleetCalls(fake) == 2);
+        // ...1 → 0 (B still in flight), change ModelReference again, then 0 → 1: fetch C
+        // re-enters the SAME step while B is in flight (gated) — the re-entrancy burst.
+        vm.BackCommand.Execute(null);
+        Assert.Equal(0, vm.SelectedStep);
+        vm.ModelStep.ModelReference = "llama3.2:3b";
         vm.NextCommand.Execute(null);
         Assert.Equal(1, vm.SelectedStep);
         await WaitUntilAsync(() => FleetCalls(fake) == 3);

@@ -61,8 +61,8 @@ public partial class FleetTargetsView : UserControl
                     }
                     else
                     {
-                        form.ReportError(error);
-                        dialog.Show(); // keep the dialog open on the validation error
+                        viewModel.LastError = error;
+                        viewModel.IsErrorVisible = true;
                     }
                 }
             },
@@ -95,8 +95,8 @@ public partial class FleetTargetsView : UserControl
                     }
                     else
                     {
-                        form.ReportError(error);
-                        dialog.Show(); // keep the dialog open on the validation error
+                        viewModel.LastError = error;
+                        viewModel.IsErrorVisible = true;
                     }
                 }
             },
@@ -116,26 +116,21 @@ public partial class FleetTargetsView : UserControl
             return;
         }
 
-        // Task #171: dispatch to the DEDICATED per-type edit dialog (the single-pass flow
-        // mirrors the task #149 add handlers): Save → BuildUpdateRequest → the EditTarget
-        // command; validation error → the banner stays up and the dialog re-opens (the
-        // follow-up Save simply closes without submitting).
+        // Task #171: dispatch to the DEDICATED per-type edit dialog. Validation runs inside
+        // the dialog's Save handler before closing so an invalid form never closes the window.
         Window dialog;
         Func<(UpdateTargetRequest Request, string? Error)> buildUpdateRequest;
-        Action<string?> reportError;
         if (UseExternalProviderEditDialog(row.Type))
         {
             var providerForm = viewModel.CreateExternalProviderEditForm(row);
             dialog = new EditExternalProviderDialog(providerForm);
             buildUpdateRequest = providerForm.BuildUpdateRequest;
-            reportError = providerForm.ReportError;
         }
         else
         {
             var ollamaForm = viewModel.CreateOllamaNodeEditForm(row);
             dialog = new EditOllamaNodeDialog(ollamaForm);
             buildUpdateRequest = ollamaForm.BuildUpdateRequest;
-            reportError = ollamaForm.ReportError;
         }
 
         SafeRun.Run(
@@ -150,8 +145,8 @@ public partial class FleetTargetsView : UserControl
                     }
                     else
                     {
-                        reportError(error);
-                        dialog.Show(); // keep the dialog open on the validation error
+                        viewModel.LastError = error;
+                        viewModel.IsErrorVisible = true;
                     }
                 }
             },

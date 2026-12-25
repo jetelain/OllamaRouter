@@ -27,6 +27,7 @@ public abstract partial class RouterTabViewModel : ObservableObject, IAsyncDispo
     private readonly SemaphoreSlim _refreshGate = new(1, 1);
     private readonly Func<TimeSpan, CancellationToken, Task> _pollDelay;
     private DashboardPoller? _poller;
+    private bool _disposed;
 
     protected RouterTabViewModel(
         Func<IOllamaRouterApiClient> clientAccessor,
@@ -72,13 +73,30 @@ public abstract partial class RouterTabViewModel : ObservableObject, IAsyncDispo
     /// </summary>
     public async Task RefreshAsync(CancellationToken ct = default)
     {
-        if (!await _refreshGate.WaitAsync(0, ct).ConfigureAwait(false))
+        if (Volatile.Read(ref _disposed))
         {
             return;
         }
 
         try
         {
+            if (!await _refreshGate.WaitAsync(0, ct).ConfigureAwait(false))
+            {
+                return;
+            }
+        }
+        catch (ObjectDisposedException)
+        {
+            return;
+        }
+
+        try
+        {
+            if (Volatile.Read(ref _disposed))
+            {
+                return;
+            }
+
             await RefreshCoreAsync(ct).ConfigureAwait(false);
             SetError(null);
         }
@@ -104,7 +122,14 @@ public abstract partial class RouterTabViewModel : ObservableObject, IAsyncDispo
         }
         finally
         {
-            _refreshGate.Release();
+            try
+            {
+                _refreshGate.Release();
+            }
+            catch (ObjectDisposedException)
+            {
+                // The view model was disposed while a refresh was in flight.
+            }
         }
     }
 
@@ -127,6 +152,7 @@ public abstract partial class RouterTabViewModel : ObservableObject, IAsyncDispo
     /// <inheritdoc />
     public async ValueTask DisposeAsync()
     {
+        Volatile.Write(ref _disposed, true);
         var poller = _poller;
         _poller = null;
         if (poller is not null)
@@ -134,7 +160,6 @@ public abstract partial class RouterTabViewModel : ObservableObject, IAsyncDispo
             await poller.DisposeAsync().ConfigureAwait(false);
         }
 
-        _refreshGate.Dispose();
         GC.SuppressFinalize(this);
     }
 

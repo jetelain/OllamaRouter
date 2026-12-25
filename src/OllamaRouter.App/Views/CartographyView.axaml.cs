@@ -36,7 +36,17 @@ public partial class CartographyView : UserControl
         }
 
         var dialog = new PreloadDialog(viewModel.CreatePreloadDialog(row.Name));
-        dialog.ShowDialog(owner);
+        SafeRun.Run(
+            async () =>
+            {
+                await dialog.ShowDialog(owner);
+                await viewModel.RefreshAsync();
+            },
+            surfaceError: message =>
+            {
+                viewModel.LastError = message;
+                viewModel.IsErrorVisible = true;
+            });
     }
 
     private void OnInstallModelClick(object? sender, RoutedEventArgs e)

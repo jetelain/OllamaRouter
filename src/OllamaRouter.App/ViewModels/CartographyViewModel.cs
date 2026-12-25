@@ -186,25 +186,6 @@ public sealed partial class CartographyViewModel : RouterTabViewModel
     /// <summary>The flat loaded-process list (cartesian flatten of nodes × loaded models).</summary>
     public ObservableCollection<CartographyLoadedModelRow> LoadedProcesses { get; } = [];
 
-    private static async Task RunOnUiAsync(Action action)
-    {
-        try
-        {
-            if (Avalonia.Application.Current is null || Avalonia.Threading.Dispatcher.UIThread.CheckAccess())
-            {
-                action();
-            }
-            else
-            {
-                await Avalonia.Threading.Dispatcher.UIThread.InvokeAsync(action);
-            }
-        }
-        catch
-        {
-            action();
-        }
-    }
-
     /// <inheritdoc />
     protected override async Task RefreshCoreAsync(CancellationToken ct)
     {
@@ -216,7 +197,7 @@ public sealed partial class CartographyViewModel : RouterTabViewModel
             .Where(node => !string.Equals(node.Name, CloudPseudoTargetName, StringComparison.OrdinalIgnoreCase))
             .ToList();
 
-        await RunOnUiAsync(() =>
+        await AppUiThread.RunOnUiAsync(() =>
         {
             Nodes.Clear();
             foreach (var node in matrixNodes)

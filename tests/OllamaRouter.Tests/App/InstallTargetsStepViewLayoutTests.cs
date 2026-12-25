@@ -97,26 +97,26 @@ public sealed class InstallTargetsStepViewLayoutTests
         return Assert.IsType<StackPanel>(Assert.IsType<Border>(built).Child);
     }
 
-    private static StackPanel LoadIdentityStrip()
+    private static Panel LoadIdentityStrip()
     {
         var row = LoadRow();
-        // The identity strip is the row's first (horizontal, checkbox-leading) StackPanel.
-        return row.Children.OfType<StackPanel>().Single(sp =>
-            sp.Children.OfType<CheckBox>().Any() &&
-            sp.Children.OfType<TextBlock>().Any(tb => BindingPath(tb, TextBlock.TextProperty) == "HardwareText"));
+        // The identity strip is the row's first horizontal strip (Grid after Stream 3 I2).
+        return row.Children.OfType<Panel>().Single(p =>
+            p.Children.OfType<CheckBox>().Any() &&
+            p.Children.OfType<TextBlock>().Any(tb => BindingPath(tb, TextBlock.TextProperty) == "HardwareText"));
     }
 
     /// <summary>
-    /// Task #185: the row's PULLABLE input strip — the horizontal StackPanel gated by
-    /// <c>IsEnabled="{Binding Pullable}"</c> that carries the per-target QuantTag +
+    /// Task #185: the row's PULLABLE input strip — the horizontal strip (Grid after Stream 3 I2)
+    /// gated by <c>IsEnabled="{Binding Pullable}"</c> that carries the per-target QuantTag +
     /// Context TextBox inputs (BOTH modes, task #131) and the "SSD mmap" toggle.
     /// </summary>
-    private static StackPanel LoadInputStrip()
+    private static Panel LoadInputStrip()
     {
         var row = LoadRow();
-        return row.Children.OfType<StackPanel>().Single(sp =>
-            sp.Children.OfType<TextBox>().Any(tb => BindingPath(tb, TextBox.TextProperty) == "QuantTag") &&
-            sp.Children.OfType<TextBox>().Any(tb => BindingPath(tb, TextBox.TextProperty) == "Context"));
+        return row.Children.OfType<Panel>().Single(p =>
+            p.Children.OfType<TextBox>().Any(tb => BindingPath(tb, TextBox.TextProperty) == "QuantTag") &&
+            p.Children.OfType<TextBox>().Any(tb => BindingPath(tb, TextBox.TextProperty) == "Context"));
     }
 
     /// <summary>

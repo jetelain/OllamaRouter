@@ -34,6 +34,13 @@ public static class TargetLocationVisuals
         }
     }
 
+    public static void Clear()
+    {
+        s_locations.Clear();
+        s_locations["Local"] = "local";
+        s_locations["Cloud"] = "cloud";
+    }
+
     public static string ClassifyLocation(string? nameOrLocation)
     {
         if (string.IsNullOrWhiteSpace(nameOrLocation))
@@ -43,6 +50,11 @@ public static class TargetLocationVisuals
 
         var trimmed = nameOrLocation.Trim();
         var lower = trimmed.ToLowerInvariant();
+
+        if (lower is "total")
+        {
+            return "total";
+        }
 
         if (lower is "local" or "remote" or "cloud")
         {
