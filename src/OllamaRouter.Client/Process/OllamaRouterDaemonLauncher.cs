@@ -62,6 +62,9 @@ public sealed class OllamaRouterDaemonLauncher : IOllamaRouterDaemonLauncher, ID
         /// <summary>Whether the process has exited (a query failure is treated as exited).</summary>
         bool HasExited { get; }
 
+        /// <summary>The process exit code when exited and available; otherwise <c>null</c>.</summary>
+        int? ExitCode => null;
+
         /// <summary>Kills the process and its entire tree.</summary>
         void KillEntireProcessTree();
 
@@ -91,6 +94,21 @@ public sealed class OllamaRouterDaemonLauncher : IOllamaRouterDaemonLauncher, ID
                     // A query failure (e.g. the process vanished on Unix) is treated as exited
                     // so the wait loop always terminates and the final probe decides the outcome.
                     return true;
+                }
+            }
+        }
+
+        public int? ExitCode
+        {
+            get
+            {
+                try
+                {
+                    return _process.HasExited ? _process.ExitCode : null;
+                }
+                catch (Exception)
+                {
+                    return null;
                 }
             }
         }
@@ -353,6 +371,14 @@ public sealed class OllamaRouterDaemonLauncher : IOllamaRouterDaemonLauncher, ID
             var deadline = Environment.TickCount64 + (long)_startTimeout.TotalMilliseconds;
             while (true)
             {
+                if (process.HasExited)
+                {
+                    var exitCode = process.ExitCode;
+                    var detail = exitCode.HasValue ? $" (exit code {exitCode.Value})" : string.Empty;
+                    throw new RouterDaemonException(
+                        $"Daemon executable '{executablePath}' exited prematurely before becoming ready{detail}.");
+                }
+
                 var probe = await GetStatusAsync(ct).ConfigureAwait(false);
                 if (probe.State == RouterDaemonState.Running)
                 {
@@ -373,7 +399,12 @@ public sealed class OllamaRouterDaemonLauncher : IOllamaRouterDaemonLauncher, ID
                 if (probe.State == RouterDaemonState.PortOccupiedByOtherService)
                 {
                     // The child lost the bind race (a foreign owner already serves the port).
-                    throw new RouterDaemonPortOccupiedException(probe);
+                    if (throwWhenOccupied)
+                    {
+                        throw new RouterDaemonPortOccupiedException(probe);
+                    }
+
+                    return probe;
                 }
 
                 if (Environment.TickCount64 >= deadline)

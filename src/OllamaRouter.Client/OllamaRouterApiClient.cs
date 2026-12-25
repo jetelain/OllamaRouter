@@ -570,18 +570,23 @@ public sealed class OllamaRouterApiClient : IOllamaRouterApiClient, IDisposable
             return message;
         }
 
-        var response = await _httpClient
-            .SendAsync(CreateMessage(), HttpCompletionOption.ResponseHeadersRead, ct)
-            .ConfigureAwait(false);
+        HttpResponseMessage response;
+        using (var initialMessage = CreateMessage())
+        {
+            response = await _httpClient
+                .SendAsync(initialMessage, HttpCompletionOption.ResponseHeadersRead, ct)
+                .ConfigureAwait(false);
+        }
 
         // 401 auto-retry (default-key auto-rotation): the SAME request is retried EXACTLY ONCE
         // with the freshly re-read key (same semantics as CoreAsync, before the body streams).
-        if (response.StatusCode == HttpStatusCode.Unauthorized && _keyReader is not null)
+        if (response.StatusCode == HttpStatusCode.Unauthorized && string.IsNullOrWhiteSpace(_apiKey) && _keyReader is not null)
         {
             response.Dispose();
             ct.ThrowIfCancellationRequested();
+            using var retryMessage = CreateMessage();
             response = await _httpClient
-                .SendAsync(CreateMessage(), HttpCompletionOption.ResponseHeadersRead, ct)
+                .SendAsync(retryMessage, HttpCompletionOption.ResponseHeadersRead, ct)
                 .ConfigureAwait(false);
         }
 
@@ -987,10 +992,11 @@ public sealed class OllamaRouterApiClient : IOllamaRouterApiClient, IDisposable
         var response = await SendOnceAsync(method, path, createContent, configure, ResolveKey(), ct)
             .ConfigureAwait(false);
 
-        // 401 auto-retry (default-key auto-rotation): with a key reader the SAME request is
-        // retried EXACTLY ONCE with the freshly re-read key. Without a reader (explicit key
-        // only) the 401 is surfaced immediately. A cancelled token never retries.
-        if (response.StatusCode == HttpStatusCode.Unauthorized && _keyReader is not null)
+        // 401 auto-retry (default-key auto-rotation): with a key reader and no explicit key,
+        // the SAME request is retried EXACTLY ONCE with the freshly re-read key. With an
+        // explicit key or without a reader, the 401 is surfaced immediately. A cancelled token
+        // never retries.
+        if (response.StatusCode == HttpStatusCode.Unauthorized && string.IsNullOrWhiteSpace(_apiKey) && _keyReader is not null)
         {
             response.Dispose();
             ct.ThrowIfCancellationRequested();

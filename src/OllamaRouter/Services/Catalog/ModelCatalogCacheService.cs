@@ -116,9 +116,12 @@ public sealed class ModelCatalogCacheService(
             return Task.FromResult(string.Empty);
         }
 
-        // Serve the digest of the most recent refresh when one is known (non-empty);
-        // otherwise (unknown / target was empty or unreachable) trigger a refresh.
-        if (_capabilityKeys.TryGetValue(baseUrl, out var cached) && cached.Digest.Length > 0)
+        // Serve the digest of the most recent refresh when one is known (non-empty) and the
+        // corresponding memory cache slot is still live; otherwise (unknown / expired / target
+        // was empty or unreachable) trigger a refresh.
+        if (_capabilityKeys.TryGetValue(baseUrl, out var cached) &&
+            cached.Digest.Length > 0 &&
+            memoryCache.TryGetValue($"ModelCatalogCacheService:{baseUrl}", out _))
         {
             return Task.FromResult(cached.Digest);
         }

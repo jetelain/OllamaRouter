@@ -1,6 +1,7 @@
 using Microsoft.AspNetCore.Mvc;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Options;
+using OllamaRouter.Middleware;
 using OllamaRouter.Options;
 using OllamaRouter.Serialization;
 using OllamaRouter.Services.Catalog;
@@ -63,7 +64,14 @@ public static partial class MonitorEndpointsExtensions
 
         app.MapPost("/targets", (TargetsUpdateRequest request, ITargetAvailabilityService targetAvailability) =>
         {
-            var flags = request.AsFlags();
+            if (!request.TryAsFlags(out var flags, out var error))
+            {
+                return Results.Json(
+                    new OllamaErrorResponse(error),
+                    OllamaRouterJsonSerializerContext.Default.OllamaErrorResponse,
+                    statusCode: StatusCodes.Status400BadRequest);
+            }
+
             targetAvailability.Update(flags);
             return Results.Ok(new TargetsUpdateResponse(flags));
         });

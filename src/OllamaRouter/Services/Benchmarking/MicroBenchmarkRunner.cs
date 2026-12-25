@@ -1718,12 +1718,14 @@ public sealed class MicroBenchmarkRunner : IMicroBenchmarkRunner
     {
         try
         {
-            var directory = Path.GetDirectoryName(_benchmarksFilePath);
+            var fullPath = Path.GetFullPath(_benchmarksFilePath);
+            var directory = Path.GetDirectoryName(fullPath);
             if (!string.IsNullOrEmpty(directory))
             {
                 Directory.CreateDirectory(directory);
             }
 
+            var tempPath = fullPath + ".tmp";
             lock (_stateGate)
             {
                 var state = new Dictionary<string, BenchmarkTargetState>(StringComparer.OrdinalIgnoreCase);
@@ -1733,8 +1735,9 @@ public sealed class MicroBenchmarkRunner : IMicroBenchmarkRunner
                 }
 
                 File.WriteAllText(
-                    _benchmarksFilePath,
+                    tempPath,
                     JsonSerializer.Serialize(state, OllamaRouterJsonSerializerContext.Default.DictionaryStringBenchmarkTargetState));
+                File.Move(tempPath, fullPath, overwrite: true);
             }
         }
         catch (Exception ex)

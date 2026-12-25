@@ -17,14 +17,53 @@ public sealed class TargetsUpdateRequest
     /// <summary>
     /// Interprets the flat extension-data object as a target-name to enabled-flag dictionary.
     /// </summary>
-    public IReadOnlyDictionary<string, bool> AsFlags() =>
-        (Values ?? new Dictionary<string, object>())
-            .Select(pair => (Key: pair.Key, Value: pair.Value))
-            .Where(pair => pair.Value is bool || pair.Value is System.Text.Json.JsonElement)
-            .ToDictionary(
-                pair => pair.Key,
-                pair => pair.Value is bool b ? b : ((System.Text.Json.JsonElement)pair.Value!).GetBoolean(),
-                StringComparer.OrdinalIgnoreCase);
+    public IReadOnlyDictionary<string, bool> AsFlags()
+    {
+        if (!TryAsFlags(out var flags, out var error))
+        {
+            throw new InvalidOperationException(error);
+        }
+
+        return flags;
+    }
+
+    /// <summary>
+    /// Validates and interprets the flat extension-data object as a target-name to enabled-flag
+    /// dictionary, rejecting any non-boolean values (including <c>null</c>, strings, numbers,
+    /// objects, and arrays).
+    /// </summary>
+    public bool TryAsFlags(out Dictionary<string, bool> flags, out string? error)
+    {
+        flags = new Dictionary<string, bool>(StringComparer.OrdinalIgnoreCase);
+        if (Values is null)
+        {
+            error = null;
+            return true;
+        }
+
+        foreach (var (key, value) in Values)
+        {
+            switch (value)
+            {
+                case bool b:
+                    flags[key] = b;
+                    break;
+                case System.Text.Json.JsonElement { ValueKind: System.Text.Json.JsonValueKind.True }:
+                    flags[key] = true;
+                    break;
+                case System.Text.Json.JsonElement { ValueKind: System.Text.Json.JsonValueKind.False }:
+                    flags[key] = false;
+                    break;
+                default:
+                    flags = new Dictionary<string, bool>(StringComparer.OrdinalIgnoreCase);
+                    error = $"Target flag '{key}' must be a boolean.";
+                    return false;
+            }
+        }
+
+        error = null;
+        return true;
+    }
 }
 
 /// <summary>

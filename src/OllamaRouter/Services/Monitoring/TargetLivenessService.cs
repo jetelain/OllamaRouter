@@ -91,9 +91,12 @@ public sealed class TargetLivenessService(
 
         var slot = _slots.GetOrAdd(target, _ => new TargetSlot(target));
 
-        if (slot.IsOnlineWithinTtl(DateTimeOffset.UtcNow, _onlineCacheTtl))
+        lock (slot)
         {
-            return TargetLivenessState.Online;
+            if (slot.IsOnlineWithinTtl(DateTimeOffset.UtcNow, _onlineCacheTtl))
+            {
+                return TargetLivenessState.Online;
+            }
         }
 
         // Coalesce: N concurrent callers for the same target share one in-flight probe,
@@ -130,11 +133,7 @@ public sealed class TargetLivenessService(
             // task is still the stored entry no newer probe can exist under the same key
             // (GetOrAdd only adds when the key is absent), so a plain TryRemove cannot
             // erase a newer probe's entry.
-            if (_inFlightProbes.TryGetValue(target, out var stored) && ReferenceEquals(stored, probeTask))
-            {
-                Task<TargetLivenessState>? removed;
-                _inFlightProbes.TryRemove(target, out removed);
-            }
+            _inFlightProbes.TryRemove(KeyValuePair.Create(target, probeTask));
         }
     }
 
@@ -586,8 +585,20 @@ public sealed class TargetLivenessService(
         public bool IsOnlineWithinTtl(DateTimeOffset now, TimeSpan ttl) =>
             State == TargetLivenessState.Online && now - CachedAt <= ttl;
 
-        public TargetLivenessState ReadState() => State;
+        public TargetLivenessState ReadState()
+        {
+            lock (this)
+            {
+                return State;
+            }
+        }
 
-        public TargetLivenessEntry ToEntry() => new(Target, State, LastError, LastProbeAt, LastProbeLatencyMs);
+        public TargetLivenessEntry ToEntry()
+        {
+            lock (this)
+            {
+                return new(Target, State, LastError, LastProbeAt, LastProbeLatencyMs);
+            }
+        }
     }
 }

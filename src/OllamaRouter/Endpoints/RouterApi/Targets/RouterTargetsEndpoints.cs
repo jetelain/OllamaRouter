@@ -503,6 +503,7 @@ public static class RouterTargetsEndpoints
             }
 
             // Task #61 heterogeneous fields (partial-update semantics: null/absent = no change).
+            var previousType = updated.Type;
             if (typeProvided)
             {
                 updated.Type = targetTypeValue;
@@ -521,6 +522,12 @@ public static class RouterTargetsEndpoints
                 }
 
                 updated.ApiKey = string.IsNullOrWhiteSpace(updateApiKey) ? null : updateApiKey.Trim();
+            }
+            else if (updated.Type == TargetType.Ollama && previousType != TargetType.Ollama)
+            {
+                // Converting a non-Ollama target back to Ollama with apiKey omitted clears the
+                // stored secret so persistence removes the keyring entry instead of retaining it.
+                updated.ApiKey = null;
             }
 
             if (updateRequest.Provider is { } updateProvider)
