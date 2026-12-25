@@ -369,7 +369,7 @@ public sealed class AgentSessionsViewLayoutTests
         var block = row.Children.OfType<TextBlock>().Single(tb => Grid.GetColumn(tb) == column);
         var actual = BindingPath(block, TextBlock.TextProperty);
         Assert.True(actual == expectedPath,
-            $"cloud-value cell in {cellDescription(row)} col {column} binds to [{actual}], expected [{expectedPath}]");
+            $"cell in {cellDescription(row)} col {column} binds to [{actual}], expected [{expectedPath}]");
     }
 
     private static string cellDescription(Grid row) =>
@@ -481,16 +481,99 @@ public sealed class AgentSessionsViewLayoutTests
     }
 
     [Fact]
+    public void WalletCard_PrecedesSessionsTableCard()
+    {
+        var view = LoadView();
+        var outerPanel = AllControls(view).OfType<ScrollViewer>().First().Content as StackPanel;
+        Assert.NotNull(outerPanel);
+
+        var cards = outerPanel!.Children.OfType<Border>().ToList();
+        var walletIndex = cards.FindIndex(card =>
+            AllControls(card).OfType<TextBlock>().Any(tb => tb.Text == "Agent Wallets & Spending"));
+        var sessionsIndex = cards.FindIndex(card =>
+            AllControls(card).OfType<TextBlock>().Any(tb => tb.Text == "AGENT / SESSION ID"));
+
+        Assert.True(walletIndex >= 0, "wallet card not found");
+        Assert.True(sessionsIndex >= 0, "sessions card not found");
+        Assert.True(walletIndex < sessionsIndex,
+            $"expected Agent Wallets & Spending card ({walletIndex}) before Sessions table card ({sessionsIndex})");
+        Assert.Contains(AllControls(cards[sessionsIndex]).OfType<TextBlock>(), tb => tb.Text == "Agent Sessions");
+    }
+
+    [Fact]
     public void WalletTable_HeaderAndRowGrids_HaveIdenticalWidths_AndFitTheMinWindowBudget()
     {
         var all = AllControls(LoadView()).ToList();
 
         var header = HeaderGrid(all, "WALLET LIMIT");
-        var row = BuildItemGrid(all.OfType<ListBox>().Single(IsItemsBoundTo<ListBox>("WalletRows")));
+        var walletListBox = all.OfType<ListBox>().Single(IsItemsBoundTo<ListBox>("WalletRows"));
+        var row = BuildItemGrid(walletListBox);
+
+        // Wallet ListBox zeroes Semi theme padding so headers and rows align.
+        var style = walletListBox.Styles.OfType<Style>().Single(s =>
+            s.Selector?.ToString() == "ListBox > ListBoxItem");
+        var setter = style.Setters.OfType<Setter>().Single();
+        Assert.Equal("Padding", setter.Property?.Name);
+        Assert.Equal(new Thickness(0), (Thickness)setter.Value!);
 
         AssertSameColumnWidths("wallet table", header, row);
-        Assert.True(TotalRenderedWidth(header) <= MinWindowTableBudget,
-            $"the wallet table renders {TotalRenderedWidth(header)}px of fixed width — over the {MinWindowTableBudget}px minimum-window budget");
+        Assert.True(header.ColumnSpacing == 6.0, $"wallet table header ColumnSpacing is {header.ColumnSpacing}, expected 6");
+        AssertSpacingParity("wallet table", header, row);
+        Assert.True(header.Margin.Left == 0 && header.Margin.Right == 0, "wallet header has horizontal margin");
+        Assert.True(row.Margin.Left == 0 && row.Margin.Right == 0, "wallet row has horizontal margin");
+        var remainingStarWidth = MinWindowTableBudget - TotalRenderedWidth(header);
+        Assert.True(remainingStarWidth >= 200,
+            $"the wallet table leaves only {remainingStarWidth}px for star columns at {MinWindowTableBudget}px budget");
+
+        // All 10 labelled headers in exact order.
+        var headers = header.Children.OfType<TextBlock>()
+            .OrderBy(Grid.GetColumn)
+            .Take(10)
+            .Select(tb => tb.Text ?? string.Empty)
+            .ToArray();
+        Assert.Equal(
+            ["AGENT", "STATUS", "WALLET LIMIT", "REMAINING", "IN", "CACHED", "OUT", "SPEND", "ELECT COST", "SAVINGS"],
+            headers);
+
+        // Text columns [0, 1, 2] left-aligned; numeric columns [3..9] right-aligned.
+        AssertColumnsAligned("wallet table", header, row, [3, 4, 5, 6, 7, 8, 9], [0, 1, 2]);
+
+        // Metric row cell bindings.
+        AssertTextBindingPath(row, 4, "InputTokens");
+        AssertTextBindingPath(row, 5, "CachedInputTokens");
+        AssertTextBindingPath(row, 6, "OutputTokens");
+        AssertTextBindingPath(row, 7, "FormattedSpend");
+        AssertTextBindingPath(row, 8, "FormattedElectricity");
+        AssertTextBindingPath(row, 9, "FormattedSavings");
+
+        // Verify TokenCountConverter formatting on IN / CACHED / OUT (populated & null).
+        var totals = new OllamaRouter.Endpoints.RouterApi.Agents.RouterAgentUsageTotals(1, 1500, 200, 300, 50.0);
+        var populated = new AgentWalletRow(
+            "agent-1",
+            new OllamaRouter.Endpoints.RouterApi.Wallets.RouterWalletItem { AgentId = "agent-1", Status = "ok" },
+            new OllamaRouter.Endpoints.RouterApi.Agents.RouterAgentUsageItem("agent-1", FixedLastSeenAt, totals, totals, totals, 1.0, 0.1, 0.9, 0.2, 0.3, totals),
+            "$",
+            AgentWalletPeriod.Last7Days);
+        var missingUsage = new AgentWalletRow(
+            "agent-2",
+            new OllamaRouter.Endpoints.RouterApi.Wallets.RouterWalletItem { AgentId = "agent-2", Status = "unlimited" },
+            null,
+            "$",
+            AgentWalletPeriod.Last7Days);
+
+        var inCell = row.Children.OfType<TextBlock>().Single(tb => Grid.GetColumn(tb) == 4);
+        var cachedCell = row.Children.OfType<TextBlock>().Single(tb => Grid.GetColumn(tb) == 5);
+        var outCell = row.Children.OfType<TextBlock>().Single(tb => Grid.GetColumn(tb) == 6);
+
+        row.DataContext = populated;
+        Assert.Equal("1.5k", inCell.Text);
+        Assert.Equal("200", cachedCell.Text);
+        Assert.Equal("300", outCell.Text);
+
+        row.DataContext = missingUsage;
+        Assert.Equal("-", inCell.Text);
+        Assert.Equal("-", cachedCell.Text);
+        Assert.Equal("-", outCell.Text);
     }
 
     private static Grid HeaderGrid(IReadOnlyList<Control> all, string marker) =>

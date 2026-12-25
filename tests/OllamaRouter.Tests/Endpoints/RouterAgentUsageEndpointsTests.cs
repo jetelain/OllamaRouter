@@ -472,14 +472,28 @@ public class RouterAgentUsageEndpointsTests
             JsonSerializer.Deserialize(serverDetailJson, OllamaRouterJsonSerializerContext.Default.RouterAgentUsageDetailResponse)!,
             OllamaRouterJsonSerializerContext.Default.RouterAgentUsageDetailResponse));
 
-        // Null cost fields are OMITTED on the wire (the omission contract).
+        // Null cost fields and window are OMITTED on the wire (the omission contract).
         var minimal = JsonSerializer.Serialize(
             new RouterAgentUsageItem("x", now, totals, totals, totals, null, null, null, null, null),
             OllamaRouterClientJsonContext.Default.RouterAgentUsageItem);
         Assert.DoesNotContain("cloudValue", minimal);
         Assert.DoesNotContain("actualCloudCost", minimal);
         Assert.DoesNotContain("cost", minimal);
+        Assert.DoesNotContain("window", minimal);
         Assert.Contains("\"agentId\":\"x\"", minimal.Replace(" ", string.Empty));
+
+        // Non-null window round-trips identically through both client and server contexts.
+        var window = new RouterAgentUsageTotals(2, 750, 100, 150, 30.5);
+        var withWindow = new RouterAgentUsageItem("w", now, totals, totals, totals, 0.012, 0.004, 0.008, 0.002, 0.006, window);
+        var clientWindowJson = JsonSerializer.Serialize(withWindow, OllamaRouterClientJsonContext.Default.RouterAgentUsageItem);
+        var serverWindowJson = JsonSerializer.Serialize(withWindow, OllamaRouterJsonSerializerContext.Default.RouterAgentUsageItem);
+        Assert.Equal(JsonNode.Parse(clientWindowJson)!.ToJsonString(), JsonNode.Parse(serverWindowJson)!.ToJsonString());
+        Assert.Equal(clientWindowJson, JsonSerializer.Serialize(
+            JsonSerializer.Deserialize(clientWindowJson, OllamaRouterClientJsonContext.Default.RouterAgentUsageItem)!,
+            OllamaRouterClientJsonContext.Default.RouterAgentUsageItem));
+        Assert.Equal(serverWindowJson, JsonSerializer.Serialize(
+            JsonSerializer.Deserialize(serverWindowJson, OllamaRouterJsonSerializerContext.Default.RouterAgentUsageItem)!,
+            OllamaRouterJsonSerializerContext.Default.RouterAgentUsageItem));
     }
 
     // Builds one persisted day bucket (single agent, one target, one model) in the store's
@@ -521,18 +535,27 @@ public class RouterAgentUsageEndpointsTests
             Assert.Equal(0.27, row["cloudValue"]!.GetValue<double>(), 4);
             Assert.Equal(0.27, row["actualCloudCost"]!.GetValue<double>(), 4);
             Assert.Equal(0.27, row["cost"]!.GetValue<double>(), 4);
+            Assert.Equal(2, row["window"]!["requests"]!.GetValue<int>());
+            Assert.Equal(750_000, row["window"]!["inputTokens"]!.GetValue<int>());
+            Assert.Equal(150_000, row["window"]!["outputTokens"]!.GetValue<int>());
 
             // days=1 → today only ($0.18).
             using var todayOnly = await harness.Client.GetAsync("/api/router/monitor/agents?days=1");
             var todayNode = JsonNode.Parse(await todayOnly.Content.ReadAsStringAsync())!;
             var todayRow = todayNode["agents"]!.AsArray()[0]!.AsObject();
             Assert.Equal(0.18, todayRow["cloudValue"]!.GetValue<double>(), 4);
+            Assert.Equal(1, todayRow["window"]!["requests"]!.GetValue<int>());
+            Assert.Equal(500_000, todayRow["window"]!["inputTokens"]!.GetValue<int>());
+            Assert.Equal(100_000, todayRow["window"]!["outputTokens"]!.GetValue<int>());
 
             // days=30 → all three days ($0.18 + $0.09 + $0.04).
             using var month = await harness.Client.GetAsync("/api/router/monitor/agents?days=30");
             var monthNode = JsonNode.Parse(await month.Content.ReadAsStringAsync())!;
             var monthRow = monthNode["agents"]!.AsArray()[0]!.AsObject();
             Assert.Equal(0.31, monthRow["cloudValue"]!.GetValue<double>(), 4);
+            Assert.Equal(3, monthRow["window"]!["requests"]!.GetValue<int>());
+            Assert.Equal(850_000, monthRow["window"]!["inputTokens"]!.GetValue<int>());
+            Assert.Equal(175_000, monthRow["window"]!["outputTokens"]!.GetValue<int>());
 
             // The RAW counter blocks are UNCHANGED by the window (lifetime totals, fixed
             // today / last7Days windows — decision D1 of #179).
@@ -543,10 +566,11 @@ public class RouterAgentUsageEndpointsTests
                 Assert.Equal(1, agent["today"]!["requests"]!.GetValue<int>());
             }
 
-            // Absent days = LIFETIME figures ($0.31 here — all stored days).
+            // Absent days = LIFETIME figures ($0.31 here — all stored days); window omitted.
             using var lifetime = await harness.Client.GetAsync("/api/router/monitor/agents");
             var lifetimeNode = JsonNode.Parse(await lifetime.Content.ReadAsStringAsync())!;
             Assert.Equal(0.31, lifetimeNode["agents"]!.AsArray()[0]!["cloudValue"]!.GetValue<double>(), 4);
+            Assert.Null(lifetimeNode["agents"]!.AsArray()[0]!["window"]);
         }
         finally
         {
@@ -646,14 +670,83 @@ public class RouterAgentUsageEndpointsTests
         Assert.Null(node["cloudValue"]);
     }
 
-    private static AgentStatisticsDate AgentDay(DateTime date, string agent, RoutingTarget target, string model, int requests, int input, int output, long elapsed)
+    [Fact]
+    public async Task List_WithDays_WindowBlock_CoversAllFiveFields_ZeroInWindowAgent_LargeDays_AndNoPricing()
+    {
+        var temp = Directory.CreateTempSubdirectory("agent-usage-window-edge-")!;
+        var stateFile = Path.Combine(temp.FullName, "agent-statistics.json");
+        try
+        {
+            var today = DateTime.Now.Date;
+            var seed = new List<AgentStatisticsDate>
+            {
+                // Agent active only 20 days ago (zero usage inside ?days=7).
+                AgentDay(today.AddDays(-20), "old-only", RoutingTarget.Cloud, "m-old", requests: 1, input: 100, output: 25, elapsed: 40, cached: 15),
+                // Agent active yesterday + today with non-zero cached tokens and elapsedMs.
+                AgentDay(today.AddDays(-1), "active", RoutingTarget.Cloud, "m-a", requests: 2, input: 2_000, output: 300, elapsed: 120, cached: 500),
+            };
+            File.WriteAllText(stateFile, JsonSerializer.Serialize(seed, OllamaRouterJsonSerializerContext.Default.ListAgentStatisticsDate));
+
+            await using var harness = await CreateAppAsync(OptionsWithPricing(), stateFile);
+            harness.Store.Add(Entry("active", RoutingTarget.Cloud, actualPrompt: 1_000, actualResponse: 200, elapsedMs: 80, cached: 250, model: "m-a"));
+
+            // All 5 fields for ?days=7, plus zeroed window for old-only agent.
+            using var week = await harness.Client.GetAsync("/api/router/monitor/agents?days=7");
+            Assert.Equal(HttpStatusCode.OK, week.StatusCode);
+            var weekAgents = JsonNode.Parse(await week.Content.ReadAsStringAsync())!["agents"]!.AsArray();
+            var activeRow = weekAgents.Single(a => a!["agentId"]!.ToString() == "active")!;
+            var activeWindow = activeRow["window"]!;
+            Assert.Equal(3, activeWindow["requests"]!.GetValue<int>());
+            Assert.Equal(3_000, activeWindow["inputTokens"]!.GetValue<int>());
+            Assert.Equal(750, activeWindow["cachedInputTokens"]!.GetValue<int>());
+            Assert.Equal(500, activeWindow["outputTokens"]!.GetValue<int>());
+            Assert.Equal(200.0, activeWindow["elapsedMs"]!.GetValue<double>());
+
+            var oldRow = weekAgents.Single(a => a!["agentId"]!.ToString() == "old-only")!;
+            var oldWindow = oldRow["window"]!;
+            Assert.NotNull(oldWindow);
+            Assert.Equal(0, oldWindow["requests"]!.GetValue<int>());
+            Assert.Equal(0, oldWindow["inputTokens"]!.GetValue<int>());
+            Assert.Equal(0, oldWindow["cachedInputTokens"]!.GetValue<int>());
+            Assert.Equal(0, oldWindow["outputTokens"]!.GetValue<int>());
+            Assert.Equal(0.0, oldWindow["elapsedMs"]!.GetValue<double>());
+
+            // Huge ?days=N clamps to DateOnly.MinValue instead of throwing HTTP 500.
+            using var huge = await harness.Client.GetAsync("/api/router/monitor/agents?days=9999999");
+            Assert.Equal(HttpStatusCode.OK, huge.StatusCode);
+            var hugeAgents = JsonNode.Parse(await huge.Content.ReadAsStringAsync())!["agents"]!.AsArray();
+            var hugeOld = hugeAgents.Single(a => a!["agentId"]!.ToString() == "old-only")!["window"]!;
+            Assert.Equal(1, hugeOld["requests"]!.GetValue<int>());
+            Assert.Equal(100, hugeOld["inputTokens"]!.GetValue<int>());
+            Assert.Equal(15, hugeOld["cachedInputTokens"]!.GetValue<int>());
+            Assert.Equal(25, hugeOld["outputTokens"]!.GetValue<int>());
+            Assert.Equal(40.0, hugeOld["elapsedMs"]!.GetValue<double>());
+
+            // No pricing configured + ?days=7: currency & cost omitted, window still emitted.
+            harness.Options.SetValue(new OllamaRouterOptions());
+            using var noPrice = await harness.Client.GetAsync("/api/router/monitor/agents?days=7");
+            Assert.Equal(HttpStatusCode.OK, noPrice.StatusCode);
+            var noPriceNode = JsonNode.Parse(await noPrice.Content.ReadAsStringAsync())!;
+            Assert.Null(noPriceNode["currency"]);
+            var noPriceActive = noPriceNode["agents"]!.AsArray().Single(a => a!["agentId"]!.ToString() == "active")!;
+            Assert.Null(noPriceActive["cloudValue"]);
+            Assert.Equal(3, noPriceActive["window"]!["requests"]!.GetValue<int>());
+            Assert.Equal(750, noPriceActive["window"]!["cachedInputTokens"]!.GetValue<int>());
+        }
+        finally
+        {
+            Directory.Delete(temp.FullName, recursive: true);
+        }
+    }
+
+    private static AgentStatisticsDate AgentDay(DateTime date, string agent, RoutingTarget target, string model, int requests, int input, int output, long elapsed, int cached = 0)
     {
         var counters = new AgentStatisticsCounters
         {
             TotalRequests = requests,
             TotalInputTokens = input,
             TotalOutputTokens = output,
-            TotalCachedInputTokens = 0,
+            TotalCachedInputTokens = cached,
             TotalElapsedMilliseconds = elapsed,
             Models =
             {
@@ -662,7 +755,7 @@ public class RouterAgentUsageEndpointsTests
                     TotalRequests = requests,
                     TotalInputTokens = input,
                     TotalOutputTokens = output,
-                    TotalCachedInputTokens = 0,
+                    TotalCachedInputTokens = cached,
                     TotalElapsedMilliseconds = elapsed
                 }
             }

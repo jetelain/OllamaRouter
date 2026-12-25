@@ -511,16 +511,108 @@ public sealed class AgentSessionsViewModelTests : IAsyncLifetime
 
         var a = _viewModel.WalletRows[0];
         Assert.Equal("ok", a.Status);
+        Assert.Equal(AgentWalletPeriod.Last7Days, a.Period);
         Assert.Equal("global $10.00 · window $2.50/7d", a.FormattedLimit);
         Assert.Equal("$8.77", a.FormattedRemaining);
+        Assert.Equal(100, a.InputTokens);
+        Assert.Equal(10, a.CachedInputTokens);
+        Assert.Equal(20, a.OutputTokens);
         Assert.Equal("$ 1.23", a.FormattedSpend); // the period usage join (response currency)
+        Assert.Equal("$ 0.20", a.FormattedElectricity);
+        Assert.Equal("$ 1.80", a.FormattedSavings);
 
         // The usage-missing row (durable/policy-only agent) renders "-"; the unlimited agent
         // is INCLUDED (decision D4) with the "Unlimited" texts.
         var b = _viewModel.WalletRows[1];
         Assert.Equal("Unlimited", b.FormattedLimit);
         Assert.Equal("Unlimited", b.FormattedRemaining);
+        Assert.Null(b.InputTokens);
+        Assert.Null(b.CachedInputTokens);
+        Assert.Null(b.OutputTokens);
         Assert.Equal("-", b.FormattedSpend);
+        Assert.Equal("-", b.FormattedElectricity);
+        Assert.Equal("-", b.FormattedSavings);
+    }
+
+    [Fact]
+    public void WalletRow_PeriodTotals_UsesWindowWhenPresent_AndFallsBackSafelyWhenAbsent()
+    {
+        var wallet = WalletItem("agent-p", "ok");
+        var todayTotals = new RouterAgentUsageTotals(1, 100, 10, 20, 50.0);
+        var weekTotals = new RouterAgentUsageTotals(2, 250, 25, 40, 90.0);
+        var totalTotals = new RouterAgentUsageTotals(5, 900, 90, 150, 300.0);
+        var windowTotals = new RouterAgentUsageTotals(3, 500, 50, 80, 150.0);
+
+        var withWindow = new RouterAgentUsageItem(
+            "agent-p", LastSeen, todayTotals, weekTotals, totalTotals,
+            5.0, 0.5, 4.5, 1.0, 1.5, windowTotals);
+        var withoutWindow = new RouterAgentUsageItem(
+            "agent-p", LastSeen, todayTotals, weekTotals, totalTotals,
+            5.0, 0.5, 4.5, 1.0, 1.5);
+
+        // With window block: Today / 7d / 30d use Window; All uses Total.
+        Assert.Equal(500, new AgentWalletRow("agent-p", wallet, withWindow, "$", AgentWalletPeriod.Today).InputTokens);
+        Assert.Equal(50, new AgentWalletRow("agent-p", wallet, withWindow, "$", AgentWalletPeriod.Today).CachedInputTokens);
+        Assert.Equal(80, new AgentWalletRow("agent-p", wallet, withWindow, "$", AgentWalletPeriod.Today).OutputTokens);
+        Assert.Equal(500, new AgentWalletRow("agent-p", wallet, withWindow, "$", AgentWalletPeriod.Last7Days).InputTokens);
+        Assert.Equal(500, new AgentWalletRow("agent-p", wallet, withWindow, "$", AgentWalletPeriod.Last30Days).InputTokens);
+        Assert.Equal(900, new AgentWalletRow("agent-p", wallet, withWindow, "$", AgentWalletPeriod.All).InputTokens);
+
+        // Without window block (older router): Today / 7d / All fall back; 30d stays null ("-").
+        Assert.Equal(100, new AgentWalletRow("agent-p", wallet, withoutWindow, "$", AgentWalletPeriod.Today).InputTokens);
+        Assert.Equal(250, new AgentWalletRow("agent-p", wallet, withoutWindow, "$", AgentWalletPeriod.Last7Days).InputTokens);
+        Assert.Null(new AgentWalletRow("agent-p", wallet, withoutWindow, "$", AgentWalletPeriod.Last30Days).InputTokens);
+        Assert.Null(new AgentWalletRow("agent-p", wallet, withoutWindow, "$", AgentWalletPeriod.Last30Days).CachedInputTokens);
+        Assert.Null(new AgentWalletRow("agent-p", wallet, withoutWindow, "$", AgentWalletPeriod.Last30Days).OutputTokens);
+        Assert.Equal(900, new AgentWalletRow("agent-p", wallet, withoutWindow, "$", AgentWalletPeriod.All).InputTokens);
+    }
+
+    [Fact]
+    public async Task WalletRefresh_WiresSelectedPeriodIntoRows_AcrossPeriodSwitches()
+    {
+        _client.SessionsResponse = new RouterSessionUsageListResponse("$", 0, []);
+        _client.WalletsResponse = new RouterWalletListResponse
+        {
+            Count = 1,
+            Wallets = [WalletItem("agent-a", "ok")],
+        };
+
+        var todayTotals = new RouterAgentUsageTotals(1, 100, 10, 20, 50.0);
+        var weekTotals = new RouterAgentUsageTotals(2, 250, 25, 40, 90.0);
+        var totalTotals = new RouterAgentUsageTotals(5, 900, 90, 150, 300.0);
+        var windowTotals = new RouterAgentUsageTotals(3, 500, 50, 80, 150.0);
+
+        // Default period: Last7Days with Window populated.
+        _client.AgentsResponse = new RouterAgentUsageListResponse("$", 1,
+            [new RouterAgentUsageItem("agent-a", LastSeen, todayTotals, weekTotals, totalTotals, 5.0, 0.5, 4.5, 1.0, 1.5, windowTotals)]);
+        await _viewModel.RefreshAsync();
+        Assert.Equal(AgentWalletPeriod.Last7Days, _viewModel.WalletRows[0].Period);
+        Assert.Equal(500, _viewModel.WalletRows[0].InputTokens);
+        Assert.Equal(50, _viewModel.WalletRows[0].CachedInputTokens);
+        Assert.Equal(80, _viewModel.WalletRows[0].OutputTokens);
+
+        // Switch to Today without Window (older router fallback -> Today).
+        _client.AgentsResponse = new RouterAgentUsageListResponse("$", 1,
+            [new RouterAgentUsageItem("agent-a", LastSeen, todayTotals, weekTotals, totalTotals, 5.0, 0.5, 4.5, 1.0, 1.5)]);
+        _viewModel.SelectedWalletPeriod = _viewModel.WalletPeriodOptions.First(o => o.Period == AgentWalletPeriod.Today);
+        await WaitWalletSectionSettledAsync(() => _viewModel.WalletRows[0].Period == AgentWalletPeriod.Today, "Today period refresh");
+        Assert.Equal(100, _viewModel.WalletRows[0].InputTokens);
+        Assert.Equal(10, _viewModel.WalletRows[0].CachedInputTokens);
+        Assert.Equal(20, _viewModel.WalletRows[0].OutputTokens);
+
+        // Switch to Last30Days without Window -> null ("-").
+        _viewModel.SelectedWalletPeriod = _viewModel.WalletPeriodOptions.First(o => o.Period == AgentWalletPeriod.Last30Days);
+        await WaitWalletSectionSettledAsync(() => _viewModel.WalletRows[0].Period == AgentWalletPeriod.Last30Days, "Last30Days period refresh");
+        Assert.Null(_viewModel.WalletRows[0].InputTokens);
+        Assert.Null(_viewModel.WalletRows[0].CachedInputTokens);
+        Assert.Null(_viewModel.WalletRows[0].OutputTokens);
+
+        // Switch to All -> Total.
+        _viewModel.SelectedWalletPeriod = _viewModel.WalletPeriodOptions.First(o => o.Period == AgentWalletPeriod.All);
+        await WaitWalletSectionSettledAsync(() => _viewModel.WalletRows[0].Period == AgentWalletPeriod.All, "All period refresh");
+        Assert.Equal(900, _viewModel.WalletRows[0].InputTokens);
+        Assert.Equal(90, _viewModel.WalletRows[0].CachedInputTokens);
+        Assert.Equal(150, _viewModel.WalletRows[0].OutputTokens);
     }
 
     [Fact]

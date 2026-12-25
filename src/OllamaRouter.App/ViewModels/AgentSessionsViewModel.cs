@@ -43,16 +43,29 @@ public sealed record AgentWalletPeriodOption(AgentWalletPeriod Period, string La
 /// One row of the Agents &amp; Sessions "Agent Wallets &amp; Spending" card (task #204):
 /// a <c>GET /api/router/wallets</c> wallet item joined (by agent id, case-insensitive) with
 /// the agent-usage item of the SELECTED period (<c>GET /api/router/monitor/agents?days=N</c>).
-/// Wallet figures use the literal "$" domain (USD-fixed); the period-spend column uses the
-/// usage response's currency. Usage-missing rows (durable-state/policy-only agents) render
-/// "-" in the spend column.
+/// Wallet figures use the literal "$" domain (USD-fixed); the period-scoped spend,
+/// electricity cost, and savings columns use the usage response's currency; the token
+/// columns (<c>IN</c> / <c>CACHED</c> / <c>OUT</c>) use <see cref="Period"/> to read from
+/// <c>Usage.Window</c> (with fallback for older routers). Usage-missing rows
+/// (durable-state/policy-only agents) render "-" when usage or pricing is absent.
 /// </summary>
 public sealed record AgentWalletRow(
     string AgentId,
     RouterWalletItem Wallet,
     RouterAgentUsageItem? Usage,
-    string? UsageCurrency)
+    string? UsageCurrency,
+    AgentWalletPeriod Period = AgentWalletPeriod.All)
 {
+    private RouterAgentUsageTotals? PeriodTotals => Usage is null
+        ? null
+        : Period switch
+        {
+            AgentWalletPeriod.Today => Usage.Window ?? Usage.Today,
+            AgentWalletPeriod.Last7Days => Usage.Window ?? Usage.Last7Days,
+            AgentWalletPeriod.Last30Days => Usage.Window,
+            _ => Usage.Total,
+        };
+
     /// <summary>The wire status string (ok / warn / blocked / unlimited) → badge brush via
     /// <c>WalletStatusToBrushConverter</c>.</summary>
     public string Status => Wallet.Status;
@@ -89,11 +102,29 @@ public sealed record AgentWalletRow(
         ? EditAgentWalletDialogViewModel.FormatUsd(remaining)
         : "Unlimited";
 
+    /// <summary>Prompt tokens (cached-inclusive) in the selected period.</summary>
+    public int? InputTokens => PeriodTotals?.InputTokens;
+
+    /// <summary>Cached prompt tokens in the selected period.</summary>
+    public int? CachedInputTokens => PeriodTotals?.CachedInputTokens;
+
+    /// <summary>Response tokens in the selected period.</summary>
+    public int? OutputTokens => PeriodTotals?.OutputTokens;
+
     /// <summary>The selected-period actual cloud spend (usage response currency; "-" when
     /// no usage row / no pricing source).</summary>
-    public string FormattedSpend => Usage?.ActualCloudCost is { } spend
-        ? AgentSessionsViewModel.FormatCost(spend, UsageCurrency)
-        : "-";
+    public string FormattedSpend =>
+        AgentSessionsViewModel.FormatCost(Usage?.ActualCloudCost, UsageCurrency);
+
+    /// <summary>The selected-period estimated local electricity cost (usage response currency;
+    /// "-" when no usage row / no pricing source).</summary>
+    public string FormattedElectricity =>
+        AgentSessionsViewModel.FormatCost(Usage?.ElectricityCost, UsageCurrency);
+
+    /// <summary>The selected-period estimated savings vs all-cloud baseline (usage response
+    /// currency; "-" when no usage row / no pricing source).</summary>
+    public string FormattedSavings =>
+        AgentSessionsViewModel.FormatCost(Usage?.Savings, UsageCurrency);
 }
 
 /// <summary>
@@ -262,7 +293,7 @@ public sealed partial class AgentSessionsViewModel : RouterTabViewModel
 
     // ------------------------------------------------------------------
     //  Task #204: the "Agent Wallets & Spending" section (agent-keyed; the session table
-    //  above stays untouched — session-id and agent-id are different identity dimensions)
+    //  below stays untouched — session-id and agent-id are different identity dimensions)
     // ------------------------------------------------------------------
 
     /// <summary>The period-selector entries (Today / 7d / 30d / All; <c>Days</c> maps to the
@@ -458,7 +489,8 @@ public sealed partial class AgentSessionsViewModel : RouterTabViewModel
         }
 
         var generation = Interlocked.Increment(ref _walletGeneration);
-        var periodDays = SelectedWalletPeriod.Days;
+        var period = SelectedWalletPeriod;
+        var periodDays = period.Days;
         RouterWalletListResponse wallets;
         RouterAgentUsageListResponse usage;
         try
@@ -520,7 +552,7 @@ public sealed partial class AgentSessionsViewModel : RouterTabViewModel
             {
                 WalletRows.Add(new AgentWalletRow(
                     item.AgentId, item,
-                    usageById.GetValueOrDefault(item.AgentId), usage.Currency));
+                    usageById.GetValueOrDefault(item.AgentId), usage.Currency, period.Period));
             }
 
             HasWalletRows = WalletRows.Count > 0;

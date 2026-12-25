@@ -20,10 +20,13 @@ public sealed record RouterAgentUsageTotals(
 /// <summary>
 /// One row of <c>GET /api/router/monitor/agents</c> (task #179): the stored agent ID
 /// (first-seen casing), the last-seen timestamp, the <see cref="RouterAgentUsageTotals"/>
-/// blocks for today / the last 7 days / all stored days and the LIFETIME cost figures
-/// (decision D1: all stored days, consistent with the session endpoints' lifetime cost
-/// figures). The cost fields are null-omitted when no pricing source is usable (the token
-/// totals are always present).
+/// blocks for today / the last 7 days / all stored days, the five cost figures (covering
+/// all stored days — lifetime — or the inclusive trailing <c>[today-(days-1)..today]</c>
+/// window when <c>?days=N</c> is specified), and the optional <see cref="Window"/> counter
+/// block (populated with the same inclusive trailing <c>[today-(days-1)..today]</c> raw
+/// counters when <c>?days=N</c> is specified; null-omitted for lifetime requests). The cost
+/// fields are null-omitted when no pricing source is usable (the token totals are always
+/// present).
 /// </summary>
 public sealed record RouterAgentUsageItem(
     [property: JsonPropertyName("agentId")] string AgentId,
@@ -35,7 +38,8 @@ public sealed record RouterAgentUsageItem(
     [property: JsonPropertyName("electricityCost")][property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] double? ElectricityCost,
     [property: JsonPropertyName("savings")][property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] double? Savings,
     [property: JsonPropertyName("actualCloudCost")][property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] double? ActualCloudCost,
-    [property: JsonPropertyName("cost")][property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] double? Cost);
+    [property: JsonPropertyName("cost")][property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] double? Cost,
+    [property: JsonPropertyName("window")][property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] RouterAgentUsageTotals? Window = null);
 
 /// <summary>
 /// Response of <c>GET /api/router/monitor/agents</c> (task #179): every known agent,

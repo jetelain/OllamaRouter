@@ -63,6 +63,8 @@ public static class RouterAgentUsageEndpoints
             var currency = CurrencyOf(opt, modelPricing);
             var effectiveTargets = opt.GetEffectiveTargets();
 
+            var today = DateOnly.FromDateTime(DateTime.Today);
+
             // MRU order (decision D2): lastSeenAt desc, tie-break agentId ordinal. Each row
             // additionally needs its per-target breakdown for the cost figures (LIFETIME,
             // or — task #204 — the inclusive trailing window when ?days=N is present).
@@ -72,7 +74,12 @@ public static class RouterAgentUsageEndpoints
                 .ThenBy(agent => agent.AgentId, StringComparer.Ordinal)
                 .ToList();
             var rows = agents
-                .Select(agent => ToAgentItem(agent, ResolveAgentTargets(agentStatistics, agent.AgentId, windowDays), opt, currency, effectiveTargets, modelPricing))
+                .Select(agent =>
+                {
+                    var costTargets = ResolveAgentTargets(agentStatistics, agent.AgentId, windowDays, today);
+                    var windowTotals = windowDays.HasValue ? SumTargetTotals(costTargets) : null;
+                    return ToAgentItem(agent, costTargets, windowTotals, opt, currency, effectiveTargets, modelPricing);
+                })
                 .ToList();
 
             return Results.Json(
@@ -106,11 +113,12 @@ public static class RouterAgentUsageEndpoints
             + "shutdown). When no pricing source is usable (no global token price rate AND "
             + "no per-model pricing service registered / nothing to resolve) the "
             + "currency/cloudValue/electricityCost/savings/actualCloudCost/cost fields are "
-            + "omitted (token totals are always present). Optional ?days=N (task #204): "
-            + "computes the five cost fields over the INCLUSIVE trailing window "
-            + "[today-(N-1)..today] on the LOCAL date (same convention as the wallet window "
-            + "spend) instead of the lifetime; the today/last7Days/total counter blocks and "
-            + "the MRU ordering are UNCHANGED (fixed windows / ordering, not period-driven); "
+            + "omitted (token totals are always present). Optional ?days=N (task #204): computes the five cost fields over the INCLUSIVE "
+            + "trailing window [today-(N-1)..today] on the LOCAL date (same convention as "
+            + "the wallet window spend) instead of the lifetime, and emits the additive "
+            + "window raw-counter block for that same trailing window (omitted when days is "
+            + "absent); the today/last7Days/total counter blocks and the MRU ordering are "
+            + "UNCHANGED (fixed windows / ordering, not period-driven); "
             + "days < 1 or non-numeric → 400 OllamaErrorResponse. Failed requests contribute "
             + "nothing; successful completions without daemon-reported usage contribute "
             + "elapsed time only. Read-only — no key required in default mode.");
@@ -201,21 +209,32 @@ public static class RouterAgentUsageEndpoints
     // trailing window [today-(days-1)..today] on the LOCAL date (the #197/#200 window
     // convention) grouped back into the per-target shape (first-seen target casing — the store
     // rows are target-name/model-key sorted, so the grouping order is deterministic).
+    private static DateOnly WindowStart(DateOnly today, int windowDays) =>
+        windowDays - 1 >= today.DayNumber ? DateOnly.MinValue : today.AddDays(-(windowDays - 1));
+
     private static IReadOnlyList<AgentUsageTarget> ResolveAgentTargets(
         IAgentStatisticsService agentStatistics,
         string agentId,
-        int? days)
+        int? days,
+        DateOnly today)
     {
         if (days is not { } windowDays)
         {
             return agentStatistics.TryGetAgent(agentId)?.Targets ?? [];
         }
 
-        var today = DateOnly.FromDateTime(DateTime.Today);
         var rows = agentStatistics.TryGetAgentWindowTargetModels(
-            agentId, today.AddDays(-(windowDays - 1)), today);
+            agentId, WindowStart(today, windowDays), today);
         return rows is null ? [] : GroupWindowedTargets(rows);
     }
+
+    private static RouterAgentUsageTotals SumTargetTotals(IReadOnlyList<AgentUsageTarget> targets) =>
+        new(
+            targets.Sum(t => t.Totals.Requests),
+            targets.Sum(t => t.Totals.InputTokens),
+            targets.Sum(t => t.Totals.CachedInputTokens),
+            targets.Sum(t => t.Totals.OutputTokens),
+            targets.Sum(t => (double)t.Totals.ElapsedMilliseconds));
 
     // Groups the flat windowed (Target, Model) rows into the per-target shape shared with the
     // lifetime path (first-seen target casing, OrdinalIgnoreCase target merge — the routing
@@ -269,13 +288,14 @@ public static class RouterAgentUsageEndpoints
     // shapes flow through the SAME accumulation, <see cref="ComputeLifetimeCosts"/>).
     private static RouterAgentUsageItem ToAgentItem(
         AgentStatisticsAgent agent,
-        IReadOnlyList<AgentUsageTarget> lifetimeTargets,
+        IReadOnlyList<AgentUsageTarget> costTargets,
+        RouterAgentUsageTotals? windowTotals,
         OllamaRouterOptions opt,
         string? currency,
         IReadOnlyList<OllamaTargetOptions> effectiveTargets,
         IModelPricingService? modelPricing)
     {
-        var cost = ComputeLifetimeCosts(lifetimeTargets, currency, effectiveTargets, opt.Pricing, modelPricing);
+        var cost = ComputeLifetimeCosts(costTargets, currency, effectiveTargets, opt.Pricing, modelPricing);
 
         return new RouterAgentUsageItem(
             agent.AgentId,
@@ -287,7 +307,8 @@ public static class RouterAgentUsageEndpoints
             cost.ElectricityCost,
             cost.Savings,
             cost.ActualCloudCost,
-            cost.Cost);
+            cost.Cost,
+            windowTotals);
     }
 
     // Builds the detail response: top-level lifetime counters + window blocks + cost figures
@@ -309,7 +330,7 @@ public static class RouterAgentUsageEndpoints
         // Cost inputs: LIFETIME (all stored targets) or the ?days windowed per-target rows
         // (same per-target shape ⇒ one accumulation path, no divergence by construction).
         var costTargets = days is { } windowDays
-            ? ResolveAgentTargets(agentStatistics, detail.AgentId, windowDays)
+            ? ResolveAgentTargets(agentStatistics, detail.AgentId, windowDays, DateOnly.FromDateTime(DateTime.Today))
             : detail.Targets;
 
         // Row order: configured fleet order (options.GetEffectiveTargets()), Cloud last, any

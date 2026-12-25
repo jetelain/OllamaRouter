@@ -7,13 +7,14 @@ using OllamaRouter.App.Views.Dialogs;
 namespace OllamaRouter.App.Views;
 
 /// <summary>
-/// The Agents &amp; Sessions tab view (task #124): the fleet-wide summary, the per-agent
-/// session table (selection drives the detail panel) and the per-target breakdown of the
-/// selected session. Task #204 adds the "Agent Wallets &amp; Spending" card whose per-row
-/// Manage button launches the <see cref="EditAgentWalletDialog"/> (the
-/// <see cref="FleetTargetsView"/> dialog-launcher precedent: the row comes from the clicked
+/// The Agents &amp; Sessions tab view (task #124): the fleet-wide summary, the "Agent Wallets
+/// &amp; Spending" card (task #204; moved before the session table for an agent-level
+/// overview, whose per-row Manage button launches the <see cref="EditAgentWalletDialog"/> —
+/// the <see cref="FleetTargetsView"/> dialog-launcher precedent: the row comes from the clicked
 /// button's <c>DataContext</c>, the confirmation closure binds <see cref="Confirm.ShowAsync"/>
-/// to the owner window, and the wallet section refreshes after the dialog closes).
+/// to the owner window, and the wallet section refreshes after the dialog closes), the
+/// per-agent session table (selection drives the detail panel) and the per-target breakdown of
+/// the selected session.
 /// </summary>
 public partial class AgentSessionsView : UserControl
 {
