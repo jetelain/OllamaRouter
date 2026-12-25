@@ -101,24 +101,26 @@
                         BorderBrush="{DynamicResource SemiColorBorder}"
                         BorderThickness="1">
                   <StackPanel Spacing="6">
-                    <StackPanel Orientation="Horizontal" Spacing="10">
-                      <TextBlock Text="{Binding Target}" FontWeight="SemiBold" Foreground="{DynamicResource NightCodeAccentIndigoLightText}" />
-                      <TextBlock Text="{Binding GpuName}" Foreground="{DynamicResource SemiColorText1}" />
-                      <TextBlock Text="{Binding VramText}" Foreground="{DynamicResource SemiColorText2}" />
-                      <TextBlock Text="{Binding BandwidthText}" Foreground="{DynamicResource SemiColorText2}" />
-                      <TextBlock Text="{Binding Note}" Foreground="{DynamicResource NightCodeAccentAmber}" />
-                    </StackPanel>
+                    <WrapPanel Orientation="Horizontal">
+                      <TextBlock Text="{Binding Target}" FontWeight="SemiBold" Foreground="{DynamicResource NightCodeAccentIndigoLightText}" Margin="0,0,10,2" />
+                      <TextBlock Text="{Binding GpuName}" Foreground="{DynamicResource SemiColorText1}" Margin="0,0,10,2" />
+                      <TextBlock Text="{Binding VramText}" Foreground="{DynamicResource SemiColorText2}" Margin="0,0,10,2" />
+                      <TextBlock Text="{Binding BandwidthText}" Foreground="{DynamicResource SemiColorText2}" Margin="0,0,10,2" />
+                      <TextBlock Text="{Binding Note}" Foreground="{DynamicResource NightCodeAccentAmber}" TextWrapping="Wrap" Margin="0,0,0,2" />
+                    </WrapPanel>
                     <ItemsControl ItemsSource="{Binding Models}">
                       <ItemsControl.ItemTemplate>
                         <DataTemplate x:DataType="vm:BenchmarkCandidateRow">
                           <StackPanel Spacing="1" Margin="8,2,0,4">
                             <StackPanel Orientation="Horizontal" Spacing="10">
                               <CheckBox IsChecked="{Binding IsSelected}" VerticalAlignment="Center" />
-                              <TextBlock Text="{Binding Model}" Width="160" FontWeight="SemiBold" VerticalAlignment="Center" />
+                              <TextBlock Text="{Binding Model}" Width="160" FontWeight="SemiBold"
+                                         TextTrimming="CharacterEllipsis" ToolTip.Tip="{Binding Model}" VerticalAlignment="Center" />
                               <TextBlock Text="{Binding ClassText}" Foreground="{DynamicResource SemiColorText2}" FontSize="12" VerticalAlignment="Center" />
                             </StackPanel>
                             <StackPanel Orientation="Horizontal" Spacing="10" Margin="28,0,0,0">
-                              <TextBlock Text="{Binding RolesText}" Width="260" FontSize="12" Foreground="{DynamicResource SemiColorText2}" VerticalAlignment="Center" />
+                              <TextBlock Text="{Binding RolesText}" Width="260" FontSize="12" Foreground="{DynamicResource SemiColorText2}"
+                                         TextTrimming="CharacterEllipsis" ToolTip.Tip="{Binding RolesText}" VerticalAlignment="Center" />
                               <TextBlock Text="{Binding FitText}"
                                          FontSize="12"
                                          FontWeight="SemiBold"
@@ -134,6 +136,12 @@
               </DataTemplate>
             </ItemsControl.ItemTemplate>
           </ItemsControl>
+
+          <TextBlock IsVisible="{Binding !HasCandidates}"
+                     Text="No candidate models loaded yet. Verify the router is running and fleet targets are online."
+                     FontSize="12"
+                     Foreground="{DynamicResource SemiColorText2}"
+                     TextWrapping="Wrap" />
         </StackPanel>
       </Border>
 
@@ -177,6 +185,11 @@
                 </DataTemplate>
               </ItemsControl.ItemTemplate>
             </ItemsControl>
+            <TextBlock IsVisible="{Binding !HasBenchmarkRows}"
+                       Text="No benchmark run started yet."
+                       FontSize="12"
+                       Foreground="{DynamicResource SemiColorText2}"
+                       TextWrapping="Wrap" />
           </StackPanel>
         </Border>
 
@@ -188,6 +201,15 @@
                 BorderThickness="1">
           <StackPanel Spacing="8">
             <TextBlock Text="Results (per model × context)" FontSize="14" FontWeight="SemiBold" />
+            <Grid ColumnDefinitions="0.9*,1.2*,1.1*,0.7*,0.8*,1.4*" ColumnSpacing="8" Margin="8,0"
+                  IsVisible="{Binding HasResultRows}">
+              <TextBlock Grid.Column="0" Text="Target" FontSize="11" FontWeight="SemiBold" Foreground="{DynamicResource SemiColorText2}" />
+              <TextBlock Grid.Column="1" Text="Model" FontSize="11" FontWeight="SemiBold" Foreground="{DynamicResource SemiColorText2}" />
+              <TextBlock Grid.Column="2" Text="Role" FontSize="11" FontWeight="SemiBold" Foreground="{DynamicResource SemiColorText2}" />
+              <TextBlock Grid.Column="3" Text="Context" FontSize="11" FontWeight="SemiBold" Foreground="{DynamicResource SemiColorText2}" />
+              <TextBlock Grid.Column="4" Text="Speed" FontSize="11" FontWeight="SemiBold" Foreground="{DynamicResource SemiColorText2}" />
+              <TextBlock Grid.Column="5" Text="Status" FontSize="11" FontWeight="SemiBold" Foreground="{DynamicResource SemiColorText2}" />
+            </Grid>
             <ItemsControl ItemsSource="{Binding ResultRows}">
               <ItemsControl.ItemTemplate>
                 <DataTemplate x:DataType="vm:BenchmarkResultRow">
@@ -197,21 +219,29 @@
                           Background="{DynamicResource NightCodeBgInput}"
                           BorderBrush="{DynamicResource SemiColorBorder}"
                           BorderThickness="1">
-                    <Grid ColumnDefinitions="0.9*,1.2*,1.1*,0.7*,0.8*,Auto" ColumnSpacing="8">
-                      <TextBlock Grid.Column="0" Text="{Binding Target}" FontWeight="SemiBold" TextTrimming="CharacterEllipsis" />
-                      <TextBlock Grid.Column="1" Text="{Binding Model}" TextTrimming="CharacterEllipsis" />
-                      <TextBlock Grid.Column="2" Text="{Binding Role}" Foreground="{DynamicResource SemiColorText2}" TextTrimming="CharacterEllipsis" />
+                    <Grid ColumnDefinitions="0.9*,1.2*,1.1*,0.7*,0.8*,1.4*" ColumnSpacing="8">
+                      <TextBlock Grid.Column="0" Text="{Binding Target}" FontWeight="SemiBold" TextTrimming="CharacterEllipsis" ToolTip.Tip="{Binding Target}" />
+                      <TextBlock Grid.Column="1" Text="{Binding Model}" TextTrimming="CharacterEllipsis" ToolTip.Tip="{Binding Model}" />
+                      <TextBlock Grid.Column="2" Text="{Binding Role}" Foreground="{DynamicResource SemiColorText2}" TextTrimming="CharacterEllipsis" ToolTip.Tip="{Binding Role}" />
                       <TextBlock Grid.Column="3" Text="{Binding ContextText}" />
                       <TextBlock Grid.Column="4" Text="{Binding ThroughputText}" FontWeight="SemiBold" />
-                      <StackPanel Grid.Column="5" Orientation="Horizontal" Spacing="4">
+                      <StackPanel Grid.Column="5" Spacing="2">
                         <TextBlock Text="viable" Foreground="{DynamicResource SemiColorSuccess}" FontWeight="SemiBold" IsVisible="{Binding Viable}" />
-                        <TextBlock Text="{Binding Reason}" Foreground="{DynamicResource NightCodeAccentCrimsonLightText}" />
+                        <TextBlock Text="{Binding Reason}"
+                                   Foreground="{DynamicResource NightCodeAccentCrimsonLightText}"
+                                   TextWrapping="Wrap"
+                                   IsVisible="{Binding Reason, Converter={x:Static StringConverters.IsNotNullOrEmpty}}" />
                       </StackPanel>
                     </Grid>
                   </Border>
                 </DataTemplate>
               </ItemsControl.ItemTemplate>
             </ItemsControl>
+            <TextBlock IsVisible="{Binding !HasResultRows}"
+                       Text="No benchmark results yet. Click Run benchmarks to measure throughput and context ceilings."
+                       FontSize="12"
+                       Foreground="{DynamicResource SemiColorText2}"
+                       TextWrapping="Wrap" />
           </StackPanel>
         </Border>
       </Grid>

@@ -155,7 +155,7 @@ public sealed class SetupWizardWindowLayoutTests : IClassFixture<SetupWizardWind
 
             var cloudCard = Assert.Single(cards, c => GetSectionHeader(c) == "Ollama Cloud");
             var cloudCheckBox = Assert.Single(cloudCard.GetLogicalDescendants().OfType<CheckBox>());
-            Assert.Equal("Use Ollama Cloud when all local GPU are busy", cloudCheckBox.Content as string);
+            Assert.Equal("Use Ollama Cloud when all local GPUs are busy", cloudCheckBox.Content as string);
             Assert.True(cloudCheckBox.IsHitTestVisible);
             Assert.Equal("CloudEnabled", BindingPath(cloudCheckBox, CheckBox.IsCheckedProperty));
             Assert.Equal("ToggleCloudCommand", BindingPath(cloudCheckBox, Button.CommandProperty));

@@ -2,6 +2,7 @@ using Avalonia.Controls;
 using Avalonia.Interactivity;
 using OllamaRouter.App.Logging;
 using OllamaRouter.App.ViewModels;
+using OllamaRouter.App.ViewModels.Wizard;
 using OllamaRouter.App.Views.Dialogs;
 using OllamaRouter.Endpoints.RouterApi.ApiKeys;
 
@@ -70,6 +71,31 @@ public partial class SettingsView : UserControl
                 if (confirmed)
                 {
                     viewModel.RotateDefaultKeyCommand.Execute(null);
+                }
+            },
+            surfaceError: message =>
+            {
+                viewModel.LastError = message;
+                viewModel.IsErrorVisible = true;
+            });
+    }
+
+    private void OnRunSetupWizardClick(object? sender, RoutedEventArgs e)
+    {
+        if (DataContext is not SettingsViewModel viewModel ||
+            TopLevel.GetTopLevel(this) is not Window owner)
+        {
+            return;
+        }
+
+        SafeRun.Run(
+            async () =>
+            {
+                var wizard = CompositionRoot.CreateSecondaryWizardWindow();
+                await wizard.ShowDialog(owner);
+                if (wizard.DataContext is SetupWizardViewModel { Finished: true })
+                {
+                    viewModel.RefreshCommand.Execute(null);
                 }
             },
             surfaceError: message =>

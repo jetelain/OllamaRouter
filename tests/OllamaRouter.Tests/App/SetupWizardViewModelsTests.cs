@@ -5945,7 +5945,16 @@ public sealed class SetupWizardViewModelsTests
     [Fact]
     public async Task Step5_AutoGeneratesAndAppliesOnEntry_AndHandles409Conflict()
     {
-        var fake = new FakeRouterApiClient();
+        var completedBenchmarks = new RouterBenchmarkResultsResponse(
+        [
+            new BenchmarkTargetResult("Local", BenchmarkRunStatus.Succeeded, DateTimeOffset.UtcNow, DateTimeOffset.UtcNow,
+            [
+                new BenchmarkContextResult("qwen3:8b", UsageRole.BasicModel, 8192, 512,
+                    20_000_000_000L, 42.5, 900.0, true, null)
+            ])
+        ]);
+
+        var fake = new FakeRouterApiClient { BenchmarkResults = completedBenchmarks };
         var fx = BuildRoot(fake);
         await fx.Root.GoToAsync(4);
 
@@ -5957,7 +5966,11 @@ public sealed class SetupWizardViewModelsTests
         Assert.False(fx.Rec.ShowGoToBenchmark);
 
         // 409 on entry surfaces Go to benchmark and keeps Finish non-Primary
-        var conflictFake = new FakeRouterApiClient { GenerateError = (HttpStatusCode.Conflict, "none") };
+        var conflictFake = new FakeRouterApiClient
+        {
+            BenchmarkResults = completedBenchmarks,
+            GenerateError = (HttpStatusCode.Conflict, "none"),
+        };
         var conflictFx = BuildRoot(conflictFake);
         await conflictFx.Root.GoToAsync(4);
 

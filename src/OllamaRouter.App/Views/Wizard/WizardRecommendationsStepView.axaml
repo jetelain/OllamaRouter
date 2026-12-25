@@ -95,7 +95,7 @@
                       <ItemsControl.ItemTemplate>
                         <DataTemplate x:DataType="vm:RecommendationNodeRow">
                           <StackPanel Spacing="2">
-                            <Grid ColumnDefinitions="*,Auto" ColumnSpacing="8">
+                            <Grid ColumnDefinitions="*,1.2*" ColumnSpacing="8">
                               <TextBlock Grid.Column="0"
                                          Text="{Binding NodeLine}"
                                          FontSize="12"
@@ -106,11 +106,13 @@
                                          Text="{Binding StatusText}"
                                          FontSize="12"
                                          Foreground="{DynamicResource SemiColorText2}"
+                                         TextWrapping="Wrap"
                                          IsVisible="{Binding ShowNormalStatus}" />
                               <TextBlock Grid.Column="1"
                                          Text="{Binding StatusText}"
                                          FontSize="12"
                                          Foreground="{DynamicResource SemiColorDanger}"
+                                         TextWrapping="Wrap"
                                          IsVisible="{Binding ShowErrorStatus}" />
                             </Grid>
                             <ProgressBar Value="{Binding ProgressValue}"
@@ -160,6 +162,11 @@
                 </DataTemplate>
               </ItemsControl.ItemTemplate>
             </ItemsControl>
+            <TextBlock IsVisible="{Binding !HasModels}"
+                       Text="No models indexed yet. Run Generate &amp; Apply once benchmarks finish."
+                       FontSize="12"
+                       Foreground="{DynamicResource SemiColorText2}"
+                       TextWrapping="Wrap" />
           </StackPanel>
         </Border>
 
@@ -192,6 +199,11 @@
                 </DataTemplate>
               </ItemsControl.ItemTemplate>
             </ItemsControl>
+            <TextBlock IsVisible="{Binding !HasAppliedTargets}"
+                       Text="No ceilings applied yet."
+                       FontSize="12"
+                       Foreground="{DynamicResource SemiColorText2}"
+                       TextWrapping="Wrap" />
           </StackPanel>
         </Border>
       </Grid>

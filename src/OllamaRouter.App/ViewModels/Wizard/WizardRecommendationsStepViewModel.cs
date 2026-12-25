@@ -926,13 +926,45 @@ public sealed partial class WizardRecommendationsStepViewModel : ObservableObjec
         return (created, failed, failures);
     }
 
-    /// <summary>Step lifecycle: refresh the matrix on entry, then auto-generate &amp; apply when reachable.</summary>
+    /// <summary>Step lifecycle: refresh the matrix on entry, then auto-generate &amp; apply
+    /// only when reachable, no matrix is loaded yet, and completed benchmark results exist.</summary>
     public async Task OnStepEnteredAsync(CancellationToken ct = default)
     {
         await RefreshAsync(ct).ConfigureAwait(false);
-        if (!MessageIsError)
+        if (MessageIsError || RolesAssigned > 0 || GeneratedAt is not null)
+        {
+            return;
+        }
+
+        if (await HasCompletedBenchmarkResultsAsync(ct).ConfigureAwait(false))
         {
             await GenerateAndApply().ConfigureAwait(false);
+        }
+    }
+
+    private async Task<bool> HasCompletedBenchmarkResultsAsync(CancellationToken ct)
+    {
+        try
+        {
+            var results = await _clientAccessor().GetBenchmarkResultsAsync(ct).ConfigureAwait(false);
+            return results.Targets.Any(t =>
+                t.Status is BenchmarkRunStatus.Succeeded or BenchmarkRunStatus.PartiallySucceeded);
+        }
+        catch (OllamaRouterApiException)
+        {
+            return false;
+        }
+        catch (System.Net.Http.HttpRequestException)
+        {
+            return false;
+        }
+        catch (System.Net.Sockets.SocketException)
+        {
+            return false;
+        }
+        catch (System.IO.IOException)
+        {
+            return false;
         }
     }
 

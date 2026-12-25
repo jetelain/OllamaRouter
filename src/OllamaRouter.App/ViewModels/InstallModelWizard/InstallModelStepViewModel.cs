@@ -30,7 +30,7 @@ public sealed partial class InstallModelStepViewModel : ObservableObject, IWizar
     {
         _clientAccessor = clientAccessor ?? throw new ArgumentNullException(nameof(clientAccessor));
         QuickPickTagCommand = new RelayCommand<string>(ApplyQuickPickTag, tag =>
-            !string.IsNullOrWhiteSpace(tag) && !Assisted);
+            !string.IsNullOrWhiteSpace(tag) && !Assisted && ParseValid);
     }
 
     /// <summary>The quick-pick common quant tags (suggestions ONLY — appended to the parsed
@@ -87,6 +87,7 @@ public sealed partial class InstallModelStepViewModel : ObservableObject, IWizar
 
     partial void OnModelReferenceChanged(string value)
     {
+        var wasParseValid = ParseValid;
         if (ModelPullNaming.TryParseModelReference(value, out var name, out string? tag))
         {
             ParseValid = true;
@@ -108,6 +109,10 @@ public sealed partial class InstallModelStepViewModel : ObservableObject, IWizar
         OnPropertyChanged(nameof(ParsedTag));
         OnPropertyChanged(nameof(ParseError));
         OnPropertyChanged(nameof(IsValid));
+        if (wasParseValid != ParseValid)
+        {
+            AppUiThread.InvokeOrPost(() => QuickPickTagCommand.NotifyCanExecuteChanged());
+        }
 
         // Assisted mode: cancel any in-flight lookup and re-fetch for the latest reference,
         // except when applying an assist tag prefill (which already carries catalog state).
@@ -120,7 +125,7 @@ public sealed partial class InstallModelStepViewModel : ObservableObject, IWizar
     partial void OnAssistedChanged(bool value)
     {
         OnPropertyChanged(nameof(Manual));
-        QuickPickTagCommand.NotifyCanExecuteChanged();
+        AppUiThread.InvokeOrPost(() => QuickPickTagCommand.NotifyCanExecuteChanged());
         if (!value)
         {
             CancelAssist();

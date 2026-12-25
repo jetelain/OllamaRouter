@@ -100,7 +100,8 @@
           <Button Content="Cancel" Command="{Binding CancelCommand}" />
           <Button Content="Back" Command="{Binding BackCommand}" IsVisible="{Binding ShowBackButton}" />
           <Button Content="Next" Classes="Primary" Command="{Binding NextCommand}" IsVisible="{Binding ShowNextButton}" />
-          <Button Content="Install" Command="{Binding ReviewStep.InstallCommand}" Classes="Primary"
+          <Button Content="Install" Command="{Binding ReviewStep.InstallCommand}"
+                  Classes.Primary="{Binding IsInstallPrimary}"
                   IsVisible="{Binding ShowInstallButton}" />
           <Button Content="Cancel install" Classes="Danger" Command="{Binding ReviewStep.CancelInstallCommand}"
                   IsVisible="{Binding ReviewStep.IsRunning}" />

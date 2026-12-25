@@ -62,13 +62,95 @@ internal static class CompositionRoot
     }
 
     /// <summary>
-    /// Builds the 4-step Setup Wizard window with its full view-model tree (task #103, spec
+    /// Builds the 5-step Setup Wizard window with its full view-model tree (task #103, spec
     /// §3.3). The local-profile connection, the real <see cref="LocalOllamaConfigurator"/>, the
-    /// four step view models and the root view model (whose <c>exitSignal</c> wires to
+    /// step view models and the root view model (whose <c>exitSignal</c> wires to
     /// <see cref="IClassicDesktopStyleApplicationLifetime.TryShutdown"/> for the
     /// Finish=0 / abandoned=1 exit-code contract).
     /// </summary>
-    public static Window CreateWizardWindow(IClassicDesktopStyleApplicationLifetime lifetime)
+    public static Window CreateWizardWindow(IClassicDesktopStyleApplicationLifetime lifetime) =>
+        CreateWizardWindow(code => lifetime.TryShutdown(code));
+
+    /// <summary>
+    /// Builds the interactive first-run Setup Wizard window: on Finish (<c>code == 0</c>),
+    /// creates and shows <see cref="MainWindow"/> on <paramref name="initialTabIndex"/>,
+    /// promotes it to <see cref="IClassicDesktopStyleApplicationLifetime.MainWindow"/>, and
+    /// closes the wizard window without shutting down the app. Abandoning (<c>code != 0</c>)
+    /// shuts down the app with that exit code.
+    /// </summary>
+    public static Window CreateFirstRunWizardWindow(
+        IClassicDesktopStyleApplicationLifetime lifetime,
+        int initialTabIndex = 0)
+    {
+        Window wizardWindow = null!;
+        wizardWindow = CreateWizardWindow(code =>
+            CreateFirstRunExitSignal(
+                main => lifetime.MainWindow = main,
+                code2 => lifetime.TryShutdown(code2),
+                wizardWindow,
+                CreateMainWindow,
+                initialTabIndex)(code));
+        return wizardWindow;
+    }
+
+    internal static Action<int> CreateFirstRunExitSignal(
+        Action<Window> setMainWindow,
+        Action<int> tryShutdown,
+        Window wizardWindow,
+        Func<int, Window> createMainWindow,
+        int initialTabIndex) => code =>
+    {
+        if (code == 0)
+        {
+            var mainWindow = createMainWindow(initialTabIndex);
+            setMainWindow(mainWindow);
+            mainWindow.Show();
+            wizardWindow.Close();
+        }
+        else
+        {
+            tryShutdown(code);
+        }
+    };
+
+    /// <summary>
+    /// Builds a secondary Setup Wizard window launched from inside the running dashboard
+    /// (Settings → "Run Setup Wizard…"): closes only the wizard window on Finish or Abandon
+    /// without shutting down the host application.
+    /// </summary>
+    public static Window CreateSecondaryWizardWindow(Action<int>? onExit = null)
+    {
+        SetupWizardWindow wizardWindow = null!;
+        Action<int>? signal = null;
+        wizardWindow = (SetupWizardWindow)CreateWizardWindow(code => signal!(code));
+        signal = CreateSecondaryExitSignal(wizardWindow, onExit);
+        wizardWindow.ShutdownOnAbandon = false;
+        return wizardWindow;
+    }
+
+    internal static Action<int> CreateSecondaryExitSignal(
+        SetupWizardWindow wizardWindow,
+        Action<int>? onExit = null)
+    {
+        var exited = 0;
+        return code =>
+        {
+            if (code == 0 || !wizardWindow.IsClosing)
+            {
+                wizardWindow.Close();
+            }
+
+            if (Interlocked.Exchange(ref exited, 1) == 0)
+            {
+                onExit?.Invoke(code);
+            }
+        };
+    }
+
+    /// <summary>
+    /// Builds the Setup Wizard window with an explicit <paramref name="exitSignal"/> callback.
+    /// </summary>
+    public static Window CreateWizardWindow(Action<int> exitSignal)
     {
         var connection = CreateConnectionService();
         var configurator = new LocalOllamaConfigurator();
@@ -99,7 +181,7 @@ internal static class CompositionRoot
 
         root = new SetupWizardViewModel(
             connection, environmentStep, targetsStep, cloudStep, benchmarkStep, recommendationsStep,
-            exitSignal: code => lifetime.TryShutdown(code));
+            exitSignal: exitSignal);
 
         return new SetupWizardWindow { DataContext = root };
     }

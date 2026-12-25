@@ -67,7 +67,11 @@
                 <TextBlock Text="{Binding BenchmarkSummaryText}"
                            Foreground="{DynamicResource SemiColorText2}" FontSize="11" TextWrapping="Wrap"
                            IsVisible="{Binding HasBenchmarkSummary}" />
-                <TextBlock Text="{Binding Error}" Foreground="{DynamicResource NightCodeAccentCrimsonLightText}" FontSize="11" TextWrapping="Wrap" />
+                <TextBlock Text="{Binding Error}"
+                           Foreground="{DynamicResource NightCodeAccentCrimsonLightText}"
+                           FontSize="11"
+                           TextWrapping="Wrap"
+                           IsVisible="{Binding Error, Converter={x:Static StringConverters.IsNotNullOrEmpty}}" />
               </StackPanel>
             </Border>
           </DataTemplate>

@@ -329,17 +329,19 @@ public sealed partial class InstallTargetsStepViewModel : ObservableObject, IWiz
 
     /// <summary>The human hint of a blocked Next (shown by the window).</summary>
     public string? NextGateHint =>
-        Rows.Count == 0
-            ? "No fleet targets to install on."
-            : !Rows.Any(r => r.Pullable && r.Selected)
-                ? "Select at least one Ollama target."
-                : Rows.Any(r => r.Pullable && r.Selected && !r.HasValidModelRef)
-                    ? "Enter a valid quant/tag (e.g. q4_K_M) for every selected target."
-                    : CreateAlias && Rows.Any(r => r.Pullable && r.Selected && !r.HasValidContext)
-                        ? "Enter a context (tokens) of at least 1 for every selected target."
-                        : CreateAlias && Rows.Any(r => r.Pullable && r.Selected && r.ComputedAlias is null)
-                            ? "The computed context alias would collide with the model reference on a selected target."
-                            : null;
+        IsFetching || !string.IsNullOrWhiteSpace(Error)
+            ? null
+            : Rows.Count == 0
+                ? "No fleet targets to install on."
+                : !Rows.Any(r => r.Pullable && r.Selected)
+                    ? "Select at least one Ollama target."
+                    : Rows.Any(r => r.Pullable && r.Selected && !r.HasValidModelRef)
+                        ? "Enter a valid quant/tag (e.g. q4_K_M) for every selected target."
+                        : CreateAlias && Rows.Any(r => r.Pullable && r.Selected && !r.HasValidContext)
+                            ? "Enter a context (tokens) of at least 1 for every selected target."
+                            : CreateAlias && Rows.Any(r => r.Pullable && r.Selected && r.ComputedAlias is null)
+                                ? "The computed context alias would collide with the model reference on a selected target."
+                                : null;
 
     private bool SelectedRowsComplete() =>
         Rows.Where(r => r.Pullable && r.Selected)
@@ -894,6 +896,10 @@ public sealed partial class InstallTargetsStepViewModel : ObservableObject, IWiz
     /// <see cref="AppUiThread.RunOnUiAsync"/> (task #209 promoted the private copy).
     /// </summary>
     private static Task RunOnUiAsync(Action action) => AppUiThread.RunOnUiAsync(action);
+
+    partial void OnIsFetchingChanged(bool value) => OnPropertyChanged(nameof(NextGateHint));
+
+    partial void OnErrorChanged(string? value) => OnPropertyChanged(nameof(NextGateHint));
 
     partial void OnCreateAliasChanged(bool value)
     {

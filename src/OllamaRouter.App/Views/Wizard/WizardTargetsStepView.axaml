@@ -82,6 +82,8 @@
                                VerticalAlignment="Center" />
                     <TextBlock Grid.Column="6" Text="enabled" IsVisible="{Binding Enabled}"
                                Foreground="{DynamicResource SemiColorSuccess}" VerticalAlignment="Center" />
+                    <TextBlock Grid.Column="6" Text="disabled" IsVisible="{Binding !Enabled}"
+                               Foreground="{DynamicResource SemiColorText2}" VerticalAlignment="Center" />
                   </Grid>
                 </Border>
               </DataTemplate>

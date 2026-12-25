@@ -50,7 +50,7 @@
         <StackPanel Spacing="10">
           <TextBlock Text="Ollama Cloud" FontSize="14" FontWeight="SemiBold" />
 
-          <CheckBox Content="Use Ollama Cloud when all local GPU are busy"
+          <CheckBox Content="Use Ollama Cloud when all local GPUs are busy"
                     IsChecked="{Binding CloudEnabled, Mode=OneWay}"
                     Command="{Binding ToggleCloudCommand}"
                     VerticalAlignment="Center" />

@@ -25,10 +25,12 @@ public partial class App : Application
         if (ApplicationLifetime is IClassicDesktopStyleApplicationLifetime desktop)
         {
             var launch = Program.LaunchOptions;
-            var wizard = launch.Wizard || FirstRunDetector.NeedsSetupWizard();
-            desktop.MainWindow = wizard
+            var isFirstRun = !launch.Wizard && FirstRunDetector.NeedsSetupWizard();
+            desktop.MainWindow = launch.Wizard
                 ? CompositionRoot.CreateWizardWindow(desktop)
-                : CompositionRoot.CreateMainWindow(launch.InitialTabIndex ?? 0);
+                : isFirstRun
+                    ? CompositionRoot.CreateFirstRunWizardWindow(desktop, launch.InitialTabIndex ?? 0)
+                    : CompositionRoot.CreateMainWindow(launch.InitialTabIndex ?? 0);
         }
 
         base.OnFrameworkInitializationCompleted();

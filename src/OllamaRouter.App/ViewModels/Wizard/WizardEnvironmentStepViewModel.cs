@@ -177,8 +177,9 @@ public sealed partial class WizardEnvironmentStepViewModel : ObservableObject, I
     public string OllamaPortLabel => OllamaPortStatus switch
     {
         OllamaPortStatus.Ok => $"Ollama is listening on {LocalOllamaConfigurator.OllamaPort}",
-        OllamaPortStatus.WrongPort =>
-            $"Ollama is listening on {OllamaDetectedPort}, but this port should be freed for the router.",
+        OllamaPortStatus.WrongPort => OllamaDetectedPort == 11434
+            ? $"Ollama is listening on {OllamaDetectedPort}, but this port should be freed for the router."
+            : $"Ollama is listening on {OllamaDetectedPort}, expected {LocalOllamaConfigurator.OllamaPort} for the router.",
         OllamaPortStatus.NotRunning => "Ollama is not running — start it in the section above",
         OllamaPortStatus.NotDetected => "Ollama is running but its port could not be detected — try Re-check",
         _ => "Checking the Ollama port…",
@@ -279,6 +280,8 @@ public sealed partial class WizardEnvironmentStepViewModel : ObservableObject, I
         try
         {
             _logger.Information("Wizard step 1: start started");
+            MessageIsError = false;
+            Message = "Starting Ollama…";
             var result = await _configurator.StartOllamaOnlyAsync(OllamaLanState == OllamaLanState.Lan, CancellationToken.None).ConfigureAwait(false);
             LogStepOutcome("start", result);
             MessageIsError = !result.Success;
@@ -356,6 +359,11 @@ public sealed partial class WizardEnvironmentStepViewModel : ObservableObject, I
             MessageIsError = !result.Success;
             Message = result.Message;
             await RefreshAsync(CancellationToken.None).ConfigureAwait(false);
+
+            if (result.Success && Port11434Status == Port11434Status.Free && _connection.DaemonLauncher is not null)
+            {
+                await TryAutoStartRouterAfterActionAsync(result.Message, CancellationToken.None).ConfigureAwait(false);
+            }
         }
         finally
         {

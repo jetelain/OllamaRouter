@@ -168,6 +168,9 @@ public sealed partial class InstallModelWizardViewModel : ObservableObject, IAsy
     /// <summary>Whether the Install button is visible in the footer (review step, idle — task #209).</summary>
     public bool ShowInstallButton => SelectedStep == 2 && !ReviewStep.IsRunning;
 
+    /// <summary>Whether the Install button carries Primary emphasis (demoted once a run completes so only Done is Primary).</summary>
+    public bool IsInstallPrimary => SelectedStep == 2 && !ReviewStep.IsRunning && !ReviewStep.RunCompleted;
+
     /// <summary>Whether the Done button is visible in the footer (review step, run completed — task #209).</summary>
     public bool ShowDoneButton => SelectedStep == 2 && ReviewStep.RunCompleted;
 
@@ -205,6 +208,7 @@ public sealed partial class InstallModelWizardViewModel : ObservableObject, IAsy
             OnPropertyChanged(nameof(ShowBackButton));
             OnPropertyChanged(nameof(ShowNextButton));
             OnPropertyChanged(nameof(ShowInstallButton));
+            OnPropertyChanged(nameof(IsInstallPrimary));
             OnPropertyChanged(nameof(ShowDoneButton));
             BackCommand.NotifyCanExecuteChanged();
             NextCommand.NotifyCanExecuteChanged();
