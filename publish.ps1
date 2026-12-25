@@ -36,7 +36,7 @@ param(
     [string]$Configuration = "Release",
     [string]$Runtime = "win-x64",
     [string]$InstallDir = $(
-        if ([System.OperatingSystem]::IsWindows()) {
+        if ([System.Environment]::OSVersion.Platform -eq [System.PlatformID]::Win32NT) {
             Join-Path ([System.Environment]::GetFolderPath([System.Environment+SpecialFolder]::LocalApplicationData)) "OllamaRouter"
         } else {
             Join-Path $HOME ".ollamarouter"
@@ -134,7 +134,7 @@ if ($Uninstall) {
     # Remove the user-scoped ollamarouter:// protocol handler registration (best effort, non-fatal).
     # Host-OS check: the registration lives on the host that ran the install/uninstall.
     try {
-        if ([System.OperatingSystem]::IsWindows()) {
+        if ([System.Environment]::OSVersion.Platform -eq [System.PlatformID]::Win32NT) {
             $protocolKey = "HKCU:\Software\Classes\ollamarouter"
             if (Test-Path $protocolKey) {
                 Remove-Item -Path $protocolKey -Recurse -Force
@@ -399,7 +399,7 @@ $utf8NoBom = [System.Text.UTF8Encoding]::new($false)
 $binBashContentLf = ($binBashContent -replace "`r`n", "`n") + "`n"
 [System.IO.File]::WriteAllText($binBash, $binBashContentLf, $utf8NoBom)
 
-if (-not [System.OperatingSystem]::IsWindows()) {
+if (-not ([System.Environment]::OSVersion.Platform -eq [System.PlatformID]::Win32NT)) {
     $binAppBash = Join-Path $BinDir "ollamarouter-app"
     $binAppBashContent = @"
 #!/usr/bin/env bash

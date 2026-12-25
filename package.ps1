@@ -154,7 +154,7 @@ exec "`$DIR/../ollamarouter-app" "`$@"
         $unixAppPath = Join-Path $binDir "ollamarouter-app"
         [System.IO.File]::WriteAllText($unixAppPath, $unixAppContent, $utf8NoBom)
 
-        if (-not [System.OperatingSystem]::IsWindows()) {
+        if (-not ([System.Environment]::OSVersion.Platform -eq [System.PlatformID]::Win32NT)) {
             foreach ($exePath in @(
                 (Join-Path $stagingDir "ollamarouter-server"),
                 (Join-Path $stagingDir "ollamarouter"),
