@@ -313,8 +313,9 @@ public sealed class OllamaChatClient : IChatClient, IDisposable
     {
         List<AIContent>? rebuilt = null;
 
-        foreach (var content in message.Contents)
+        for (var i = 0; i < message.Contents.Count; i++)
         {
+            var content = message.Contents[i];
             AIContent replacement = content;
 
             if (content is FunctionResultContent result)
@@ -330,7 +331,15 @@ public sealed class OllamaChatClient : IChatClient, IDisposable
 
             if (!ReferenceEquals(replacement, content))
             {
-                rebuilt ??= [];
+                if (rebuilt is null)
+                {
+                    rebuilt = new List<AIContent>(message.Contents.Count);
+                    for (var j = 0; j < i; j++)
+                    {
+                        rebuilt.Add(message.Contents[j]);
+                    }
+                }
+
                 rebuilt.Add(replacement);
             }
             else if (rebuilt is not null)

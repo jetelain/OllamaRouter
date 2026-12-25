@@ -5,6 +5,7 @@ using OllamaRouter.Options;
 using OllamaRouter.Parsing;
 using OllamaRouter.ReverseProxy;
 using OllamaRouter.Services.Catalog;
+using OllamaRouter.Services.Monitoring;
 using OllamaRouter.Services.Recommendations;
 using OllamaRouter.Services.Routing;
 
@@ -27,9 +28,9 @@ public static class OllamaEndpointsExtensions
 {
     public static WebApplication MapOllamaRouterEndpoints(this WebApplication app)
     {
-        app.MapGet("/api/tags", async (IFleetAggregationService aggregation, IOptionsMonitor<OllamaRouterOptions> options, HttpContext context) =>
+        app.MapGet("/api/tags", async (IFleetAggregationService aggregation, IOptionsMonitor<OllamaRouterOptions> options, ITargetAvailabilityService targetAvailability, HttpContext context) =>
         {
-            var mergedModels = await aggregation.GetTagsFleetAsync(BuildCloudTagSyntheses(options.CurrentValue), context);
+            var mergedModels = await aggregation.GetTagsFleetAsync(BuildCloudTagSyntheses(options.CurrentValue, targetAvailability), context);
 
             var response = new JsonObject
             {
@@ -51,9 +52,9 @@ public static class OllamaEndpointsExtensions
             return Results.Content(response.ToJsonString(), "application/json");
         });
 
-        app.MapGet("/v1/models", async (IFleetAggregationService aggregation, IOptionsMonitor<OllamaRouterOptions> options, HttpContext context) =>
+        app.MapGet("/v1/models", async (IFleetAggregationService aggregation, IOptionsMonitor<OllamaRouterOptions> options, ITargetAvailabilityService targetAvailability, HttpContext context) =>
         {
-            var mergedModels = await aggregation.GetOpenAIModelsFleetAsync(BuildCloudModelSyntheses(options.CurrentValue), context);
+            var mergedModels = await aggregation.GetOpenAIModelsFleetAsync(BuildCloudModelSyntheses(options.CurrentValue, targetAvailability), context);
 
             var response = new JsonObject
             {
@@ -92,7 +93,7 @@ public static class OllamaEndpointsExtensions
             if (context.Request.Headers.TryGetValue(OllamaReverseProxyConfig.PublicTargetHeader, out var pinHeader) &&
                 !string.IsNullOrWhiteSpace(pinHeader.ToString()))
             {
-                var pin = pinHeader.ToString()!;
+                var pin = pinHeader.ToString().Trim();
                 var match = options.CurrentValue.GetEffectiveTargets()
                     .FirstOrDefault(t => string.Equals(t.Name, pin, StringComparison.OrdinalIgnoreCase));
                 if (match is not null)
@@ -120,9 +121,9 @@ public static class OllamaEndpointsExtensions
     // Cloud model synthesis for /api/tags (shape preserved exactly as before the fleet
     // Cloud synthesis models for /api/tags (injected into the merged model list during fleet
     // aggregation; appended only when not already present in the merged catalog).
-    private static IReadOnlyList<JsonNode>? BuildCloudTagSyntheses(OllamaRouterOptions options)
+    private static IReadOnlyList<JsonNode>? BuildCloudTagSyntheses(OllamaRouterOptions options, ITargetAvailabilityService targetAvailability)
     {
-        if (!options.CloudOverflow.Enabled)
+        if (!options.CloudOverflow.Enabled || !targetAvailability.IsEnabled(RoutingTarget.Cloud))
         {
             return null;
         }
@@ -177,9 +178,9 @@ public static class OllamaEndpointsExtensions
     }
 
     // Cloud model synthesis for /v1/models (OpenAI shape, preserved exactly).
-    private static IReadOnlyList<JsonNode>? BuildCloudModelSyntheses(OllamaRouterOptions options)
+    private static IReadOnlyList<JsonNode>? BuildCloudModelSyntheses(OllamaRouterOptions options, ITargetAvailabilityService targetAvailability)
     {
-        if (!options.CloudOverflow.Enabled)
+        if (!options.CloudOverflow.Enabled || !targetAvailability.IsEnabled(RoutingTarget.Cloud))
         {
             return null;
         }

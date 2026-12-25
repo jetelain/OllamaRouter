@@ -71,7 +71,7 @@ public sealed class OllamaRouterOptions
     /// <summary>
     /// Per-model routing thresholds, keyed by model name (e.g. "llama3", "qwen3:8b").
     /// </summary>
-    public Dictionary<string, ModelThresholds> Models { get; set; } = new();
+    public Dictionary<string, ModelThresholds> Models { get; set; } = new(StringComparer.OrdinalIgnoreCase);
 
     /// <summary>
     /// Base address of the local Ollama instance (e.g. http://127.0.0.1:11435).
@@ -457,6 +457,15 @@ public sealed class OllamaRouterOptions
     /// </summary>
     public void Normalize()
     {
+        if (Models is null)
+        {
+            Models = new Dictionary<string, ModelThresholds>(StringComparer.OrdinalIgnoreCase);
+        }
+        else if (!Equals(Models.Comparer, StringComparer.OrdinalIgnoreCase))
+        {
+            Models = new Dictionary<string, ModelThresholds>(Models, StringComparer.OrdinalIgnoreCase);
+        }
+
         if (ContextFitMarginTokens < 0)
         {
             ContextFitMarginTokens = 0;

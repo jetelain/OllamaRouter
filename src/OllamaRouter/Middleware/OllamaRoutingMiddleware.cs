@@ -106,6 +106,11 @@ public sealed class OllamaRoutingMiddleware(
     // fallback's flushed headers carry the served target, not the decided primary.
     internal const string CurrentServedTargetKey = "OllamaRouter.CurrentServedTarget";
 
+    // Physical target key tracked for failure-streak accounting during dispatch (differs from
+    // CurrentServedTargetKey for Cloud relays, where the logical target is Cloud but streak /
+    // circuit-breaker bookkeeping must target the underlying relay node).
+    internal const string CurrentServedTrackingTargetKey = "OllamaRouter.CurrentServedTrackingTarget";
+
     // HttpContext.Items key under which the dispatch loop publishes the dispatch PATH of the
     // candidate it is CURRENTLY attempting ("yarp" | "converter", task #61). The pre-dispatch
     // telemetry OnStarting closure reads it at commit time so the flushed headers carry the
@@ -281,6 +286,40 @@ public sealed class OllamaRoutingMiddleware(
         if (effectiveTargets.Count == 0)
         {
             return OllamaReverseProxyConfig.LocalTarget;
+        }
+
+        // Prefer enabled + currently routable targets:
+        // 1. "Local" (Ollama), 2. first Ollama target, 3. first target of any type.
+        var routableLocal = effectiveTargets.FirstOrDefault(t =>
+            t.Enabled &&
+            t.Type == TargetType.Ollama &&
+            string.Equals(t.Name, OllamaReverseProxyConfig.LocalTarget, StringComparison.OrdinalIgnoreCase) &&
+            targetAvailability.IsEnabled(t.Name) &&
+            IsRoutableNow((RoutingTarget)t.Name!));
+        if (routableLocal is not null)
+        {
+            return routableLocal.Name!;
+        }
+
+        var routableOllama = effectiveTargets.FirstOrDefault(t =>
+            t.Enabled &&
+            t.Type == TargetType.Ollama &&
+            t.Name is not null &&
+            targetAvailability.IsEnabled(t.Name) &&
+            IsRoutableNow((RoutingTarget)t.Name!));
+        if (routableOllama is not null)
+        {
+            return routableOllama.Name!;
+        }
+
+        var routableAny = effectiveTargets.FirstOrDefault(t =>
+            t.Enabled &&
+            t.Name is not null &&
+            targetAvailability.IsEnabled(t.Name) &&
+            IsRoutableNow((RoutingTarget)t.Name!));
+        if (routableAny is not null)
+        {
+            return routableAny.Name!;
         }
 
         var local = effectiveTargets.FirstOrDefault(t => t.Enabled && string.Equals(t.Name, OllamaReverseProxyConfig.LocalTarget, StringComparison.OrdinalIgnoreCase));
@@ -900,7 +939,9 @@ public sealed class OllamaRoutingMiddleware(
                 context.Request.Path.StartsWithSegments("/api/generate") ||
                 context.Request.Path.StartsWithSegments("/v1/chat/completions") ||
                 context.Request.Path.StartsWithSegments("/v1/completions") ||
-                context.Request.Path.StartsWithSegments("/api/embeddings"));
+                context.Request.Path.StartsWithSegments("/api/embed") ||
+                context.Request.Path.StartsWithSegments("/api/embeddings") ||
+                context.Request.Path.StartsWithSegments("/v1/embeddings"));
     }
 
     // The pinned-management class: model lifecycle endpoints that are directed at a single
@@ -909,10 +950,14 @@ public sealed class OllamaRoutingMiddleware(
     {
         return (context.Request.Method == HttpMethods.Post &&
                 (context.Request.Path.StartsWithSegments("/api/pull") ||
+                 context.Request.Path.StartsWithSegments("/api/push") ||
                  context.Request.Path.StartsWithSegments("/api/create") ||
-                 context.Request.Path.StartsWithSegments("/api/copy"))) ||
+                 context.Request.Path.StartsWithSegments("/api/copy") ||
+                 context.Request.Path.StartsWithSegments("/api/delete"))) ||
                (context.Request.Method == HttpMethods.Delete &&
-                context.Request.Path.StartsWithSegments("/api/delete"));
+                context.Request.Path.StartsWithSegments("/api/delete")) ||
+               ((context.Request.Method == HttpMethods.Head || context.Request.Method == HttpMethods.Post) &&
+                context.Request.Path.StartsWithSegments("/api/blobs"));
     }
 
     // Pinned-management routing: honor the X-OllamaRouter-Target pin when it names a real,
@@ -930,15 +975,17 @@ public sealed class OllamaRoutingMiddleware(
         {
             if (pin.ExactTarget is { } requestedTarget)
             {
+                if (requestedTarget == RoutingTarget.Cloud)
+                {
+                    logger.LogWarning("Pinned target Cloud is not valid for management requests; routing the management request to the primary target.");
+                }
                 // Task #214: BOTH enablement gates apply to a pinned management request — the
                 // targets.json administrative toggle AND the live config Enabled flag (mirrors
                 // the completion exact-pin gate): a config-disabled daemon never receives a
                 // pinned lifecycle request (it falls through to the primary target below).
-                if (targetAvailability.IsEnabled(requestedTarget) && IsTargetConfigEnabled(requestedTarget))
+                else if (targetAvailability.IsEnabled(requestedTarget) && IsTargetConfigEnabled(requestedTarget))
                 {
-                    var pinnedState = requestedTarget == RoutingTarget.Cloud
-                        ? TargetLivenessState.Online
-                        : await targetLiveness.EnsureKnownAsync(requestedTarget, context.RequestAborted);
+                    var pinnedState = await targetLiveness.EnsureKnownAsync(requestedTarget, context.RequestAborted);
 
                     if (IsPinnedTargetRoutable(pinnedState))
                     {
@@ -1348,7 +1395,12 @@ public sealed class OllamaRoutingMiddleware(
                     //    here (not only in the decision service) because an exact pin bypasses
                     //    DecideAsync; a Setup-API (task #19) disable must take effect on the very
                     //    next pinned request without a restart.
-                    if (targetAvailability.IsEnabled(requestedTarget) && IsTargetConfigEnabled(requestedTarget))
+                    // For Cloud exact pin, require both CloudOverflow.Enabled and the Cloud
+                    // administrative toggle (do not reject solely because no model is configured).
+                    var pinEnabled = requestedTarget == RoutingTarget.Cloud
+                        ? options.CurrentValue.CloudOverflow.Enabled && targetAvailability.IsEnabled(RoutingTarget.Cloud)
+                        : targetAvailability.IsEnabled(requestedTarget) && IsTargetConfigEnabled(requestedTarget);
+                    if (pinEnabled)
                     {
                         // Pinned-target liveness gate: never forward to a dead daemon. Cloud is a
                         // relay (never probed); fleet targets are probed on demand (bounded at
@@ -1847,10 +1899,32 @@ public sealed class OllamaRoutingMiddleware(
             // loop scope is normalized to non-Cloud (idempotent for BlockCloud — already
             // stripped at the unified intersect; the load-bearing strip for StrictBlock, whose
             // handoff scope stays intact on purpose) and the dead-end 429 rule is armed.
+            void SwapInFlightTarget(RoutingTarget attemptingTarget)
+            {
+                if (attemptingTarget == inFlightTarget)
+                {
+                    return;
+                }
+                if (inFlightTarget is { } previous)
+                {
+                    executionTracker.DecrementInFlight(previous);
+                }
+                if (attemptingTarget != RoutingTarget.Cloud)
+                {
+                    executionTracker.IncrementInFlight(attemptingTarget);
+                    inFlightTarget = attemptingTarget;
+                }
+                else
+                {
+                    inFlightTarget = null;
+                }
+            }
+
             (servedTarget, body) = await DispatchLoopAsync(
                 context, body, target, protocol,
                 walletCloudStripped ? WithoutCloud(allowedLocations) : allowedLocations,
-                walletCloudStripped, rawAgentId);
+                walletCloudStripped, rawAgentId,
+                onAttemptStarting: SwapInFlightTarget);
             if (servedTarget is not null && servedTarget != target && !context.Response.HasStarted)
             {
                 // Telemetry failover-correctness: the dispatch loop served a DIFFERENT target
@@ -1961,18 +2035,21 @@ public sealed class OllamaRoutingMiddleware(
                 && forwarderError.Error != ForwarderError.None
                 && IsResponseCommitted(context))
             {
+                var streakTarget = context.Items[CurrentServedTrackingTargetKey] is RoutingTarget tracked
+                    ? tracked
+                    : midStreamTarget;
                 if (midStreamClientAbort)
                 {
                     logger.LogWarning(
                         "Target {Target} response stream canceled by client disconnect; suppressing failure streak.",
-                        midStreamTarget);
+                        streakTarget);
                 }
                 else
                 {
                     logger.LogWarning(forwarderError.Exception,
                         "Target {Target} dropped the response stream mid-stream ({Error}); recording failure streak.",
-                        midStreamTarget, forwarderError.Error);
-                    streakTracker.RecordFailure(midStreamTarget);
+                        streakTarget, forwarderError.Error);
+                    streakTracker.RecordFailure(streakTarget);
                 }
             }
 
@@ -2052,7 +2129,7 @@ public sealed class OllamaRoutingMiddleware(
     // Wallet (task #199): walletCloudStripped arms the terminal dead-end 429 rule (Site C —
     // when the stripped scope suppressed a Cloud relay step that WOULD have served, the 429
     // preempts the 503 diagnostics); walletAgentId identifies the caller for the writer.
-    private async Task<(RoutingTarget? Served, string Body)> DispatchLoopAsync(HttpContext context, string body, RoutingTarget target, RequestProtocol protocol, IReadOnlySet<TargetLocation>? allowedLocations = null, bool walletCloudStripped = false, string? walletAgentId = null)
+    private async Task<(RoutingTarget? Served, string Body)> DispatchLoopAsync(HttpContext context, string body, RoutingTarget target, RequestProtocol protocol, IReadOnlySet<TargetLocation>? allowedLocations = null, bool walletCloudStripped = false, string? walletAgentId = null, Action<RoutingTarget>? onAttemptStarting = null)
     {
         var effectiveTargets = options.CurrentValue.GetEffectiveTargets(logger);
         var targetsByOptions = new Dictionary<string, OllamaTargetOptions>(StringComparer.OrdinalIgnoreCase);
@@ -2161,8 +2238,10 @@ public sealed class OllamaRoutingMiddleware(
 
         var lastAttempted = target;
         var cloudBodySwapped = false;
-        foreach (var (candidate, targetOptions) in candidates)
+        for (var candidateIndex = 0; candidateIndex < candidates.Count; candidateIndex++)
         {
+            var (candidate, targetOptions) = candidates[candidateIndex];
+            var isPrimaryCandidate = candidateIndex == 0;
             context.Items[CurrentContextSizeKey] = initialContextSize;
             context.Items[CurrentContextModeKey] = initialContextMode;
             context.Items[ClearContextHeadersKey] = isCloud || candidate == RoutingTarget.Cloud || targetOptions.Type != TargetType.Ollama;
@@ -2369,6 +2448,13 @@ public sealed class OllamaRoutingMiddleware(
                 context.Request.ContentLength = attemptStream.Length;
             }
 
+            // R8: Cloud relay attempts track health/breaker/liveness against the underlying
+            // relay node (targetOptions.Name), while keeping candidate (RoutingTarget.Cloud)
+            // for telemetry, CurrentServedTargetKey, return value, and in-flight accounting.
+            var trackingTarget = candidate == RoutingTarget.Cloud && !string.IsNullOrWhiteSpace(targetOptions.Name)
+                ? (RoutingTarget)targetOptions.Name!
+                : candidate;
+
             // ---- Half-open trial reservation (task #94): the single in-flight trial slot is
             // owned by the DISPATCH attempt (not the decision — a decision may name a
             // half-open target the loop never reaches). A tripped candidate that passed the
@@ -2376,18 +2462,30 @@ public sealed class OllamaRoutingMiddleware(
             // attempt): exactly one in-flight trial may reach it. A busy slot skips this
             // candidate with NO streak/liveness side effects (mirrors the protocol-ineligible
             // skip). The lease is released after the outcome on every path below. ----
+            // R2: When this is the primary candidate (intentionally kept last-resort winner or
+            // explicit pin / preferred Cloud relay) and its circuit state is Open, attempt it
+            // directly instead of returning a false 503. Secondary candidates (including secondary
+            // Cloud relays when target == RoutingTarget.Cloud) are always gated by TryReserveTrial.
             var trialLeased = false;
-            if (maxFailures > 0 && streakTracker.GetStreak(candidate) > maxFailures)
+            if (maxFailures > 0 && streakTracker.GetStreak(trackingTarget) > maxFailures)
             {
-                if (!streakTracker.TryReserveTrial(candidate, maxFailures, streakCooldown))
+                var circuitState = streakTracker.GetCircuitState(trackingTarget, maxFailures, streakCooldown);
+                if (circuitState != FailureStreakCircuitState.Open || !isPrimaryCandidate)
                 {
-                    logger.LogInformation(
-                        "Target {Target} half-open trial already in flight; skipping.",
-                        candidate.ToString());
-                    continue;
+                    if (!streakTracker.TryReserveTrial(trackingTarget, maxFailures, streakCooldown))
+                    {
+                        logger.LogInformation(
+                            "Target {Target} half-open trial already in flight; skipping.",
+                            trackingTarget.ToString());
+                        continue;
+                    }
+                    trialLeased = true;
                 }
-                trialLeased = true;
             }
+
+            // R10: Swap live in-flight accounting to the candidate right before dispatching,
+            // after all eligibility/skip/trial gates have passed.
+            onAttemptStarting?.Invoke(candidate);
 
             lastAttempted = candidate;
             ConverterOutcome outcome;
@@ -2397,6 +2495,7 @@ public sealed class OllamaRoutingMiddleware(
                 // fallback's committed response (headers flushed mid-attempt → OnStarting) reports
                 // THIS target and THIS path (yarp | converter).
                 context.Items[CurrentServedTargetKey] = candidate;
+                context.Items[CurrentServedTrackingTargetKey] = trackingTarget;
                 var useConverter = ShouldUseConverterPath(protocol, targetOptions.Type) && ConverterAvailable(protocol);
                 if (!useConverter && ShouldUseConverterPath(protocol, targetOptions.Type) &&
                     System.Threading.Interlocked.Exchange(ref _converterDegradationWarned, 1) == 0)
@@ -2440,12 +2539,12 @@ public sealed class OllamaRoutingMiddleware(
                 // finally runs (closing the concurrent half-open trial window).
                 if (outcome == ConverterOutcome.Served && context.Response.StatusCode is >= 200 and < 400)
                 {
-                    streakTracker.RecordSuccess(candidate);
+                    streakTracker.RecordSuccess(trackingTarget);
                     trialLeased = false;
                 }
                 else if (outcome == ConverterOutcome.TransportFailure)
                 {
-                    streakTracker.RecordFailure(candidate);
+                    streakTracker.RecordFailure(trackingTarget);
                     trialLeased = false;
                 }
             }
@@ -2461,7 +2560,7 @@ public sealed class OllamaRoutingMiddleware(
                 // Exceptions keep propagating exactly as before; only the release is guaranteed.
                 if (trialLeased)
                 {
-                    streakTracker.ReleaseTrial(candidate);
+                    streakTracker.ReleaseTrial(trackingTarget);
                     trialLeased = false;
                 }
             }
@@ -2500,18 +2599,18 @@ public sealed class OllamaRoutingMiddleware(
             // Release every session/agent lease pinned to the dying target immediately (the
             // decision service's next turn re-binds those sessions to live targets) rather
             // than waiting for the lease TTL or the liveness prober. Null-guarded, best-effort.
-            _sessionAffinity?.InvalidateTarget(candidate);
+            _sessionAffinity?.InvalidateTarget(trackingTarget);
             ResetUncommittedResponse(context);
             try
             {
-                await targetLiveness.MarkHardFailureAsync(candidate);
+                await targetLiveness.MarkHardFailureAsync(trackingTarget);
             }
             catch
             {
                 // Best-effort: never block failover on liveness bookkeeping.
             }
             logger.LogWarning(
-                "Target {Target} failed uncommitted; failing over.", candidate.ToString());
+                "Target {Target} failed uncommitted; failing over.", trackingTarget.ToString());
         }
 
             if (disabledPreferredRelay is not null)
@@ -2621,21 +2720,24 @@ public sealed class OllamaRoutingMiddleware(
         OpenAIChat,
         /// <summary>POST /v1/completions (legacy completions; same-protocol family only, NEVER translated).</summary>
         OpenAICompletions,
-        /// <summary>POST /api/embeddings (Ollama-only in v1; no embeddings converter exists).</summary>
-        OllamaEmbeddings
+        /// <summary>POST /api/embed or /api/embeddings (Ollama-only in v1; no embeddings converter exists).</summary>
+        OllamaEmbeddings,
+        /// <summary>POST /v1/embeddings (OpenAI embeddings; YARP fast path, Ollama &amp; OpenAI targets eligible).</summary>
+        OpenAIEmbeddings
     }
 
     /// <summary>
     /// Maps the inbound path to its protocol family. Unknown completion-class paths degrade to
     /// the Ollama family (every Ollama target stays eligible — the legacy behavior).
     /// </summary>
-    internal static RequestProtocol ClassifyRequestProtocol(string? path) => path switch
+    internal static RequestProtocol ClassifyRequestProtocol(string? path) => path?.TrimEnd('/').ToLowerInvariant() switch
     {
         "/api/chat" => RequestProtocol.OllamaChat,
         "/api/generate" => RequestProtocol.OllamaGenerate,
         "/v1/chat/completions" => RequestProtocol.OpenAIChat,
         "/v1/completions" => RequestProtocol.OpenAICompletions,
-        "/api/embeddings" => RequestProtocol.OllamaEmbeddings,
+        "/api/embed" or "/api/embeddings" => RequestProtocol.OllamaEmbeddings,
+        "/v1/embeddings" => RequestProtocol.OpenAIEmbeddings,
         _ => RequestProtocol.OllamaChat
     };
 
@@ -3177,10 +3279,111 @@ public sealed class OllamaRoutingMiddleware(
         if (isNdjson)
         {
             return capturedTail.Contains("\"done\":true", StringComparison.Ordinal) ||
-                   capturedTail.Contains("\"done\": true", StringComparison.Ordinal);
+                   capturedTail.Contains("\"done\": true", StringComparison.Ordinal) ||
+                   HasTruncatedTerminalMarker(capturedTail);
         }
 
         return capturedTail.TrimEnd().EndsWith('}');
+    }
+
+    private static bool HasTruncatedTerminalMarker(string tail)
+    {
+        var trimmed = tail.AsSpan().TrimEnd();
+        if (trimmed.IsEmpty || trimmed[^1] != '}')
+        {
+            return false;
+        }
+
+        var lastNewline = trimmed.LastIndexOf('\n');
+        var lastLine = lastNewline >= 0 ? trimmed[(lastNewline + 1)..].TrimStart() : trimmed;
+        if (lastLine.IsEmpty || HasUnescapedDoneFalse(lastLine))
+        {
+            return false;
+        }
+
+        return HasUnescapedJsonKey(lastLine, "\"done_reason\"") ||
+               HasUnescapedJsonKey(lastLine, "\"total_duration\"") ||
+               HasUnescapedJsonKey(lastLine, "\"eval_count\"");
+    }
+
+    private static bool HasUnescapedJsonKey(ReadOnlySpan<char> text, ReadOnlySpan<char> quotedFieldName)
+    {
+        var searchStart = 0;
+        while (searchStart < text.Length)
+        {
+            var relIdx = text[searchStart..].IndexOf(quotedFieldName, StringComparison.Ordinal);
+            if (relIdx < 0)
+            {
+                return false;
+            }
+
+            var absIdx = searchStart + relIdx;
+            if (absIdx > 0 && text[absIdx - 1] == '\\')
+            {
+                searchStart = absIdx + 1;
+                continue;
+            }
+
+            var pos = absIdx + quotedFieldName.Length;
+            while (pos < text.Length && char.IsWhiteSpace(text[pos]))
+            {
+                pos++;
+            }
+
+            if (pos < text.Length && text[pos] == ':')
+            {
+                return true;
+            }
+
+            searchStart = pos;
+        }
+
+        return false;
+    }
+
+    private static bool HasUnescapedDoneFalse(ReadOnlySpan<char> text)
+    {
+        const string quotedDone = "\"done\"";
+        var searchStart = 0;
+        while (searchStart < text.Length)
+        {
+            var relIdx = text[searchStart..].IndexOf(quotedDone, StringComparison.Ordinal);
+            if (relIdx < 0)
+            {
+                return false;
+            }
+
+            var absIdx = searchStart + relIdx;
+            if (absIdx > 0 && text[absIdx - 1] == '\\')
+            {
+                searchStart = absIdx + 1;
+                continue;
+            }
+
+            var pos = absIdx + quotedDone.Length;
+            while (pos < text.Length && char.IsWhiteSpace(text[pos]))
+            {
+                pos++;
+            }
+
+            if (pos < text.Length && text[pos] == ':')
+            {
+                pos++;
+                while (pos < text.Length && char.IsWhiteSpace(text[pos]))
+                {
+                    pos++;
+                }
+
+                if (text[pos..].StartsWith("false", StringComparison.Ordinal))
+                {
+                    return true;
+                }
+            }
+
+            searchStart = pos;
+        }
+
+        return false;
     }
 
     private static (int? PromptTokens, int? CachedInputTokens, int? ResponseTokens) TryExtractActualTokens(string capturedTail)
@@ -3205,8 +3408,20 @@ public sealed class OllamaRoutingMiddleware(
                 json = json["data:".Length..].TrimStart();
             }
 
-            if (json.Length == 0 || json[0] != '{')
+            if (json.Length == 0)
             {
+                continue;
+            }
+
+            if (json[0] != '{')
+            {
+                // R3: Front-truncated tail (line exceeded ResponseCapturingStream.MaxTailLength);
+                // scan directly for terminal token-count fields (AOT-safe, zero reflection).
+                if (TryExtractTokensFromTruncatedTail(json, out var truncatedTokens))
+                {
+                    return truncatedTokens;
+                }
+
                 continue;
             }
 
@@ -3277,6 +3492,91 @@ public sealed class OllamaRoutingMiddleware(
         }
 
         return (null, null, null);
+    }
+
+    private static bool TryExtractTokensFromTruncatedTail(
+        string text,
+        out (int? PromptTokens, int? CachedInputTokens, int? ResponseTokens) tokens)
+    {
+        var span = text.AsSpan();
+        int? promptTokens = TryExtractJsonIntField(span, "\"prompt_eval_count\"")
+            ?? TryExtractJsonIntField(span, "\"prompt_tokens\"");
+        int? cachedInputTokens = TryExtractJsonIntField(span, "\"prompt_eval_cached_count\"")
+            ?? TryExtractJsonIntField(span, "\"cached_tokens\"");
+        int? responseTokens = TryExtractJsonIntField(span, "\"eval_count\"")
+            ?? TryExtractJsonIntField(span, "\"completion_tokens\"");
+
+        if (promptTokens is null && responseTokens is null)
+        {
+            tokens = default;
+            return false;
+        }
+
+        cachedInputTokens ??= 0;
+        if (promptTokens is not null && cachedInputTokens > promptTokens)
+        {
+            cachedInputTokens = promptTokens;
+        }
+
+        tokens = (promptTokens, cachedInputTokens, responseTokens);
+        return true;
+    }
+
+    private static int? TryExtractJsonIntField(ReadOnlySpan<char> text, ReadOnlySpan<char> quotedFieldName)
+    {
+        var searchStart = 0;
+        while (searchStart < text.Length)
+        {
+            var relIdx = text[searchStart..].IndexOf(quotedFieldName, StringComparison.Ordinal);
+            if (relIdx < 0)
+            {
+                return null;
+            }
+
+            var absIdx = searchStart + relIdx;
+            if (absIdx > 0 && text[absIdx - 1] == '\\')
+            {
+                searchStart = absIdx + 1;
+                continue;
+            }
+
+            var pos = absIdx + quotedFieldName.Length;
+            while (pos < text.Length && char.IsWhiteSpace(text[pos]))
+            {
+                pos++;
+            }
+
+            if (pos >= text.Length || text[pos] != ':')
+            {
+                searchStart = pos;
+                continue;
+            }
+
+            pos++;
+            while (pos < text.Length && char.IsWhiteSpace(text[pos]))
+            {
+                pos++;
+            }
+
+            var numStart = pos;
+            while (pos < text.Length && text[pos] >= '0' && text[pos] <= '9')
+            {
+                pos++;
+            }
+
+            var hasValidDelimiter = pos == text.Length ||
+                                    char.IsWhiteSpace(text[pos]) ||
+                                    text[pos] is ',' or '}' or ']';
+            if (pos > numStart && hasValidDelimiter &&
+                int.TryParse(text[numStart..pos], System.Globalization.NumberStyles.None, System.Globalization.CultureInfo.InvariantCulture, out var value))
+            {
+                return value;
+            }
+
+            searchStart = pos;
+        }
+
+        return null;
     }
 
     private static async Task<string> ReadBodyAsync(HttpRequest request)

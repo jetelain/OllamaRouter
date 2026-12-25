@@ -712,7 +712,8 @@ public sealed class RoutingDecisionService : IRoutingDecisionService
 
         // Affinity: the requested model is already loaded (hot) on this target.
         var isLoaded = loadedModels.Any(m => string.Equals(m.Name, context.ModelName, StringComparison.OrdinalIgnoreCase) ||
-                                            string.Equals(m.Name, context.NormalizedModelName, StringComparison.OrdinalIgnoreCase));
+                                            string.Equals(m.Name, context.NormalizedModelName, StringComparison.OrdinalIgnoreCase) ||
+                                            (!context.ModelName.Contains(':') && string.Equals(m.Name, context.ModelName + ":latest", StringComparison.OrdinalIgnoreCase)));
         var affinity = isLoaded ? AffinityBonus : 0;
 
         // Eviction penalty (VRAM-sum based, Q1 resolution; a stale snapshot is still applied —
@@ -1186,6 +1187,23 @@ public sealed class RoutingDecisionService : IRoutingDecisionService
 
         var idx = modelName.IndexOf(':');
         return idx > 0 ? modelName[..idx] : modelName;
+    }
+
+    /// <summary>
+    /// Canonicalizes an Ollama model name for tag-isolated lease and eviction tracking:
+    /// trims whitespace and strips only an implicit trailing <c>:latest</c> tag
+    /// (case-insensitive), preserving all explicit non-<c>:latest</c> tags
+    /// (e.g. <c>qwen3:30b-a3b</c> vs <c>qwen3:235b-a22b</c>).
+    /// </summary>
+    internal static string CanonicalModelName(string modelName)
+    {
+        if (string.IsNullOrWhiteSpace(modelName))
+            return modelName;
+
+        var trimmed = modelName.Trim();
+        return trimmed.EndsWith(":latest", StringComparison.OrdinalIgnoreCase) && trimmed.Length > ":latest".Length
+            ? trimmed[..^":latest".Length]
+            : trimmed;
     }
 
     private string BuildCandidateBreakdown(

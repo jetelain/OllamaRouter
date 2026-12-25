@@ -683,7 +683,9 @@ public static class OllamaRouterServiceCollectionExtensions
             // Task #94: liveness-recovery streak reconciliation (defensive GetService, consistent
             // with the graph's minimal-host tolerance; the streak singleton is registered earlier
             // in this core, so it always resolves in production).
-            sp.GetService<ITargetFailureStreakService>()));
+            sp.GetService<ITargetFailureStreakService>(),
+            sp.GetService<IContextAutoShrinkManager>(),
+            sp.GetService<ISessionAffinityService>()));
         services.AddSingleton<IHostedService>(sp => (IHostedService)sp.GetRequiredService<ITargetLivenessService>());
 
         // Multi-target execution state tracker (singleton + hosted refresh timer). The SP factory injects

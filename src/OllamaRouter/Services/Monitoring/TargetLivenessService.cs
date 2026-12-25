@@ -4,6 +4,7 @@ using System.Net.Sockets;
 using Microsoft.Extensions.Options;
 using OllamaRouter.Options;
 using OllamaRouter.Services.Catalog;
+using OllamaRouter.Services.ContextSizing;
 using OllamaRouter.Services.Routing;
 
 namespace OllamaRouter.Services.Monitoring;
@@ -36,11 +37,15 @@ public sealed class TargetLivenessService(
     ILogger<TargetLivenessService> logger,
     TimeSpan? reprobeInterval = null,
     TimeSpan? onlineCacheTtl = null,
-    ITargetFailureStreakService? streakService = null) : ITargetLivenessService, IHostedService
+    ITargetFailureStreakService? streakService = null,
+    IContextAutoShrinkManager? contextShrinkManager = null,
+    ISessionAffinityService? sessionAffinity = null) : ITargetLivenessService, IHostedService
 {
     // Task #94: optional failure-streak reconciliation hook (DI-wired in production via
     // sp.GetService; null in existing direct constructions and test harnesses that opt out).
     private readonly ITargetFailureStreakService? _streakService = streakService;
+    private readonly IContextAutoShrinkManager? _contextShrinkManager = contextShrinkManager;
+    private readonly ISessionAffinityService? _sessionAffinity = sessionAffinity;
     /// <summary>Default: how long a successful probe's "Online" verdict is trusted before the next on-demand re-probe (15 s, matching <see cref="ITargetLivenessService.DefaultTolerantCacheTtl"/>).</summary>
     private static readonly TimeSpan DefaultOnlineCacheTtl = TimeSpan.FromSeconds(15);
 
@@ -423,6 +428,19 @@ public sealed class TargetLivenessService(
         }
 
         LogTransition(target, source, previous, next, outcome);
+
+        if (previous != next)
+        {
+            if (next == TargetLivenessState.Offline || previous == TargetLivenessState.Offline)
+            {
+                _contextShrinkManager?.ResetTargetLeases(target);
+            }
+
+            if (next == TargetLivenessState.Offline)
+            {
+                _sessionAffinity?.InvalidateTarget(target);
+            }
+        }
 
         // ---- Liveness-recovery streak reconciliation (task #94), transition-ONLY by design:
         // an Offline/Unknown target that REJOINS as Online has its stale failure streak

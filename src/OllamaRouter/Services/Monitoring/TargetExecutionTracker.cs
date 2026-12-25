@@ -303,7 +303,7 @@ public sealed class TargetExecutionTracker : ITargetExecutionTracker
                 {
                     if (!string.IsNullOrWhiteSpace(model.Name))
                     {
-                        currentNames.Add(RoutingDecisionService.NormalizeModelName(model.Name));
+                        currentNames.Add(RoutingDecisionService.CanonicalModelName(model.Name));
                     }
                 }
 
@@ -501,8 +501,9 @@ public sealed class TargetExecutionTracker : ITargetExecutionTracker
         public DateTimeOffset LastRefreshedAtUtc { get; set; } = DateTimeOffset.MinValue;
         public bool Stale { get; set; } = true;
 
-        // Normalized (tag-stripped) model names from the LAST SUCCESSFUL refresh (empty before
-        // the first success), plus the names evicted by that last successful refresh.
+        // Canonical (":latest"-stripped, other tags preserved) model names from the LAST
+        // SUCCESSFUL refresh (empty before the first success), plus the names evicted by that
+        // last successful refresh.
         public HashSet<string> LastSeenModelNames { get; set; } = new(StringComparer.OrdinalIgnoreCase);
         public IReadOnlyList<string> LastEvictedModelNames { get; set; } = Array.Empty<string>();
 

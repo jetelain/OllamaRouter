@@ -90,7 +90,7 @@ public sealed class ContextAutoShrinkManager : IContextAutoShrinkManager
                 : DynamicContextOptions.DefaultBaselineTokens;
             var required = engineDecision.InjectedNumCtx;
             var ceiling = Math.Max(0, engineDecision.EffectiveCeiling);
-            var normalizedName = RoutingDecisionService.NormalizeModelName(modelName);
+            var normalizedName = RoutingDecisionService.CanonicalModelName(modelName);
 
             lock (_gate)
             {
@@ -130,7 +130,9 @@ public sealed class ContextAutoShrinkManager : IContextAutoShrinkManager
                     // use never accrues toward a shrink, and refresh the idle clock.
                     slot.NormalTurnsSinceSpike = 0;
                     slot.LastActivityUtc = nowUtc;
-                    return new AutoShrinkLeaseDecision(slot.ActiveBucket, LeaseBucketState.RetainedExpanded, false, null);
+                    var retainedBucket = ceiling > 0 ? Math.Min(slot.ActiveBucket, ceiling) : slot.ActiveBucket;
+                    slot.ActiveBucket = retainedBucket;
+                    return new AutoShrinkLeaseDecision(retainedBucket, LeaseBucketState.RetainedExpanded, false, null);
                 }
 
                 // required <= baseline.
@@ -182,10 +184,13 @@ public sealed class ContextAutoShrinkManager : IContextAutoShrinkManager
                     return new AutoShrinkLeaseDecision(injected, LeaseBucketState.ShrunkToBaseline, true, shrinkTrigger);
                 }
 
-                // Retain the expanded bucket (preserves the KV prefix cache).
+                // Retain the expanded bucket (preserves the KV prefix cache), clamped to the
+                // effective ceiling in case a recommendation clamp lowered it mid-lease.
+                var retained = ceiling > 0 ? Math.Min(slot.ActiveBucket, ceiling) : slot.ActiveBucket;
+                slot.ActiveBucket = retained;
                 slot.NormalTurnsSinceSpike++;
                 slot.LastActivityUtc = nowUtc;
-                return new AutoShrinkLeaseDecision(slot.ActiveBucket, LeaseBucketState.RetainedExpanded, false, null);
+                return new AutoShrinkLeaseDecision(retained, LeaseBucketState.RetainedExpanded, false, null);
             }
         }
         catch (Exception ex)
@@ -219,7 +224,7 @@ public sealed class ContextAutoShrinkManager : IContextAutoShrinkManager
             return;
         }
 
-        var normalizedName = RoutingDecisionService.NormalizeModelName(modelName);
+        var normalizedName = RoutingDecisionService.CanonicalModelName(modelName);
         lock (_gate)
         {
             if (_leasesByTarget.TryGetValue(target, out var byModel) &&

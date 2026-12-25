@@ -6,6 +6,7 @@ using Microsoft.Extensions.Caching.Memory;
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Options;
 using OllamaRouter.Options;
+using OllamaRouter.Services.Routing;
 
 namespace OllamaRouter.Services.Catalog;
 
@@ -54,7 +55,14 @@ public sealed class ModelCatalogCacheService(
 
         var names = await GetModelNamesAsync(baseUrl, cancellationToken);
 
-        return names.Contains(modelName);
+        if (names.Contains(modelName))
+        {
+            return true;
+        }
+
+        var canonical = RoutingDecisionService.CanonicalModelName(modelName);
+        return names.Contains(canonical) ||
+               (!canonical.Contains(':') && names.Contains(canonical + ":latest"));
     }
 
     public async Task<bool> HasAnyModelsAsync(string? baseUrl, CancellationToken cancellationToken = default)
@@ -152,12 +160,13 @@ public sealed class ModelCatalogCacheService(
 
     private static HashSet<string> Union(HashSet<string> existing, IEnumerable<string> keys)
     {
+        var copy = new HashSet<string>(existing, StringComparer.Ordinal);
         foreach (var key in keys)
         {
-            existing.Add(key);
+            copy.Add(key);
         }
 
-        return existing;
+        return copy;
     }
 
     private void RefreshDigestAsync(string baseUrl, (IReadOnlyList<string> Names, string Digest) result)

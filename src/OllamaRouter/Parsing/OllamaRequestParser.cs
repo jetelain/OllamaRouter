@@ -133,6 +133,41 @@ public static class OllamaRequestParser
                 }
             }
 
+            if (root.TryGetProperty("suffix", out var suffix) && suffix.ValueKind == JsonValueKind.String)
+            {
+                var text = suffix.GetString();
+                if (!string.IsNullOrEmpty(text))
+                {
+                    parts.Add(text);
+                }
+            }
+
+            if (root.TryGetProperty("input", out var input))
+            {
+                if (input.ValueKind == JsonValueKind.String)
+                {
+                    var text = input.GetString();
+                    if (!string.IsNullOrEmpty(text))
+                    {
+                        parts.Add(text);
+                    }
+                }
+                else if (input.ValueKind == JsonValueKind.Array)
+                {
+                    foreach (var item in input.EnumerateArray())
+                    {
+                        if (item.ValueKind == JsonValueKind.String)
+                        {
+                            var text = item.GetString();
+                            if (!string.IsNullOrEmpty(text))
+                            {
+                                parts.Add(text);
+                            }
+                        }
+                    }
+                }
+            }
+
             if (root.TryGetProperty("system", out var system) && system.ValueKind == JsonValueKind.String)
             {
                 var text = system.GetString();

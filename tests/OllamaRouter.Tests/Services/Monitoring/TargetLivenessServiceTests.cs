@@ -7,6 +7,7 @@ using Microsoft.Extensions.Logging.Abstractions;
 using Moq;
 using OllamaRouter.Options;
 using OllamaRouter.Services.Catalog;
+using OllamaRouter.Services.ContextSizing;
 using OllamaRouter.Services.Monitoring;
 using OllamaRouter.Services.Routing;
 
@@ -846,6 +847,56 @@ public class TargetLivenessServiceTests : IDisposable
         Assert.Equal(1, streaks.GetStreak(RoutingTarget.Local));
         Assert.NotNull(streaks.GetLastFailureUtc(RoutingTarget.Local));
         Assert.Equal(1, handler.RequestCount); // the hard-failure strike performs no probe
+    }
+
+    [Fact]
+    public async Task R13_ApplyProbeResult_InvalidatesAutoShrinkAndSessionAffinityOnOfflineTransitions()
+    {
+        var shrinkManager = new Mock<IContextAutoShrinkManager>();
+        var sessionAffinity = new Mock<ISessionAffinityService>();
+
+        var step = 0;
+        // 1: Ok (Unknown -> Online), 2: Ok (Online -> Online), 3: Refused (Online -> Offline), 4: Ok (Offline -> Online)
+        var handler = new CountingFakeHttpMessageHandler(_ =>
+        {
+            step++;
+            return step == 3 ? throw Refused() : Ok();
+        });
+        var client = new HttpClient(handler) { Timeout = TimeSpan.FromSeconds(2) };
+        var options = new TestOptionsMonitor<OllamaRouterOptions>(new OllamaRouterOptions
+        {
+            LocalUrl = LocalUrl,
+            RemoteUrl = RemoteUrl
+        });
+        var catalog = new CountingCatalogCache();
+        var sut = new TargetLivenessService(
+            options,
+            catalog,
+            client,
+            NullLogger<TargetLivenessService>.Instance,
+            onlineCacheTtl: TimeSpan.Zero,
+            contextShrinkManager: shrinkManager.Object,
+            sessionAffinity: sessionAffinity.Object);
+
+        // Unknown -> Online
+        Assert.Equal(TargetLivenessState.Online, await sut.EnsureKnownAsync(RoutingTarget.Local));
+        shrinkManager.Verify(m => m.ResetTargetLeases(It.IsAny<RoutingTarget>()), Times.Never);
+        sessionAffinity.Verify(s => s.InvalidateTarget(It.IsAny<RoutingTarget>()), Times.Never);
+
+        // Online -> Online (no transition)
+        Assert.Equal(TargetLivenessState.Online, await sut.EnsureKnownAsync(RoutingTarget.Local));
+        shrinkManager.Verify(m => m.ResetTargetLeases(It.IsAny<RoutingTarget>()), Times.Never);
+        sessionAffinity.Verify(s => s.InvalidateTarget(It.IsAny<RoutingTarget>()), Times.Never);
+
+        // Online -> Offline (must reset auto-shrink leases AND invalidate session affinity)
+        Assert.Equal(TargetLivenessState.Offline, await sut.EnsureKnownAsync(RoutingTarget.Local));
+        shrinkManager.Verify(m => m.ResetTargetLeases(RoutingTarget.Local), Times.Once);
+        sessionAffinity.Verify(s => s.InvalidateTarget(RoutingTarget.Local), Times.Once);
+
+        // Offline -> Online (must reset auto-shrink leases again, must NOT re-invalidate session affinity)
+        Assert.Equal(TargetLivenessState.Online, await sut.EnsureKnownAsync(RoutingTarget.Local));
+        shrinkManager.Verify(m => m.ResetTargetLeases(RoutingTarget.Local), Times.Exactly(2));
+        sessionAffinity.Verify(s => s.InvalidateTarget(RoutingTarget.Local), Times.Once);
     }
 
     private static async Task AssertEventuallyAsync(Func<bool> condition, int timeoutMs = 3000, int pollMs = 20)

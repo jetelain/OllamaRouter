@@ -290,21 +290,36 @@ public static class ModelMetadataParser
     /// </summary>
     private static string? ResolveQuantizationLevel(string modelName, JsonArray? tags, JsonObject? show)
     {
-        // Prefer the matched entry's details.quantization_level from /api/tags.
+        // Prefer the matched entry's details.quantization_level from /api/tags (exact match,
+        // then symmetric implicit ":latest" fallback).
         if (tags is not null && !string.IsNullOrEmpty(modelName))
         {
+            string? fallbackQuant = null;
+            var alternateName = GetAlternateLatestName(modelName);
+
             foreach (var tag in tags)
             {
                 if (tag?["name"]?.ToString() is not { } tagName ||
-                    !string.Equals(tagName, modelName, StringComparison.OrdinalIgnoreCase))
+                    !TryGetNonBlankString(tag?["details"]?["quantization_level"], out var tagQuant))
                 {
                     continue;
                 }
 
-                if (TryGetNonBlankString(tag?["details"]?["quantization_level"], out var tagQuant))
+                if (string.Equals(tagName, modelName, StringComparison.OrdinalIgnoreCase))
                 {
                     return tagQuant!;
                 }
+
+                if (fallbackQuant is null && alternateName is not null &&
+                    string.Equals(tagName, alternateName, StringComparison.OrdinalIgnoreCase))
+                {
+                    fallbackQuant = tagQuant;
+                }
+            }
+
+            if (fallbackQuant is not null)
+            {
+                return fallbackQuant;
             }
         }
 
@@ -326,13 +341,24 @@ public static class ModelMetadataParser
 
     private static long ResolveWeightSize(string modelName, JsonArray? tags, JsonObject? show)
     {
-        // Prefer the matched entry's "size" from the target's /api/tags (full name, case-insensitive).
+        // Prefer the matched entry's "size" from the target's /api/tags (full name, case-insensitive,
+        // with symmetric implicit ":latest" fallback).
         if (tags is not null && !string.IsNullOrEmpty(modelName))
         {
+            long? fallbackSize = null;
+            var alternateName = GetAlternateLatestName(modelName);
+
             foreach (var tag in tags)
             {
-                if (tag?["name"]?.ToString() is not { } tagName ||
-                    !string.Equals(tagName, modelName, StringComparison.OrdinalIgnoreCase))
+                if (tag?["name"]?.ToString() is not { } tagName)
+                {
+                    continue;
+                }
+
+                var isExact = string.Equals(tagName, modelName, StringComparison.OrdinalIgnoreCase);
+                var isAlternate = !isExact && alternateName is not null &&
+                                  string.Equals(tagName, alternateName, StringComparison.OrdinalIgnoreCase);
+                if (!isExact && !isAlternate)
                 {
                     continue;
                 }
@@ -341,13 +367,24 @@ public static class ModelMetadataParser
                 {
                     try
                     {
-                        return sizeNode.GetValue<long>();
+                        var size = sizeNode.GetValue<long>();
+                        if (isExact)
+                        {
+                            return size;
+                        }
+
+                        fallbackSize ??= size;
                     }
                     catch (Exception)
                     {
                         // Malformed size: fall through to the /api/show fallback.
                     }
                 }
+            }
+
+            if (fallbackSize is { } resolvedFallback)
+            {
+                return resolvedFallback;
             }
         }
 
@@ -365,6 +402,21 @@ public static class ModelMetadataParser
         }
 
         return 0;
+    }
+
+    private static string? GetAlternateLatestName(string modelName)
+    {
+        if (!modelName.Contains(':'))
+        {
+            return modelName + ":latest";
+        }
+
+        if (modelName.EndsWith(":latest", StringComparison.OrdinalIgnoreCase) && modelName.Length > ":latest".Length)
+        {
+            return modelName[..^":latest".Length];
+        }
+
+        return null;
     }
 
     private static bool TryGetString(JsonNode? node, out string? value)

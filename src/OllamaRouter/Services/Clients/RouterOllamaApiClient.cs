@@ -95,8 +95,9 @@ internal sealed class RouterOllamaApiClient : OllamaSharp.OllamaApiClient
             return response;
         }
 
+        using var _ = response;
         // Bounded best-effort error-body read (a body read failure degrades to a snippet-less
-        // message rather than masking the HTTP error). The response is disposed by the caller.
+        // message rather than masking the HTTP error). The error response is disposed on throw.
         var rawBody = await ReadBoundedBodyAsync(response, cancellationToken);
         var detail = ExtractErrorDetail(rawBody);
 
@@ -120,8 +121,19 @@ internal sealed class RouterOllamaApiClient : OllamaSharp.OllamaApiClient
         {
             using var bodyStream = await response.Content.ReadAsStreamAsync(cancellationToken).ConfigureAwait(false);
             var buffer = new byte[MaxErrorBodyBytes];
-            var read = await bodyStream.ReadAsync(buffer, cancellationToken).ConfigureAwait(false);
-            return read > 0 ? Encoding.UTF8.GetString(buffer, 0, read) : string.Empty;
+            var totalRead = 0;
+            while (totalRead < MaxErrorBodyBytes)
+            {
+                var read = await bodyStream.ReadAsync(buffer.AsMemory(totalRead, MaxErrorBodyBytes - totalRead), cancellationToken).ConfigureAwait(false);
+                if (read == 0)
+                {
+                    break;
+                }
+
+                totalRead += read;
+            }
+
+            return totalRead > 0 ? Encoding.UTF8.GetString(buffer, 0, totalRead) : string.Empty;
         }
         catch (Exception)
         {

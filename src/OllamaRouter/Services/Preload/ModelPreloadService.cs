@@ -172,7 +172,8 @@ public sealed class ModelPreloadService : IModelPreloadService
             var normalized = RoutingDecisionService.NormalizeModelName(resolvedName);
             residencyConfirmed = running.Any(name =>
                 string.Equals(name, resolvedName, StringComparison.OrdinalIgnoreCase) ||
-                string.Equals(name, normalized, StringComparison.OrdinalIgnoreCase));
+                string.Equals(name, normalized, StringComparison.OrdinalIgnoreCase) ||
+                (!resolvedName.Contains(':') && string.Equals(name, resolvedName + ":latest", StringComparison.OrdinalIgnoreCase)));
         }
 
         var winner = selection.Candidates
@@ -622,7 +623,8 @@ public sealed class ModelPreloadService : IModelPreloadService
         var normalized = RoutingDecisionService.NormalizeModelName(model);
         var isResident = state?.LoadedModels.Any(m =>
             string.Equals(m.Name, model, StringComparison.OrdinalIgnoreCase) ||
-            string.Equals(m.Name, normalized, StringComparison.OrdinalIgnoreCase)) ?? false;
+            string.Equals(m.Name, normalized, StringComparison.OrdinalIgnoreCase) ||
+            (!model.Contains(':') && string.Equals(m.Name, model + ":latest", StringComparison.OrdinalIgnoreCase))) ?? false;
         return (inFlight, isResident);
     }
 

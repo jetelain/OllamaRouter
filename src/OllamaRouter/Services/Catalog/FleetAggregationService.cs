@@ -66,6 +66,7 @@ public sealed class FleetAggregationService(
             .Where(t => t.Enabled &&
                         !string.Equals(t.Name, RoutingTarget.Cloud.Value, StringComparison.OrdinalIgnoreCase) &&
                         !string.IsNullOrWhiteSpace(t.Url) &&
+                        targetAvailability.IsEnabled((RoutingTarget)t.Name!) &&
                         (liveness.IsOnline((RoutingTarget)t.Name!, ITargetLivenessService.DefaultTolerantCacheTtl) ||
                          (withinGrace &&
                           entries.TryGetValue((RoutingTarget)t.Name!, out var entry) &&
@@ -84,7 +85,8 @@ public sealed class FleetAggregationService(
             writeThrough: (url, array) => catalogCache.SetStaleTags(url, array),
             dedupeKey: "name");
         StripSourceMarker(merged);
-        return AppendCloudSyntheses(merged, cloudSyntheses, keySelectors: ["name", "model"]);
+        var effectiveCloudSyntheses = targetAvailability.IsEnabled(RoutingTarget.Cloud) ? cloudSyntheses : null;
+        return AppendCloudSyntheses(merged, effectiveCloudSyntheses, keySelectors: ["name", "model"]);
     }
 
     public async Task<JsonArray> GetOpenAIModelsFleetAsync(IReadOnlyList<JsonNode>? cloudSyntheses, HttpContext? context = null)
@@ -98,7 +100,8 @@ public sealed class FleetAggregationService(
             writeThrough: (url, array) => catalogCache.SetStaleV1Models(url, array),
             dedupeKey: "id");
         StripSourceMarker(merged);
-        return AppendCloudSyntheses(merged, cloudSyntheses, keySelectors: ["id"]);
+        var effectiveCloudSyntheses = targetAvailability.IsEnabled(RoutingTarget.Cloud) ? cloudSyntheses : null;
+        return AppendCloudSyntheses(merged, effectiveCloudSyntheses, keySelectors: ["id"]);
     }
 
     public async Task<JsonArray> GetPsFleetAsync(HttpContext? context = null)
@@ -380,7 +383,8 @@ public sealed class FleetAggregationService(
             pinned != RoutingTarget.Cloud &&
             !string.IsNullOrWhiteSpace(pinned.Value) &&
             targetAvailability.IsEnabled(pinned.Value) &&
-            TryGetTarget(pinned.Value, out var pinnedTarget))
+            TryGetTarget(pinned.Value, out var pinnedTarget) &&
+            pinnedTarget.Enabled)
         {
             if (IsTargetRoutable(pinned.Value))
             {
@@ -412,13 +416,14 @@ public sealed class FleetAggregationService(
             return (hosters, null);
         }
 
-        // (3) Primary target: "Local" (case-insensitive) when present+enabled, else the first
-        // enabled effective target, else the first effective target (the exact legacy default).
+        // (3) Primary target: "Local" (case-insensitive) when present and config+admin enabled,
+        // else the first config+admin enabled effective target, else the first effective target.
         var effective = options.CurrentValue.GetEffectiveTargets(logger);
         var local = effective.FirstOrDefault(t => string.Equals(t.Name, OllamaReverseProxyConfig.LocalTarget, StringComparison.OrdinalIgnoreCase));
-        var primary = (local is not null && local.Enabled)
+        var primary = (local is not null && local.Enabled && !string.IsNullOrWhiteSpace(local.Name) && targetAvailability.IsEnabled((RoutingTarget)local.Name!))
             ? local
-            : effective.FirstOrDefault(t => t.Enabled) ?? effective.FirstOrDefault();
+            : effective.FirstOrDefault(t => t.Enabled && !string.IsNullOrWhiteSpace(t.Name) && targetAvailability.IsEnabled((RoutingTarget)t.Name!))
+              ?? effective.FirstOrDefault();
         return ([], primary);
     }
 
@@ -476,6 +481,7 @@ public sealed class FleetAggregationService(
             .Where(t => t.Enabled &&
                         !string.Equals(t.Name, RoutingTarget.Cloud.Value, StringComparison.OrdinalIgnoreCase) &&
                         !string.IsNullOrWhiteSpace(t.Url) &&
+                        targetAvailability.IsEnabled((RoutingTarget)t.Name!) &&
                         (!ollamaOnlySlots || t.Type == TargetType.Ollama))
             .Select(t => (
                 Target: t.Name!,
