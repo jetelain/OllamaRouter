@@ -163,7 +163,7 @@ public abstract partial class RouterTabViewModel : ObservableObject, IAsyncDispo
         GC.SuppressFinalize(this);
     }
 
-    protected void SetError(string? message)
+    protected virtual void SetError(string? message)
     {
         LastError = message;
         IsErrorVisible = !string.IsNullOrEmpty(message);

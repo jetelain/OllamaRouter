@@ -21,8 +21,10 @@
                  PlaceholderText="blank = recommended context" />
       </Grid>
       <StackPanel Orientation="Horizontal" Spacing="8">
-        <Button Content="Preview (no side effects)" Command="{Binding PreviewCommand}" MinWidth="90" />
-        <Button Content="Preload Model" Classes="Primary" Command="{Binding PreloadCommand}" MinWidth="90" />
+        <Button Content="Preview (no side effects)" Command="{Binding PreviewCommand}"
+                IsEnabled="{Binding !IsBusy}" MinWidth="90" />
+        <Button Content="Preload Model" Classes="Primary" Command="{Binding PreloadCommand}"
+                IsEnabled="{Binding !IsBusy}" IsDefault="True" MinWidth="90" />
       </StackPanel>
       <Border Padding="10,8"
               CornerRadius="6"
@@ -35,6 +37,11 @@
                    TextWrapping="Wrap"
                    Foreground="{DynamicResource NightCodeAccentCrimsonLightText}" />
       </Border>
+      <ProgressBar Height="2" IsIndeterminate="True" IsVisible="{Binding IsBusy}" />
+    </StackPanel>
+
+    <StackPanel DockPanel.Dock="Bottom" Orientation="Horizontal" HorizontalAlignment="Right" Spacing="8" Margin="0,8,0,0">
+      <Button Content="Close" IsCancel="True" Click="OnCloseClick" MinWidth="90" />
     </StackPanel>
 
     <ScrollViewer>
@@ -50,6 +57,15 @@
             <TextBlock Text="Preview — candidate evaluation" FontWeight="Bold" />
             <TextBlock Text="{Binding PreviewSelectedTarget, StringFormat='Projected selection: {0}'}" Opacity="0.9" />
             <TextBlock Text="{Binding PreviewReason, StringFormat='Reason: {0}'}" Opacity="0.7" TextWrapping="Wrap" />
+            <Grid ColumnDefinitions="150,80,80,120,80,80,*" Margin="0,4,0,2">
+              <TextBlock Grid.Column="0" Text="TARGET" Foreground="{DynamicResource SemiColorText2}" FontSize="11" FontWeight="SemiBold" />
+              <TextBlock Grid.Column="1" Text="ELIGIBLE" Foreground="{DynamicResource SemiColorText2}" FontSize="11" FontWeight="SemiBold" />
+              <TextBlock Grid.Column="2" Text="BUSY" Foreground="{DynamicResource SemiColorText2}" FontSize="11" FontWeight="SemiBold" />
+              <TextBlock Grid.Column="3" Text="CTX CEILING" Foreground="{DynamicResource SemiColorText2}" FontSize="11" FontWeight="SemiBold" />
+              <TextBlock Grid.Column="4" Text="IN-FLIGHT" Foreground="{DynamicResource SemiColorText2}" FontSize="11" FontWeight="SemiBold" />
+              <TextBlock Grid.Column="5" Text="RESIDENT" Foreground="{DynamicResource SemiColorText2}" FontSize="11" FontWeight="SemiBold" />
+              <TextBlock Grid.Column="6" Text="SKIP REASON" Foreground="{DynamicResource SemiColorText2}" FontSize="11" FontWeight="SemiBold" />
+            </Grid>
             <ItemsControl ItemsSource="{Binding PreviewCandidates}">
               <ItemsControl.ItemTemplate>
                 <DataTemplate>
@@ -60,7 +76,8 @@
                     <TextBlock Grid.Column="3" Text="{Binding ContextCeiling}" />
                     <TextBlock Grid.Column="4" Text="{Binding InFlightRequests}" />
                     <TextBlock Grid.Column="5" Text="{Binding IsResident}" />
-                    <TextBlock Grid.Column="6" Text="{Binding SkipReason}" Opacity="0.8" TextTrimming="CharacterEllipsis" />
+                    <TextBlock Grid.Column="6" Text="{Binding SkipReason}" Opacity="0.8" TextTrimming="CharacterEllipsis"
+                               ToolTip.Tip="{Binding SkipReason}" />
                   </Grid>
                 </DataTemplate>
               </ItemsControl.ItemTemplate>
@@ -79,7 +96,7 @@
             <TextBlock Text="Preload — applied result" FontWeight="Bold" />
             <StackPanel Orientation="Horizontal" Spacing="12">
               <TextBlock Text="{Binding PreloadSelectedTarget, StringFormat='Target: {0}'}" />
-              <TextBlock Text="{Binding PreloadAppliedKeepAliveSeconds, StringFormat='KeepAlive: {0}s'}" />
+              <TextBlock Text="{Binding AppliedKeepAliveText, StringFormat='KeepAlive: {0}', TargetNullValue='KeepAlive: -'}" />
               <TextBlock Text="{Binding PreloadAppliedNumCtx, StringFormat='NumCtx: {0}'}" />
             </StackPanel>
             <StackPanel Orientation="Horizontal" Spacing="12">

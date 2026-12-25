@@ -1,6 +1,7 @@
 <UserControl xmlns="https://github.com/avaloniaui"
              xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
              xmlns:local="using:OllamaRouter.App.Views"
+             xmlns:converters="using:OllamaRouter.App.Converters"
              xmlns:vm="using:OllamaRouter.App.ViewModels"
              x:Class="OllamaRouter.App.Views.CartographyView"
              x:DataType="vm:CartographyViewModel">
@@ -26,10 +27,10 @@
       <!-- Matrix Container -->
       <Border Theme="{DynamicResource CardBorder}" Padding="14">
         <StackPanel Spacing="10">
-          <!-- Node header row (aligned: 320px model column + 150px target columns) -->
-          <Grid ColumnDefinitions="320,*">
+          <!-- Node header row (aligned with Border Padding="10" BorderThickness="1" → 11px inset) -->
+          <Grid ColumnDefinitions="320,*" Margin="11,0">
             <TextBlock Grid.Column="0" Text="MODEL" Foreground="{DynamicResource SemiColorText2}"
-                       FontSize="11" FontWeight="SemiBold" VerticalAlignment="Center" Margin="8,0"/>
+                       FontSize="11" FontWeight="SemiBold" VerticalAlignment="Center"/>
             <ItemsControl Grid.Column="1" ItemsSource="{Binding Nodes}">
               <ItemsControl.ItemsPanel>
                 <ItemsPanelTemplate><StackPanel Orientation="Horizontal" Spacing="6"/></ItemsPanelTemplate>
@@ -45,7 +46,9 @@
                                    Foreground="{Binding Name, Converter={x:Static local:TargetBrushConverter.Instance}}"
                                    FontWeight="Bold" TextTrimming="CharacterEllipsis" VerticalAlignment="Center"/>
                       </StackPanel>
-                      <TextBlock Text="{Binding Liveness}" Foreground="{DynamicResource SemiColorText2}" FontSize="11"/>
+                      <TextBlock Text="{Binding Liveness}"
+                                 Foreground="{Binding Liveness, Converter={x:Static converters:LivenessToBrushConverter.Instance}}"
+                                 FontSize="11"/>
                       <TextBlock Text="{Binding TotalLoadedVramBytes, Converter={x:Static local:ByteSizeConverter.Instance}, StringFormat='{}{0} loaded'}"
                                  Foreground="{DynamicResource SemiColorText2}" FontSize="11"/>
                     </StackPanel>
@@ -65,7 +68,7 @@
                     <StackPanel Grid.Column="0" Spacing="6" Margin="0,0,12,0" VerticalAlignment="Center">
                       <Grid ColumnDefinitions="*,auto,auto">
                         <TextBlock Grid.Column="0" Text="{Binding Name}" FontWeight="Bold" FontSize="14"
-                                   TextTrimming="CharacterEllipsis" VerticalAlignment="Center"/>
+                                   TextTrimming="CharacterEllipsis" ToolTip.Tip="{Binding Name}" VerticalAlignment="Center"/>
                         <Button Grid.Column="1" Content="Preload" Classes="Primary" Click="OnPreloadClick"
                                 Tag="{Binding}" Padding="8,2" FontSize="11" Margin="8,0,0,0" VerticalAlignment="Center"/>
                         <Button Grid.Column="2" Content="Uninstall" Click="OnUninstallClick"
@@ -124,6 +127,10 @@
               </DataTemplate>
             </ItemsControl.ItemTemplate>
           </ItemsControl>
+          <TextBlock Text="No models discovered across the fleet yet."
+                     FontSize="11" FontStyle="Italic" Foreground="{DynamicResource SemiColorText3}"
+                     Margin="11,0,0,0"
+                     IsVisible="{Binding Models.Count, Converter={x:Static converters:IntIsZeroConverter.Instance}}"/>
         </StackPanel>
       </Border>
 
@@ -144,7 +151,8 @@
             <ItemsControl.ItemTemplate>
               <DataTemplate>
                 <Grid ColumnDefinitions="240,140,120,90,90,80,100" Margin="0,2">
-                  <TextBlock Grid.Column="0" Text="{Binding Name}" FontWeight="SemiBold" TextTrimming="CharacterEllipsis" VerticalAlignment="Center"/>
+                  <TextBlock Grid.Column="0" Text="{Binding Name}" FontWeight="SemiBold"
+                             TextTrimming="CharacterEllipsis" ToolTip.Tip="{Binding Name}" VerticalAlignment="Center"/>
                   <StackPanel Grid.Column="1" Orientation="Horizontal" Spacing="4" VerticalAlignment="Center">
                     <TextBlock Text="{Binding Target, Converter={x:Static local:TargetEmojiConverter.Instance}}"
                                FontFamily="Segoe UI Emoji, Apple Color Emoji" VerticalAlignment="Center"/>
@@ -155,12 +163,18 @@
                   <TextBlock Grid.Column="2" Text="{Binding SizeVramBytes, Converter={x:Static local:ByteSizeConverter.Instance}}" VerticalAlignment="Center" TextAlignment="Right"/>
                   <TextBlock Grid.Column="3" Text="{Binding Quantization}" Foreground="{DynamicResource SemiColorText2}" VerticalAlignment="Center"/>
                   <TextBlock Grid.Column="4" Text="{Binding ContextLength, Converter={x:Static local:ContextSizeConverter.Instance}}" VerticalAlignment="Center" TextAlignment="Right"/>
-                  <TextBlock Grid.Column="5" Text="{Binding Liveness}" Foreground="{DynamicResource SemiColorText2}" VerticalAlignment="Center"/>
-                  <TextBlock Grid.Column="6" Text="{Binding Stale, StringFormat='stale: {0}'}" Foreground="{DynamicResource SemiColorText2}" VerticalAlignment="Center"/>
+                  <TextBlock Grid.Column="5" Text="{Binding Liveness}"
+                             Foreground="{Binding Liveness, Converter={x:Static converters:LivenessToBrushConverter.Instance}}"
+                             VerticalAlignment="Center"/>
+                  <TextBlock Grid.Column="6" Text="{Binding Stale, Converter={x:Static converters:StaleToStatusTextConverter.Instance}}"
+                             Foreground="{DynamicResource SemiColorText2}" VerticalAlignment="Center"/>
                 </Grid>
               </DataTemplate>
             </ItemsControl.ItemTemplate>
           </ItemsControl>
+          <TextBlock Text="No models currently loaded in VRAM."
+                     FontSize="11" FontStyle="Italic" Foreground="{DynamicResource SemiColorText3}"
+                     IsVisible="{Binding LoadedProcesses.Count, Converter={x:Static converters:IntIsZeroConverter.Instance}}"/>
         </StackPanel>
       </Border>
     </StackPanel>

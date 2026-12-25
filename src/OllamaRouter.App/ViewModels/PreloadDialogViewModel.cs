@@ -94,7 +94,17 @@ public sealed partial class PreloadDialogViewModel : ObservableObject
 
     /// <summary>The applied keep-alive in seconds (leaf for the compiled XAML bindings).</summary>
     [ObservableProperty]
+    [NotifyPropertyChangedFor(nameof(AppliedKeepAliveText))]
     private int? _preloadAppliedKeepAliveSeconds;
+
+    /// <summary>Formatted applied keep-alive display (<c>"Indefinite"</c> for <c>-1</c>,
+    /// <c>"{n}s"</c> otherwise, <c>null</c> when unset).</summary>
+    public string? AppliedKeepAliveText => PreloadAppliedKeepAliveSeconds switch
+    {
+        -1 => "Indefinite",
+        { } seconds => $"{seconds}s",
+        null => null,
+    };
 
     /// <summary>The exact applied <c>num_ctx</c> (leaf for the compiled XAML bindings).</summary>
     [ObservableProperty]

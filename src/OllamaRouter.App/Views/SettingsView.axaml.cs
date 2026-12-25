@@ -1,4 +1,5 @@
 using Avalonia.Controls;
+using Avalonia.Input.Platform;
 using Avalonia.Interactivity;
 using OllamaRouter.App.Logging;
 using OllamaRouter.App.ViewModels;
@@ -44,11 +45,7 @@ public partial class SettingsView : UserControl
                     viewModel.DeleteKeyCommand.Execute(key.Name);
                 }
             },
-            surfaceError: message =>
-            {
-                viewModel.LastError = message;
-                viewModel.IsErrorVisible = true;
-            });
+            surfaceError: viewModel.ReportError);
     }
 
     private void OnRotateDefaultKeyClick(object? sender, RoutedEventArgs e)
@@ -73,11 +70,7 @@ public partial class SettingsView : UserControl
                     viewModel.RotateDefaultKeyCommand.Execute(null);
                 }
             },
-            surfaceError: message =>
-            {
-                viewModel.LastError = message;
-                viewModel.IsErrorVisible = true;
-            });
+            surfaceError: viewModel.ReportError);
     }
 
     private void OnRunSetupWizardClick(object? sender, RoutedEventArgs e)
@@ -98,10 +91,34 @@ public partial class SettingsView : UserControl
                     viewModel.RefreshCommand.Execute(null);
                 }
             },
-            surfaceError: message =>
-            {
-                viewModel.LastError = message;
-                viewModel.IsErrorVisible = true;
-            });
+            surfaceError: viewModel.ReportError);
+    }
+
+    private void OnCopyCreatedKeyClick(object? sender, RoutedEventArgs e)
+    {
+        if (DataContext is SettingsViewModel viewModel)
+        {
+            CopyToClipboard(viewModel, viewModel.CreatedKey);
+        }
+    }
+
+    private void OnCopyRotatedKeyClick(object? sender, RoutedEventArgs e)
+    {
+        if (DataContext is SettingsViewModel viewModel)
+        {
+            CopyToClipboard(viewModel, viewModel.RotatedKey);
+        }
+    }
+
+    private void CopyToClipboard(SettingsViewModel viewModel, string? text)
+    {
+        if (string.IsNullOrEmpty(text) || TopLevel.GetTopLevel(this)?.Clipboard is not { } clipboard)
+        {
+            return;
+        }
+
+        SafeRun.Run(
+            () => clipboard.SetTextAsync(text),
+            surfaceError: viewModel.ReportError);
     }
 }

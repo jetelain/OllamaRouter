@@ -24,8 +24,8 @@
     </Border>
 
     <StackPanel DockPanel.Dock="Bottom" Orientation="Horizontal" HorizontalAlignment="Right" Spacing="8" Margin="0,8,0,0">
-      <Button Content="Cancel" Click="OnCancelClick" MinWidth="90"/>
-      <Button Content="Save" Classes="Primary" Click="OnSaveClick" MinWidth="90"/>
+      <Button Content="Cancel" IsCancel="True" Click="OnCancelClick" MinWidth="90"/>
+      <Button Content="Save" Classes="Primary" IsDefault="True" Click="OnSaveClick" MinWidth="90"/>
     </StackPanel>
 
     <ScrollViewer>
@@ -57,15 +57,18 @@
                      PlaceholderText="1"/>
 
             <TextBlock Grid.Row="4" Grid.Column="0" Text="API Key:" VerticalAlignment="Center"
-                       ToolTip.Tip="Upstream (masked) key — the key material is never displayed. Untouched = no change, emptied = clear, new value = replace."/>
+                       ToolTip.Tip="Upstream (masked) key — the key material is never displayed. Leave blank to keep, enter a new value to replace, or check Clear stored API key to remove."/>
             <StackPanel Grid.Row="4" Grid.Column="1" Orientation="Vertical" Spacing="4">
               <TextBox Text="{Binding ApiKey, UpdateSourceTrigger=PropertyChanged}"
                        PasswordChar="•"
-                       PlaceholderText="leave blank = no change, empty = clear"/>
+                       IsEnabled="{Binding !ClearApiKey}"
+                       PlaceholderText="Leave blank to keep existing key"/>
               <TextBlock Text="{Binding ApiKeyStatusText}"
                          FontSize="12"
                          Foreground="{DynamicResource SemiColorText2}"
                          TextWrapping="Wrap"/>
+              <CheckBox Content="Clear stored API key"
+                        IsChecked="{Binding ClearApiKey}"/>
             </StackPanel>
           </Grid>
         </Border>

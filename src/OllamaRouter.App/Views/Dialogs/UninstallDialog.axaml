@@ -37,6 +37,7 @@
                     <TextBlock Text="deleted" Foreground="{DynamicResource SemiColorSuccess}" VerticalAlignment="Center"
                                IsVisible="{Binding Succeeded, Converter={x:Static local:SuccessVisibilityConverter.SuccessInstance}}" />
                     <TextBlock Text="{Binding ResultText}" Foreground="{DynamicResource NightCodeAccentCrimsonLightText}" TextTrimming="CharacterEllipsis"
+                               ToolTip.Tip="{Binding ResultText}"
                                VerticalAlignment="Center"
                                IsVisible="{Binding Succeeded, Converter={x:Static local:SuccessVisibilityConverter.FailureInstance}}" />
                   </StackPanel>
@@ -57,10 +58,11 @@
                    TextWrapping="Wrap"
                    Foreground="{DynamicResource NightCodeAccentCrimsonLightText}" />
       </Border>
+      <ProgressBar Height="2" IsIndeterminate="True" IsVisible="{Binding IsBusy}" />
       <StackPanel Orientation="Horizontal" Spacing="8" HorizontalAlignment="Right">
-        <Button Content="Uninstall" Classes="Danger" Click="OnUninstallClick" MinWidth="90" />
-        <Button Content="Cancel" Click="OnCancelClick" MinWidth="90" />
-        <Button Content="Close" IsVisible="{Binding HasResults}" Click="OnCancelClick" MinWidth="90" />
+        <Button Content="Uninstall" Classes="Danger" Click="OnUninstallClick" IsEnabled="{Binding !IsBusy}" MinWidth="90" />
+        <Button Content="Cancel" Click="OnCancelClick" IsVisible="{Binding !HasResults}" IsCancel="True" MinWidth="90" />
+        <Button Content="Close" IsVisible="{Binding HasResults}" IsCancel="True" Click="OnCancelClick" MinWidth="90" />
       </StackPanel>
     </StackPanel>
   </DockPanel>

@@ -196,17 +196,19 @@ public sealed class AgentSessionsViewLayoutTests
         // so its DataContext must be an AgentSessionsViewModel).
         var row = new AgentSessionRow("agent-1", 1, 100, 10, 50, 0.0, FixedLastSeenAt, null, null, null, null, null, null);
 
+        var expectedLocal = FixedLastSeenAt.ToLocalTime().ToString("MM-dd HH:mm", System.Globalization.CultureInfo.InvariantCulture);
+
         var mainLastSeen = tables.MainRow.Children.OfType<TextBlock>()
             .Single(tb => Grid.GetColumn(tb) == 6);
         mainLastSeen.DataContext = row;
-        Assert.Equal("11-19 20:35", mainLastSeen.Text);
+        Assert.Equal(expectedLocal, mainLastSeen.Text);
 
         var detailLastSeen = tables.DetailRow.Children.OfType<TextBlock>()
             .Single(tb => Grid.GetColumn(tb) == 5);
         var viewModel = new AgentSessionsViewModel(() => new FakeRouterApiClient());
         viewModel.SelectedRow = row;
         detailLastSeen.DataContext = viewModel;
-        Assert.Equal("11-19 20:35", detailLastSeen.Text);
+        Assert.Equal(expectedLocal, detailLastSeen.Text);
     }
 
     [Fact]
@@ -406,7 +408,9 @@ public sealed class AgentSessionsViewLayoutTests
         var detailHeader = all.OfType<Grid>().Single(g =>
             g.Children.OfType<TextBlock>().Any(tb => tb.Text == "REQUESTS") &&
             g.Children.OfType<TextBlock>().Any(tb => tb.Text == "SAVINGS"));
-        var targetHeader = HeaderGrid(all, "TARGET");
+        var targetHeader = all.OfType<Grid>().Single(g =>
+            g.Children.OfType<TextBlock>().Any(tb => tb.Text == "TARGET") &&
+            g.Children.OfType<TextBlock>().Any(tb => tb.Text == "ELECTRICITY"));
 
         var listBox = all.OfType<ListBox>().Single(IsItemsBoundTo<ListBox>("Sessions"));
         var targetItemsControl = all.OfType<ItemsControl>().Single(ic => ItemsBindingPath(ic) == "SelectedTargetRows");

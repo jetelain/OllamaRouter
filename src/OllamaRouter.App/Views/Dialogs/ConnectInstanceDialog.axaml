@@ -8,8 +8,8 @@
         WindowStartupLocation="CenterOwner">
   <DockPanel Margin="20">
     <StackPanel DockPanel.Dock="Bottom" Orientation="Horizontal" HorizontalAlignment="Right" Spacing="8" Margin="0,16,0,0">
-      <Button Content="Cancel" Click="OnCancelClick" MinWidth="90" />
-      <Button Content="Connect" Classes="Primary" Click="OnConnectClick" MinWidth="90" />
+      <Button Content="Cancel" IsCancel="True" Click="OnCancelClick" MinWidth="90" />
+      <Button Content="Connect" Classes="Primary" IsDefault="True" Click="OnConnectClick" MinWidth="90" />
     </StackPanel>
     <ScrollViewer VerticalScrollBarVisibility="Auto">
       <StackPanel Spacing="16">

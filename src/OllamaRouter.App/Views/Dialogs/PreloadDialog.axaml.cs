@@ -1,3 +1,4 @@
+using Avalonia.Interactivity;
 using OllamaRouter.App.ViewModels;
 
 namespace OllamaRouter.App.Views.Dialogs;
@@ -24,4 +25,6 @@ public partial class PreloadDialog : Avalonia.Controls.Window
         InitializeComponent();
         DataContext = viewModel ?? throw new ArgumentNullException(nameof(viewModel));
     }
+
+    private void OnCloseClick(object? sender, RoutedEventArgs e) => Close();
 }

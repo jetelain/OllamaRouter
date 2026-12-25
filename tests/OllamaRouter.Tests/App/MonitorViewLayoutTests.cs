@@ -217,12 +217,25 @@ public sealed class MonitorViewLayoutTests
     {
         var tables = LoadTables();
 
-        // Task #145: one TARGET width and one MODEL width across the three Monitor tables.
+        // Task #145: uniform TARGET width across the three Monitor tables.
+        // UX #8: ACTIVE MODEL (Fleet) and MODEL (In-Progress, Recent) are star-sized with tooltips.
         Assert.Equal(120.0, AbsoluteWidth(tables.InProgressHeader, "TARGET"));
         Assert.Equal(120.0, AbsoluteWidth(tables.RecentHeader, "TARGET"));
         Assert.Equal(120.0, AbsoluteWidth(tables.StatsHeader, "TARGET"));
-        Assert.Equal(150.0, AbsoluteWidth(tables.InProgressHeader, "MODEL"));
-        Assert.Equal(150.0, AbsoluteWidth(tables.RecentHeader, "MODEL"));
+
+        var activeModelCol = HeaderColumn(tables.FleetHeader, "ACTIVE MODEL");
+        var inProgressModelCol = HeaderColumn(tables.InProgressHeader, "MODEL");
+        var recentModelCol = HeaderColumn(tables.RecentHeader, "MODEL");
+        Assert.True(tables.FleetHeader.ColumnDefinitions[activeModelCol].Width.IsStar, "Fleet ACTIVE MODEL should be star-sized");
+        Assert.True(tables.InProgressHeader.ColumnDefinitions[inProgressModelCol].Width.IsStar, "In-Progress MODEL should be star-sized");
+        Assert.True(tables.RecentHeader.ColumnDefinitions[recentModelCol].Width.IsStar, "Recent MODEL should be star-sized");
+
+        var activeModelCell = tables.FleetRow.Children.OfType<TextBlock>().Single(tb => Grid.GetColumn(tb) == activeModelCol);
+        var inProgressModelCell = tables.InProgressRow.Children.OfType<TextBlock>().Single(tb => Grid.GetColumn(tb) == inProgressModelCol);
+        var recentModelCell = tables.RecentRow.Children.OfType<TextBlock>().Single(tb => Grid.GetColumn(tb) == recentModelCol);
+        Assert.Equal("ActiveModel", BindingPath(activeModelCell, ToolTip.TipProperty));
+        Assert.Equal("Model", BindingPath(inProgressModelCell, ToolTip.TipProperty));
+        Assert.Equal("Model", BindingPath(recentModelCell, ToolTip.TipProperty));
     }
 
     [Fact]

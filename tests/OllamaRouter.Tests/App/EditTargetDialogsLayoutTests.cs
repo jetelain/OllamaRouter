@@ -315,7 +315,10 @@ public sealed class EditTargetDialogsLayoutTests :
                 var grid = GetProviderFormGrid(dialog);
 
                 Assert.Empty(AllControls(dialog).OfType<ComboBox>()); // D3
-                Assert.Empty(AllControls(dialog).OfType<CheckBox>()); // D4: no TestConnectionFirst
+                // D4: no TestConnectionFirst checkbox; only the explicit "Clear stored API key" checkbox exists.
+                var clearKeyCheckBox = Assert.Single(AllControls(dialog).OfType<CheckBox>());
+                Assert.Equal("Clear stored API key", clearKeyCheckBox.Content as string);
+                Assert.Equal("ClearApiKey", BindingPath(clearKeyCheckBox, CheckBox.IsCheckedProperty));
 
                 var labels = grid.Children.OfType<TextBlock>().Select(t => t.Text).ToArray();
                 Assert.DoesNotContain(labels,

@@ -1,6 +1,7 @@
 <UserControl xmlns="https://github.com/avaloniaui"
              xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
              xmlns:vm="using:OllamaRouter.App.ViewModels"
+             xmlns:converters="using:OllamaRouter.App.Converters"
              x:Class="OllamaRouter.App.Views.SettingsView"
              x:DataType="vm:SettingsViewModel">
   <ScrollViewer VerticalScrollBarVisibility="Auto">
@@ -16,9 +17,18 @@
                    TextWrapping="Wrap"
                    Foreground="{DynamicResource NightCodeAccentCrimsonLightText}"/>
       </Border>
+      <Border Padding="10,8" CornerRadius="8"
+              Background="{DynamicResource SemiColorSuccessLight}"
+              BorderBrush="{DynamicResource SemiColorSuccess}"
+              BorderThickness="1"
+              IsVisible="{Binding IsSuccessVisible}">
+        <TextBlock Text="{Binding SaveSuccessMessage}"
+                   TextWrapping="Wrap"
+                   Foreground="{DynamicResource SemiColorSuccess}"/>
+      </Border>
       <StackPanel Orientation="Horizontal" Spacing="8">
         <Button Content="Load" Command="{Binding RefreshCommand}"/>
-        <Button Content="Save Configuration" Classes="Primary" Command="{Binding SaveCommand}"/>
+        <Button Content="Save Configuration" Classes="Primary" Command="{Binding SaveCommand}" IsEnabled="{Binding IsLoaded}"/>
         <Button Content="Run Setup Wizard…" Click="OnRunSetupWizardClick"/>
       </StackPanel>
 
@@ -26,12 +36,12 @@
       <Border Padding="12" Theme="{DynamicResource CardBorder}">
         <StackPanel Spacing="6">
           <TextBlock Text="Dynamic Context" FontWeight="Bold" FontSize="14"/>
-          <Grid ColumnDefinitions="240,180" RowDefinitions="Auto,Auto,Auto,Auto" RowSpacing="8" ColumnSpacing="8">
+          <Grid ColumnDefinitions="280,180" RowDefinitions="Auto,Auto,Auto,Auto" RowSpacing="8" ColumnSpacing="8">
             <CheckBox Grid.Row="0" Grid.Column="0" IsChecked="{Binding DynamicContext.Enabled}" Content="Enabled"/>
             <CheckBox Grid.Row="1" Grid.Column="0" IsChecked="{Binding DynamicContext.DenseClampEnabled}" Content="Dense clamp enabled"/>
-            <TextBlock Grid.Row="2" Grid.Column="0" Text="Auto-shrink cooldown (turns):" VerticalAlignment="Center"/>
+            <TextBlock Grid.Row="2" Grid.Column="0" Text="Auto-shrink cooldown (turns):" TextWrapping="Wrap" VerticalAlignment="Center"/>
             <TextBox Grid.Row="2" Grid.Column="1" Text="{Binding DynamicContext.AutoShrinkCooldownTurns}"/>
-            <TextBlock Grid.Row="3" Grid.Column="0" Text="Auto-shrink idle timeout (s):" VerticalAlignment="Center"/>
+            <TextBlock Grid.Row="3" Grid.Column="0" Text="Auto-shrink idle timeout (s):" TextWrapping="Wrap" VerticalAlignment="Center"/>
             <TextBox Grid.Row="3" Grid.Column="1" Text="{Binding DynamicContext.AutoShrinkIdleTimeoutSeconds}"/>
           </Grid>
         </StackPanel>
@@ -41,10 +51,10 @@
       <Border Padding="12" Theme="{DynamicResource CardBorder}">
         <StackPanel Spacing="6">
           <TextBlock Text="Resilience" FontWeight="Bold" FontSize="14"/>
-          <Grid ColumnDefinitions="240,180" RowDefinitions="Auto,Auto" RowSpacing="8" ColumnSpacing="8">
-            <TextBlock Grid.Row="0" Grid.Column="0" Text="Max consecutive failures (0 = disabled):" VerticalAlignment="Center"/>
+          <Grid ColumnDefinitions="280,180" RowDefinitions="Auto,Auto" RowSpacing="8" ColumnSpacing="8">
+            <TextBlock Grid.Row="0" Grid.Column="0" Text="Max consecutive failures (0 = disabled):" TextWrapping="Wrap" VerticalAlignment="Center"/>
             <TextBox Grid.Row="0" Grid.Column="1" Text="{Binding Resilience.MaxConsecutiveFailures}"/>
-            <TextBlock Grid.Row="1" Grid.Column="0" Text="Failures token tolerance (0 = exact match):" VerticalAlignment="Center"/>
+            <TextBlock Grid.Row="1" Grid.Column="0" Text="Failures token tolerance (0 = exact match):" TextWrapping="Wrap" VerticalAlignment="Center"/>
             <TextBox Grid.Row="1" Grid.Column="1" Text="{Binding Resilience.ConsecutiveFailuresTokenTolerance}"/>
           </Grid>
         </StackPanel>
@@ -54,20 +64,20 @@
       <Border Padding="12" Theme="{DynamicResource CardBorder}">
         <StackPanel Spacing="6">
           <TextBlock Text="Pricing" FontWeight="Bold" FontSize="14"/>
-          <Grid ColumnDefinitions="240,180" RowDefinitions="Auto,Auto,Auto,Auto,Auto,Auto,Auto" RowSpacing="8" ColumnSpacing="8">
-            <TextBlock Grid.Row="0" Grid.Column="0" Text="Prompt price / 1M (blank = unset):" VerticalAlignment="Center"/>
+          <Grid ColumnDefinitions="280,180" RowDefinitions="Auto,Auto,Auto,Auto,Auto,Auto,Auto" RowSpacing="8" ColumnSpacing="8">
+            <TextBlock Grid.Row="0" Grid.Column="0" Text="Prompt price / 1M (blank = unset):" TextWrapping="Wrap" VerticalAlignment="Center"/>
             <TextBox Grid.Row="0" Grid.Column="1" Text="{Binding Pricing.PromptPricePerMillion}"/>
-            <TextBlock Grid.Row="1" Grid.Column="0" Text="Completion price / 1M (blank = unset):" VerticalAlignment="Center"/>
+            <TextBlock Grid.Row="1" Grid.Column="0" Text="Completion price / 1M (blank = unset):" TextWrapping="Wrap" VerticalAlignment="Center"/>
             <TextBox Grid.Row="1" Grid.Column="1" Text="{Binding Pricing.CompletionPricePerMillion}"/>
-            <TextBlock Grid.Row="2" Grid.Column="0" Text="Flat price / 1M (blank = unset):" VerticalAlignment="Center"/>
+            <TextBlock Grid.Row="2" Grid.Column="0" Text="Flat price / 1M (blank = unset):" TextWrapping="Wrap" VerticalAlignment="Center"/>
             <TextBox Grid.Row="2" Grid.Column="1" Text="{Binding Pricing.PricePerMillion}"/>
-            <TextBlock Grid.Row="3" Grid.Column="0" Text="Cached prompt price / 1M (blank = unset):" VerticalAlignment="Center"/>
+            <TextBlock Grid.Row="3" Grid.Column="0" Text="Cached prompt price / 1M (blank = unset):" TextWrapping="Wrap" VerticalAlignment="Center"/>
             <TextBox Grid.Row="3" Grid.Column="1" Text="{Binding Pricing.CachedPromptPricePerMillion}"/>
-            <TextBlock Grid.Row="4" Grid.Column="0" Text="Currency:" VerticalAlignment="Center"/>
+            <TextBlock Grid.Row="4" Grid.Column="0" Text="Currency:" TextWrapping="Wrap" VerticalAlignment="Center"/>
             <TextBox Grid.Row="4" Grid.Column="1" Text="{Binding Pricing.Currency}"/>
-            <TextBlock Grid.Row="5" Grid.Column="0" Text="Electricity price / kWh (blank = 0.20):" VerticalAlignment="Center"/>
+            <TextBlock Grid.Row="5" Grid.Column="0" Text="Electricity price / kWh (blank = 0.20):" TextWrapping="Wrap" VerticalAlignment="Center"/>
             <TextBox Grid.Row="5" Grid.Column="1" Text="{Binding Pricing.ElectricityPricePerKwh}"/>
-            <TextBlock Grid.Row="6" Grid.Column="0" Text="Default node power (W, blank = 150):" VerticalAlignment="Center"/>
+            <TextBlock Grid.Row="6" Grid.Column="0" Text="Default node power (W, blank = 150):" TextWrapping="Wrap" VerticalAlignment="Center"/>
             <TextBox Grid.Row="6" Grid.Column="1" Text="{Binding Pricing.DefaultNodePowerWatts}"/>
           </Grid>
         </StackPanel>
@@ -77,11 +87,11 @@
       <Border Padding="12" Theme="{DynamicResource CardBorder}">
         <StackPanel Spacing="6">
           <TextBlock Text="Cloud Overflow" FontWeight="Bold" FontSize="14"/>
-          <Grid ColumnDefinitions="240,*" RowDefinitions="Auto,Auto,Auto,Auto" RowSpacing="8" ColumnSpacing="8">
+          <Grid ColumnDefinitions="280,*" RowDefinitions="Auto,Auto,Auto,Auto" RowSpacing="8" ColumnSpacing="8">
             <CheckBox Grid.Row="0" Grid.Column="0" IsChecked="{Binding Cloud.Enabled}" Content="Enabled"/>
-            <TextBlock Grid.Row="1" Grid.Column="0" Text="Default model:" VerticalAlignment="Center"/>
+            <TextBlock Grid.Row="1" Grid.Column="0" Text="Default model:" TextWrapping="Wrap" VerticalAlignment="Center"/>
             <TextBox Grid.Row="1" Grid.Column="1" Text="{Binding Cloud.DefaultModel}"/>
-            <TextBlock Grid.Row="2" Grid.Column="0" Text="Preferred relay target:" VerticalAlignment="Center"/>
+            <TextBlock Grid.Row="2" Grid.Column="0" Text="Preferred relay target:" TextWrapping="Wrap" VerticalAlignment="Center"/>
             <TextBox Grid.Row="2" Grid.Column="1" Text="{Binding Cloud.PreferredRelayTarget}"/>
             <TextBlock Grid.Row="3" Grid.Column="0" Grid.ColumnSpan="2"
                        Text="{Binding Cloud.OverflowConfigured, StringFormat='Relay sign-in configured: {0}'}" Foreground="{DynamicResource SemiColorText2}"/>
@@ -111,15 +121,20 @@
                         BorderBrush="{DynamicResource SemiColorBorder}"
                         BorderThickness="1" CornerRadius="6" Padding="10,6" Margin="0,2">
                   <Grid ColumnDefinitions="220,220,*,auto" ColumnSpacing="8">
-                    <TextBlock Grid.Column="0" Text="{Binding Name}"/>
-                    <TextBlock Grid.Column="1" Text="{Binding CreatedAt}" Foreground="{DynamicResource SemiColorText2}"/>
-                    <TextBlock Grid.Column="2" Text="{Binding ExpiresAt, StringFormat='expires {0}', TargetNullValue='no expiry'}" Foreground="{DynamicResource SemiColorText2}"/>
-                    <Button Grid.Column="3" Content="Delete" Classes="Danger" Click="OnDeleteKeyClick" Tag="{Binding}"/>
+                    <TextBlock Grid.Column="0" Text="{Binding Name}" VerticalAlignment="Center"/>
+                    <TextBlock Grid.Column="1" Text="{Binding CreatedAt, Converter={x:Static converters:LocalDateTimeConverter.Instance}}"
+                               Foreground="{DynamicResource SemiColorText2}" VerticalAlignment="Center"/>
+                    <TextBlock Grid.Column="2" Text="{Binding ExpiresAt, Converter={x:Static converters:LocalDateTimeConverter.Instance}, StringFormat='expires {0}', TargetNullValue='no expiry'}"
+                               Foreground="{DynamicResource SemiColorText2}" VerticalAlignment="Center"/>
+                    <Button Grid.Column="3" Content="Delete" Classes="Danger" Click="OnDeleteKeyClick" Tag="{Binding}" VerticalAlignment="Center"/>
                   </Grid>
                 </Border>
               </DataTemplate>
             </ItemsControl.ItemTemplate>
           </ItemsControl>
+          <TextBlock Text="No API keys configured."
+                     FontSize="11" FontStyle="Italic" Foreground="{DynamicResource SemiColorText3}"
+                     IsVisible="{Binding ApiKeys.Count, Converter={x:Static converters:IntIsZeroConverter.Instance}}"/>
           <StackPanel Orientation="Horizontal" Spacing="8">
             <TextBox Text="{Binding CreateKeyName}" PlaceholderText="key name" Width="200"/>
             <TextBox Text="{Binding CreateKeyHours}" PlaceholderText="valid for (h, blank = none)" Width="180"/>
@@ -131,9 +146,13 @@
           <Border Background="{DynamicResource SemiColorWarningLight}" BorderBrush="{DynamicResource SemiColorWarning}"
                   BorderThickness="1" Padding="8" CornerRadius="6" IsVisible="{Binding IsCreatedKeyPanelVisible}">
             <StackPanel Spacing="4">
-            <TextBlock Text="{Binding CreatedKeyName, StringFormat='NEW key {0} — shown EXACTLY ONCE (only its hash is persisted):'}"
-                       FontWeight="Bold" Foreground="{DynamicResource NightCodeAccentAmber}"/>
-            <TextBox Text="{Binding CreatedKey, Mode=OneWay}" IsReadOnly="True" FontFamily="monospace"/>
+              <TextBlock Text="{Binding CreatedKeyName, StringFormat='NEW key {0} — shown EXACTLY ONCE (only its hash is persisted):'}"
+                         FontWeight="Bold" Foreground="{DynamicResource NightCodeAccentAmber}"/>
+              <Grid ColumnDefinitions="*,auto,auto" ColumnSpacing="6">
+                <TextBox Grid.Column="0" Text="{Binding CreatedKey, Mode=OneWay}" IsReadOnly="True" FontFamily="monospace"/>
+                <Button Grid.Column="1" Content="Copy" Click="OnCopyCreatedKeyClick"/>
+                <Button Grid.Column="2" Content="Dismiss" Command="{Binding DismissCreatedKeyCommand}"/>
+              </Grid>
             </StackPanel>
           </Border>
 
@@ -141,9 +160,13 @@
           <Border Background="{DynamicResource SemiColorWarningLight}" BorderBrush="{DynamicResource SemiColorWarning}"
                   BorderThickness="1" Padding="8" CornerRadius="6" IsVisible="{Binding IsRotatedKeyPanelVisible}">
             <StackPanel Spacing="4">
-            <TextBlock Text="NEW default key — shown EXACTLY ONCE; the PREVIOUS key stopped working IMMEDIATELY (no grace period). "
-                       FontSize="13" Foreground="{DynamicResource NightCodeAccentAmber}" TextWrapping="Wrap"/>
-            <TextBox Text="{Binding RotatedKey, Mode=OneWay}" IsReadOnly="True" FontFamily="monospace"/>
+              <TextBlock Text="NEW default key — shown EXACTLY ONCE; the PREVIOUS key stopped working IMMEDIATELY (no grace period). "
+                         FontSize="13" Foreground="{DynamicResource NightCodeAccentAmber}" TextWrapping="Wrap"/>
+              <Grid ColumnDefinitions="*,auto,auto" ColumnSpacing="6">
+                <TextBox Grid.Column="0" Text="{Binding RotatedKey, Mode=OneWay}" IsReadOnly="True" FontFamily="monospace"/>
+                <Button Grid.Column="1" Content="Copy" Click="OnCopyRotatedKeyClick"/>
+                <Button Grid.Column="2" Content="Dismiss" Command="{Binding DismissRotatedKeyCommand}"/>
+              </Grid>
             </StackPanel>
           </Border>
         </StackPanel>

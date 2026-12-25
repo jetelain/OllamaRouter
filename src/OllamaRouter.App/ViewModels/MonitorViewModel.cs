@@ -3,6 +3,7 @@ using System.Windows.Input;
 using CommunityToolkit.Mvvm.ComponentModel;
 using CommunityToolkit.Mvvm.Input;
 using OllamaRouter.Client;
+using OllamaRouter.Endpoints;
 using OllamaRouter.Endpoints.RouterApi.Vram;
 
 namespace OllamaRouter.App.ViewModels;
@@ -90,6 +91,15 @@ public sealed partial class MonitorSavingsCard
 public sealed partial class MonitorFleetRow : ObservableObject
 {
     private bool _enabled;
+    private string _liveness;
+    private int _inFlightRequests;
+    private string? _activeModel;
+    private IReadOnlyList<string> _residentModels;
+    private string _location;
+    private string? _url;
+    private string? _hardwareProfile;
+    private string? _contextAllocation;
+    private int? _keepAliveSeconds;
 
     public MonitorFleetRow(
         string name,
@@ -106,15 +116,15 @@ public sealed partial class MonitorFleetRow : ObservableObject
     {
         Name = name;
         _enabled = enabled;
-        Liveness = liveness;
-        InFlightRequests = inFlightRequests;
-        ActiveModel = activeModel;
-        ResidentModels = residentModels;
-        Location = location;
-        Url = url;
-        HardwareProfile = hardwareProfile;
-        ContextAllocation = contextAllocation;
-        KeepAliveSeconds = keepAliveSeconds;
+        _liveness = liveness;
+        _inFlightRequests = inFlightRequests;
+        _activeModel = activeModel;
+        _residentModels = residentModels;
+        _location = location;
+        _url = url;
+        _hardwareProfile = hardwareProfile;
+        _contextAllocation = contextAllocation;
+        _keepAliveSeconds = keepAliveSeconds;
     }
 
     /// <summary>The view-model toggle command (wired by the owner; keeps the row self-
@@ -132,31 +142,73 @@ public sealed partial class MonitorFleetRow : ObservableObject
     }
 
     /// <summary>The liveness state ("Online" / "Offline" / "Probing").</summary>
-    public string Liveness { get; }
+    public string Liveness
+    {
+        get => _liveness;
+        set => SetProperty(ref _liveness, value);
+    }
 
     /// <summary>The number of in-flight requests on the target.</summary>
-    public int InFlightRequests { get; }
+    public int InFlightRequests
+    {
+        get => _inFlightRequests;
+        set => SetProperty(ref _inFlightRequests, value);
+    }
 
     /// <summary>The first resident (active) model, if any.</summary>
-    public string? ActiveModel { get; }
+    public string? ActiveModel
+    {
+        get => _activeModel;
+        set => SetProperty(ref _activeModel, value);
+    }
 
     /// <summary>The full resident model list (always an array; empty when idle).</summary>
-    public IReadOnlyList<string> ResidentModels { get; }
+    public IReadOnlyList<string> ResidentModels
+    {
+        get => _residentModels;
+        set => SetProperty(ref _residentModels, value);
+    }
 
     /// <summary>The lowercase location classification ("local" / "remote" / "cloud").</summary>
-    public string Location { get; }
+    public string Location
+    {
+        get => _location;
+        set => SetProperty(ref _location, value);
+    }
 
     /// <summary>The target base URL (null for Cloud).</summary>
-    public string? Url { get; }
+    public string? Url
+    {
+        get => _url;
+        set => SetProperty(ref _url, value);
+    }
 
     /// <summary>The hardware profile summary (e.g. "16 GB").</summary>
-    public string? HardwareProfile { get; }
+    public string? HardwareProfile
+    {
+        get => _hardwareProfile;
+        set => SetProperty(ref _hardwareProfile, value);
+    }
 
     /// <summary>Context length allocation string (e.g. "262k").</summary>
-    public string? ContextAllocation { get; }
+    public string? ContextAllocation
+    {
+        get => _contextAllocation;
+        set => SetProperty(ref _contextAllocation, value);
+    }
 
     /// <summary>Effective keep-alive in seconds (-1 for indefinite).</summary>
-    public int? KeepAliveSeconds { get; }
+    public int? KeepAliveSeconds
+    {
+        get => _keepAliveSeconds;
+        set
+        {
+            if (SetProperty(ref _keepAliveSeconds, value))
+            {
+                OnPropertyChanged(nameof(KeepAliveDisplay));
+            }
+        }
+    }
 
     /// <summary>Formatted keep-alive display (e.g. "15m", "∞", "-").</summary>
     public string KeepAliveDisplay => KeepAliveSeconds switch
@@ -166,6 +218,22 @@ public sealed partial class MonitorFleetRow : ObservableObject
         >= 60 => $"{KeepAliveSeconds.Value / 60}m",
         _ => $"{KeepAliveSeconds.Value}s"
     };
+
+    /// <summary>Updates all mutable properties in-place from a polled fleet item so the
+    /// row instance (and its CheckBox focus/visual state) is preserved across polls.</summary>
+    internal void UpdateFrom(MonitorFleetTargetItem item)
+    {
+        Enabled = item.Enabled;
+        Liveness = item.Liveness;
+        InFlightRequests = item.InFlightRequests;
+        ActiveModel = item.ActiveModel;
+        ResidentModels = item.ResidentModels ?? (IReadOnlyList<string>)Array.Empty<string>();
+        Location = item.Location;
+        Url = item.Url;
+        HardwareProfile = item.HardwareProfile;
+        ContextAllocation = item.ContextAllocation;
+        KeepAliveSeconds = item.KeepAliveSeconds;
+    }
 }
 
 public sealed class MonitorCombinedStatRow
@@ -501,15 +569,59 @@ public sealed partial class MonitorViewModel : RouterTabViewModel
             SavingsCloudOverflow = state.Cost?.CloudOverflowCost;
             SavingsElectricity = state.Cost?.ElectricityCost;
 
-            FleetRows.Clear();
+            // Update FleetRows in-place (matching by target name case-insensitively) so
+            // checkbox toggles and focus aren't clobbered by a full Clear() every 3 s.
+            var existingByName = new Dictionary<string, MonitorFleetRow>(StringComparer.OrdinalIgnoreCase);
+            foreach (var existing in FleetRows)
+            {
+                existingByName[existing.Name] = existing;
+            }
+
+            var incomingNames = new HashSet<string>(
+                state.Fleet.Select(item => item.Name),
+                StringComparer.OrdinalIgnoreCase);
+
+            for (var i = FleetRows.Count - 1; i >= 0; i--)
+            {
+                if (!incomingNames.Contains(FleetRows[i].Name))
+                {
+                    FleetRows.RemoveAt(i);
+                }
+            }
+
+            var seenNames = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            var desiredIndex = 0;
             foreach (var item in state.Fleet)
             {
-                var row = new MonitorFleetRow(
-                    item.Name, item.Enabled, item.Liveness, item.InFlightRequests, item.ActiveModel,
-                    item.ResidentModels ?? (IReadOnlyList<string>)Array.Empty<string>(), item.Location, item.Url,
-                    item.HardwareProfile, item.ContextAllocation, item.KeepAliveSeconds);
-                row.ToggleCommand = ToggleTargetCommand;
-                FleetRows.Add(row);
+                if (!seenNames.Add(item.Name))
+                {
+                    continue;
+                }
+
+                if (existingByName.TryGetValue(item.Name, out var existing))
+                {
+                    existing.UpdateFrom(item);
+                    existing.ToggleCommand = ToggleTargetCommand;
+                    var currentIndex = FleetRows.IndexOf(existing);
+                    if (currentIndex >= 0 && currentIndex != desiredIndex)
+                    {
+                        FleetRows.Move(currentIndex, desiredIndex);
+                    }
+                }
+                else
+                {
+                    var row = new MonitorFleetRow(
+                        item.Name, item.Enabled, item.Liveness, item.InFlightRequests, item.ActiveModel,
+                        item.ResidentModels ?? (IReadOnlyList<string>)Array.Empty<string>(), item.Location, item.Url,
+                        item.HardwareProfile, item.ContextAllocation, item.KeepAliveSeconds)
+                    {
+                        ToggleCommand = ToggleTargetCommand,
+                    };
+                    FleetRows.Insert(desiredIndex, row);
+                    existingByName[item.Name] = row;
+                }
+
+                desiredIndex++;
             }
         });
     }

@@ -31,6 +31,7 @@ public sealed partial class ExternalProviderEditFormViewModel : ObservableObject
     private string _provider = string.Empty;
     private string _apiKey = string.Empty;
     private bool _apiKeyTouched;
+    private bool _clearApiKey;
     private string? _validationErrorMessage;
 
     /// <summary>
@@ -134,6 +135,20 @@ public sealed partial class ExternalProviderEditFormViewModel : ObservableObject
     /// <summary>Whether the user interacted with the API key box (untouched = no change,
     /// emptied = clear).</summary>
     public bool IsApiKeyTouched => _apiKeyTouched;
+
+    /// <summary>When checked, disables the API key input and sends <c>""</c> on save to
+    /// clear the stored upstream API key.</summary>
+    public bool ClearApiKey
+    {
+        get => _clearApiKey;
+        set
+        {
+            if (SetProperty(ref _clearApiKey, value))
+            {
+                ClearError();
+            }
+        }
+    }
 
     /// <summary>Whether the upstream API key is already configured (read from the row in the
     /// constructor; key material is never shown).</summary>
@@ -249,11 +264,16 @@ public sealed partial class ExternalProviderEditFormViewModel : ObservableObject
         return TargetFieldValidator.NormalizeUrl(trimmed);
     }
 
-    /// <summary>The API key wire value: null (no change — keep the stored key) when the box
-    /// is untouched, <c>""</c> (clear) when explicitly emptied, the trimmed value
-    /// (replace) otherwise.</summary>
+    /// <summary>The API key wire value: <c>""</c> (clear) when <see cref="ClearApiKey"/> is
+    /// checked, null (no change — keep the stored key) when the box is untouched, <c>""</c>
+    /// (clear) when explicitly emptied, the trimmed value (replace) otherwise.</summary>
     private string? ApiKeyWireValue()
     {
+        if (_clearApiKey)
+        {
+            return string.Empty; // Explicit clear checkbox.
+        }
+
         if (!_apiKeyTouched)
         {
             return null; // No change.

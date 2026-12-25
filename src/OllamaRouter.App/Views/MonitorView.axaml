@@ -34,7 +34,7 @@
           </Grid>
 
           <!-- Fleet table header -->
-          <Grid ColumnSpacing="8" ColumnDefinitions="140,80,90,148,68,58,80,140" Margin="0,0,0,4">
+          <Grid ColumnSpacing="8" ColumnDefinitions="140,80,90,*,68,58,80,140" Margin="0,0,0,4">
             <TextBlock Grid.Column="0" Text="TARGET" Foreground="{DynamicResource SemiColorText2}" FontSize="11" FontWeight="SemiBold"/>
             <TextBlock Grid.Column="1" Text="HW" Foreground="{DynamicResource SemiColorText2}" FontSize="11" FontWeight="SemiBold"/>
             <TextBlock Grid.Column="2" Text="LIVENESS" Foreground="{DynamicResource SemiColorText2}" FontSize="11" FontWeight="SemiBold"/>
@@ -49,7 +49,7 @@
           <ItemsControl ItemsSource="{Binding FleetRows}">
             <ItemsControl.ItemTemplate>
               <DataTemplate>
-                <Grid ColumnSpacing="8" ColumnDefinitions="140,80,90,148,68,58,80,140" Margin="0,4" VerticalAlignment="Center">
+                <Grid ColumnSpacing="8" ColumnDefinitions="140,80,90,*,68,58,80,140" Margin="0,4" VerticalAlignment="Center">
                   <!-- Target with color emoji and target color text; the URL (column removed, task #145)
                        stays one hover away via the cell tooltip. -->
                   <StackPanel Grid.Column="0" Orientation="Horizontal" Spacing="6" VerticalAlignment="Center" ToolTip.Tip="{Binding Url}">
@@ -64,6 +64,7 @@
                   <TextBlock Grid.Column="2" Text="{Binding Liveness}" VerticalAlignment="Center"
                              Foreground="{Binding Liveness, Converter={x:Static converters:LivenessToBrushConverter.Instance}}"/>
                   <TextBlock Grid.Column="3" Text="{Binding ActiveModel, TargetNullValue='-'}"
+                             ToolTip.Tip="{Binding ActiveModel}"
                              TextTrimming="CharacterEllipsis" VerticalAlignment="Center"/>
                   <TextBlock Grid.Column="4" Text="{Binding KeepAliveDisplay}" VerticalAlignment="Center" TextAlignment="Right"/>
                   <TextBlock Grid.Column="5" Text="{Binding InFlightRequests}" VerticalAlignment="Center" TextAlignment="Right"/>
@@ -77,6 +78,9 @@
               </DataTemplate>
             </ItemsControl.ItemTemplate>
           </ItemsControl>
+          <TextBlock Text="No fleet targets configured."
+                     FontSize="11" FontStyle="Italic" Foreground="{DynamicResource SemiColorText3}"
+                     IsVisible="{Binding FleetRows.Count, Converter={x:Static converters:IntIsZeroConverter.Instance}}"/>
 
           <TextBlock Text="Preload policy: cloud/server = ∞ (forever) · desktop = 15m · unclassifiable = router default"
                      Foreground="{DynamicResource SemiColorText2}" FontSize="11" Margin="0,4,0,0"/>
@@ -249,7 +253,7 @@
       <Border Theme="{DynamicResource CardBorder}" Padding="14">
         <StackPanel Spacing="8">
           <TextBlock Text="In-Progress Requests" FontWeight="Bold" FontSize="16"/>
-          <Grid ColumnSpacing="8" ColumnDefinitions="120,150,72,64,64,*,100" Margin="0,0,0,4">
+          <Grid ColumnSpacing="8" ColumnDefinitions="120,*,72,64,64,*,100" Margin="0,0,0,4">
             <TextBlock Grid.Column="0" Text="TARGET" Foreground="{DynamicResource SemiColorText2}" FontSize="11" FontWeight="SemiBold"/>
             <TextBlock Grid.Column="1" Text="MODEL" Foreground="{DynamicResource SemiColorText2}" FontSize="11" FontWeight="SemiBold"/>
             <TextBlock Grid.Column="2" Text="EST. TOKENS" Foreground="{DynamicResource SemiColorText2}" FontSize="11" FontWeight="SemiBold" TextAlignment="Right"/>
@@ -261,7 +265,7 @@
           <ItemsControl ItemsSource="{Binding ActiveRequests}">
             <ItemsControl.ItemTemplate>
               <DataTemplate>
-                <Grid ColumnSpacing="8" ColumnDefinitions="120,150,72,64,64,*,100" Margin="0,3">
+                <Grid ColumnSpacing="8" ColumnDefinitions="120,*,72,64,64,*,100" Margin="0,3">
                   <StackPanel Grid.Column="0" Orientation="Horizontal" Spacing="6" VerticalAlignment="Center">
                     <TextBlock Text="{Binding Target, Converter={x:Static views:TargetEmojiConverter.Instance}}"
                                FontFamily="Segoe UI Emoji, Apple Color Emoji" VerticalAlignment="Center"/>
@@ -269,7 +273,7 @@
                                Foreground="{Binding Target, Converter={x:Static views:TargetBrushConverter.Instance}}"
                                FontWeight="SemiBold" TextTrimming="CharacterEllipsis" VerticalAlignment="Center"/>
                   </StackPanel>
-                  <TextBlock Grid.Column="1" Text="{Binding Model}" TextTrimming="CharacterEllipsis" VerticalAlignment="Center"/>
+                  <TextBlock Grid.Column="1" Text="{Binding Model}" ToolTip.Tip="{Binding Model}" TextTrimming="CharacterEllipsis" VerticalAlignment="Center"/>
                   <TextBlock Grid.Column="2" Text="{Binding EstimatedPromptTokens, Converter={x:Static views:TokenCountConverter.Instance}, StringFormat='~{0}'}" VerticalAlignment="Center" TextAlignment="Right"/>
                   <TextBlock Grid.Column="3" Text="{Binding ElapsedMs, Converter={x:Static views:DurationMsConverter.Instance}}" VerticalAlignment="Center" TextAlignment="Right"/>
                   <TextBlock Grid.Column="4" Text="{Binding ReasoningEffort, TargetNullValue='-'}" Foreground="{DynamicResource SemiColorText2}" VerticalAlignment="Center"/>
@@ -279,6 +283,9 @@
               </DataTemplate>
             </ItemsControl.ItemTemplate>
           </ItemsControl>
+          <TextBlock Text="No requests currently in progress."
+                     FontSize="11" FontStyle="Italic" Foreground="{DynamicResource SemiColorText3}"
+                     IsVisible="{Binding ActiveRequests.Count, Converter={x:Static converters:IntIsZeroConverter.Instance}}"/>
         </StackPanel>
       </Border>
 
@@ -286,7 +293,7 @@
       <Border Theme="{DynamicResource CardBorder}" Padding="14">
         <StackPanel Spacing="8">
           <TextBlock Text="Recent Requests" FontWeight="Bold" FontSize="16"/>
-          <Grid ColumnSpacing="8" ColumnDefinitions="76,120,150,64,64,64,64,52" Margin="0,0,0,4">
+          <Grid ColumnSpacing="8" ColumnDefinitions="76,120,*,64,64,64,64,52" Margin="0,0,0,4">
             <TextBlock Grid.Column="0" Text="TIMESTAMP" Foreground="{DynamicResource SemiColorText2}" FontSize="11" FontWeight="SemiBold"/>
             <TextBlock Grid.Column="1" Text="TARGET" Foreground="{DynamicResource SemiColorText2}" FontSize="11" FontWeight="SemiBold"/>
             <TextBlock Grid.Column="2" Text="MODEL" Foreground="{DynamicResource SemiColorText2}" FontSize="11" FontWeight="SemiBold"/>
@@ -299,8 +306,8 @@
           <ItemsControl ItemsSource="{Binding RecentRequests}">
             <ItemsControl.ItemTemplate>
                 <DataTemplate x:DataType="vm:MonitorRecentRequestRow">
-                  <Grid ColumnSpacing="8" ColumnDefinitions="76,120,150,64,64,64,64,52" Margin="0,2">
-                    <TextBlock Grid.Column="0" Text="{Binding Timestamp, StringFormat='{}{0:HH:mm:ss}'}" Foreground="{DynamicResource SemiColorText2}" VerticalAlignment="Center"/>
+                  <Grid ColumnSpacing="8" ColumnDefinitions="76,120,*,64,64,64,64,52" Margin="0,2">
+                    <TextBlock Grid.Column="0" Text="{Binding Timestamp, Converter={x:Static converters:LocalDateTimeConverter.Instance}, ConverterParameter='HH:mm:ss'}" Foreground="{DynamicResource SemiColorText2}" VerticalAlignment="Center"/>
                     <StackPanel Grid.Column="1" Orientation="Horizontal" Spacing="6" VerticalAlignment="Center">
                       <TextBlock Text="{Binding Target, Converter={x:Static views:TargetEmojiConverter.Instance}}"
                                  FontFamily="Segoe UI Emoji, Apple Color Emoji" VerticalAlignment="Center"/>
@@ -308,7 +315,7 @@
                                  Foreground="{Binding Target, Converter={x:Static views:TargetBrushConverter.Instance}}"
                                  FontWeight="SemiBold" TextTrimming="CharacterEllipsis" VerticalAlignment="Center"/>
                     </StackPanel>
-                    <TextBlock Grid.Column="2" Text="{Binding Model}" TextTrimming="CharacterEllipsis" VerticalAlignment="Center"/>
+                    <TextBlock Grid.Column="2" Text="{Binding Model}" ToolTip.Tip="{Binding Model}" TextTrimming="CharacterEllipsis" VerticalAlignment="Center"/>
                     <TextBlock Grid.Column="3" Text="{Binding ActualPromptTokens, Converter={x:Static views:TokenCountConverter.Instance}}" VerticalAlignment="Center" TextAlignment="Right"/>
                     <TextBlock Grid.Column="4" Text="{Binding CachedInputTokens, Converter={x:Static views:TokenCountConverter.Instance}}" VerticalAlignment="Center" TextAlignment="Right"/>
                     <TextBlock Grid.Column="5" Text="{Binding ActualResponseTokens, Converter={x:Static views:TokenCountConverter.Instance}}" VerticalAlignment="Center" TextAlignment="Right"/>
@@ -319,6 +326,9 @@
               </DataTemplate>
             </ItemsControl.ItemTemplate>
           </ItemsControl>
+          <TextBlock Text="No recent requests recorded yet."
+                     FontSize="11" FontStyle="Italic" Foreground="{DynamicResource SemiColorText3}"
+                     IsVisible="{Binding RecentRequests.Count, Converter={x:Static converters:IntIsZeroConverter.Instance}}"/>
         </StackPanel>
       </Border>
     </StackPanel>

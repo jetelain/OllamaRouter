@@ -91,7 +91,7 @@
                   <TextBlock Grid.Column="3" Text="{Binding CachedInputTokens, Converter={x:Static views:TokenCountConverter.Instance}}" VerticalAlignment="Center" TextAlignment="Right"/>
                   <TextBlock Grid.Column="4" Text="{Binding OutputTokens, Converter={x:Static views:TokenCountConverter.Instance}}" VerticalAlignment="Center" TextAlignment="Right"/>
                   <TextBlock Grid.Column="5" Text="{Binding ElapsedMs, Converter={x:Static views:DurationMsConverter.Instance}}" VerticalAlignment="Center" TextAlignment="Right"/>
-                  <TextBlock Grid.Column="6" Text="{Binding LastSeenAt, StringFormat='{}{0:MM-dd HH:mm}'}" Foreground="{DynamicResource SemiColorText2}" VerticalAlignment="Center"/>
+                  <TextBlock Grid.Column="6" Text="{Binding LastSeenAt, Converter={x:Static converters:LocalDateTimeConverter.Instance}, ConverterParameter='MM-dd HH:mm'}" Foreground="{DynamicResource SemiColorText2}" VerticalAlignment="Center"/>
                   <TextBlock Grid.Column="7" Text="{Binding FormattedCloudValue}" VerticalAlignment="Center" TextAlignment="Right"/>
                   <TextBlock Grid.Column="8" Text="{Binding FormattedCost}" VerticalAlignment="Center" TextAlignment="Right"/>
                 </Grid>
@@ -154,7 +154,7 @@
                   <TextBlock Grid.Column="1" Text="{Binding Status, Converter={x:Static converters:WalletStatusTextConverter.Instance}}"
                              FontWeight="SemiBold" VerticalAlignment="Center"
                              Foreground="{Binding Status, Converter={x:Static converters:WalletStatusToBrushConverter.Instance}}"/>
-                  <TextBlock Grid.Column="2" Text="{Binding FormattedLimit}" TextTrimming="CharacterEllipsis" VerticalAlignment="Center"/>
+                  <TextBlock Grid.Column="2" Text="{Binding FormattedLimit}" ToolTip.Tip="{Binding FormattedLimit}" TextTrimming="CharacterEllipsis" VerticalAlignment="Center"/>
                   <TextBlock Grid.Column="3" Text="{Binding FormattedRemaining}" VerticalAlignment="Center" TextAlignment="Right"/>
                   <TextBlock Grid.Column="4" Text="{Binding FormattedSpend}" VerticalAlignment="Center" TextAlignment="Right"/>
                   <Button Grid.Column="5" Content="Manage" Tag="{Binding}" Click="OnManageWalletClick"/>
@@ -177,12 +177,18 @@
                        IsVisible="{Binding WalletDetailError, Converter={x:Static dialogs:NotNullToBoolConverter.Instance}}"/>
             <TextBlock Text="{Binding WalletDetailNote}" FontSize="11" FontStyle="Italic" Foreground="{DynamicResource SemiColorText3}"
                        IsVisible="{Binding WalletDetailNote, Converter={x:Static dialogs:NotNullToBoolConverter.Instance}}"/>
+            <Grid ColumnSpacing="8" ColumnDefinitions="120,*,100,64" Margin="0,2,0,0">
+              <TextBlock Grid.Column="0" Text="TARGET" Foreground="{DynamicResource SemiColorText2}" FontSize="11" FontWeight="SemiBold"/>
+              <TextBlock Grid.Column="1" Text="MODEL" Foreground="{DynamicResource SemiColorText2}" FontSize="11" FontWeight="SemiBold"/>
+              <TextBlock Grid.Column="2" Text="SPEND" Foreground="{DynamicResource SemiColorText2}" FontSize="11" FontWeight="SemiBold" TextAlignment="Right"/>
+              <TextBlock Grid.Column="3" Text="REQ" Foreground="{DynamicResource SemiColorText2}" FontSize="11" FontWeight="SemiBold" TextAlignment="Right"/>
+            </Grid>
             <ItemsControl ItemsSource="{Binding SelectedWalletModelRows}">
               <ItemsControl.ItemTemplate>
                 <DataTemplate>
                   <Grid ColumnSpacing="8" ColumnDefinitions="120,*,100,64" Margin="0,2">
                     <TextBlock Grid.Column="0" Text="{Binding Target}" VerticalAlignment="Center"/>
-                    <TextBlock Grid.Column="1" Text="{Binding Model}" TextTrimming="CharacterEllipsis" VerticalAlignment="Center"/>
+                    <TextBlock Grid.Column="1" Text="{Binding Model}" ToolTip.Tip="{Binding Model}" TextTrimming="CharacterEllipsis" VerticalAlignment="Center"/>
                     <TextBlock Grid.Column="2" Text="{Binding FormattedSpend}" VerticalAlignment="Center" TextAlignment="Right"/>
                     <TextBlock Grid.Column="3" Text="{Binding Requests}" VerticalAlignment="Center" TextAlignment="Right"/>
                   </Grid>
@@ -221,7 +227,7 @@
             <TextBlock Grid.Column="2" Text="{Binding SelectedRow.CachedInputTokens, Converter={x:Static views:TokenCountConverter.Instance}}" VerticalAlignment="Center" TextAlignment="Right"/>
             <TextBlock Grid.Column="3" Text="{Binding SelectedRow.OutputTokens, Converter={x:Static views:TokenCountConverter.Instance}}" VerticalAlignment="Center" TextAlignment="Right"/>
             <TextBlock Grid.Column="4" Text="{Binding SelectedRow.ElapsedMs, Converter={x:Static views:DurationMsConverter.Instance}}" VerticalAlignment="Center" TextAlignment="Right"/>
-            <TextBlock Grid.Column="5" Text="{Binding SelectedRow.LastSeenAt, StringFormat='{}{0:MM-dd HH:mm}'}" Foreground="{DynamicResource SemiColorText2}" VerticalAlignment="Center"/>
+            <TextBlock Grid.Column="5" Text="{Binding SelectedRow.LastSeenAt, Converter={x:Static converters:LocalDateTimeConverter.Instance}, ConverterParameter='MM-dd HH:mm'}" Foreground="{DynamicResource SemiColorText2}" VerticalAlignment="Center"/>
             <TextBlock Grid.Column="6" Text="{Binding SelectedRow.FormattedCloudValue}" VerticalAlignment="Center" TextAlignment="Right"/>
             <TextBlock Grid.Column="7" Text="{Binding SelectedRow.FormattedCost}" VerticalAlignment="Center" TextAlignment="Right"/>
             <TextBlock Grid.Column="8" Text="{Binding SelectedRow.FormattedSavings}" VerticalAlignment="Center" TextAlignment="Right"/>

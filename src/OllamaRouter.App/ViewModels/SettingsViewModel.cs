@@ -378,9 +378,55 @@ public sealed partial class SettingsViewModel : RouterTabViewModel
     [ObservableProperty]
     private bool _isRotatedKeyPanelVisible;
 
+    /// <summary>The save-confirmation banner message (null when hidden).</summary>
+    [ObservableProperty]
+    private string? _saveSuccessMessage;
+
+    /// <summary>Whether the green save-confirmation banner is visible.</summary>
+    [ObservableProperty]
+    private bool _isSuccessVisible;
+
     /// <summary>True after the initial load (disables the Save form until data exists).</summary>
     [ObservableProperty]
     private bool _isLoaded;
+
+    /// <summary>Surfaces a view-level error and clears any active save-confirmation banner.</summary>
+    internal void ReportError(string message) => SetError(message);
+
+    /// <inheritdoc />
+    protected override void SetError(string? message)
+    {
+        base.SetError(message);
+        if (!string.IsNullOrEmpty(message))
+        {
+            ClearSuccess();
+        }
+    }
+
+    private void SetSuccess(string? message)
+    {
+        SaveSuccessMessage = message;
+        IsSuccessVisible = !string.IsNullOrEmpty(message);
+    }
+
+    private void ClearSuccess() => SetSuccess(null);
+
+    /// <summary>Dismisses the one-time created-key callout and clears the raw key material.</summary>
+    [RelayCommand]
+    public void DismissCreatedKey()
+    {
+        CreatedKeyName = null;
+        CreatedKey = null;
+        IsCreatedKeyPanelVisible = false;
+    }
+
+    /// <summary>Dismisses the one-time rotated-key callout and clears the raw key material.</summary>
+    [RelayCommand]
+    public void DismissRotatedKey()
+    {
+        RotatedKey = null;
+        IsRotatedKeyPanelVisible = false;
+    }
 
     /// <summary>
     /// Clears connection-scoped state (one-time key panels, cached keys, and loaded flag)
@@ -395,6 +441,7 @@ public sealed partial class SettingsViewModel : RouterTabViewModel
             IsCreatedKeyPanelVisible = false;
             RotatedKey = null;
             IsRotatedKeyPanelVisible = false;
+            ClearSuccess();
             IsLoaded = false;
             ApiKeys.Clear();
         });
@@ -423,6 +470,7 @@ public sealed partial class SettingsViewModel : RouterTabViewModel
                 ApiKeys.Add(key);
             }
 
+            ClearSuccess();
             IsLoaded = true;
         }).ConfigureAwait(false);
     }
@@ -466,6 +514,7 @@ public sealed partial class SettingsViewModel : RouterTabViewModel
                 }
 
                 SetError(null);
+                SetSuccess("Configuration saved.");
             }).ConfigureAwait(false);
         }
         catch (OllamaRouterApiException ex)

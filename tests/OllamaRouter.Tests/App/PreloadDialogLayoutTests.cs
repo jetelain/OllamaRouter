@@ -127,7 +127,7 @@ public sealed class PreloadDialogLayoutTests : IClassFixture<PreloadDialogLayout
         {
             var (_, stack) = GetFormGridAndStack();
             var dock = (DockPanel)stack.Parent!;
-            var scroll = Assert.IsType<ScrollViewer>(dock.Children[1]);
+            var scroll = Assert.IsType<ScrollViewer>(dock.Children[2]);
             var results = Assert.IsType<StackPanel>(scroll.Content);
 
             var previewCard = Assert.IsType<Border>(results.Children[0]);

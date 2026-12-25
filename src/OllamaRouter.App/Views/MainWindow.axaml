@@ -59,6 +59,7 @@
               </StackPanel>
             </Border>
             <TextBlock Text="{Binding StatusDetail}" TextTrimming="CharacterEllipsis" MaxWidth="400"
+                       ToolTip.Tip="{Binding StatusDetail}"
                        Foreground="{DynamicResource SemiColorText2}" FontSize="12" VerticalAlignment="Center"/>
           </StackPanel>
 

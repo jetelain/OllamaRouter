@@ -22,8 +22,8 @@
                  Foreground="{DynamicResource NightCodeAccentCrimsonLightText}" />
     </Border>
     <StackPanel DockPanel.Dock="Bottom" Orientation="Horizontal" HorizontalAlignment="Right" Spacing="8">
-      <Button Content="Cancel" Click="OnCancelClick" MinWidth="90" />
-      <Button Content="Save" Classes="Primary" Click="OnSaveClick" MinWidth="90" />
+      <Button Content="Cancel" IsCancel="True" Click="OnCancelClick" MinWidth="90" />
+      <Button Content="Save" Classes="Primary" IsDefault="True" Click="OnSaveClick" MinWidth="90" />
     </StackPanel>
 
     <ScrollViewer>
