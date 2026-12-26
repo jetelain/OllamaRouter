@@ -169,6 +169,8 @@ public sealed class Stream4AvaloniaDispatcherTests :
                 currentRemoteUrl: "http://192.168.1.50:11434",
                 currentApiKey: string.Empty,
                 isLocal: false);
+            Assert.False(dialog.FindControl<RadioButton>("LocalRadio")!.IsChecked);
+            Assert.True(dialog.FindControl<RadioButton>("RemoteRadio")!.IsChecked);
             var closed = false;
             dialog.Closed += (_, _) => closed = true;
 
@@ -199,6 +201,8 @@ public sealed class Stream4AvaloniaDispatcherTests :
                 currentRemoteUrl: "not-a-url",
                 currentApiKey: "secret",
                 isLocal: false);
+            Assert.False(dialog.FindControl<RadioButton>("LocalRadio")!.IsChecked);
+            Assert.True(dialog.FindControl<RadioButton>("RemoteRadio")!.IsChecked);
             var closed = false;
             dialog.Closed += (_, _) => closed = true;
 

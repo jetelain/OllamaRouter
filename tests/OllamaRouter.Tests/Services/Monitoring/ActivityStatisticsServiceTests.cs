@@ -26,7 +26,29 @@ public class ActivityStatisticsServiceTests : IDisposable
         // Saves scheduled by Task.Run (rollover, throttling) are fire-and-forget; let them
         // finish before deleting the file they write.
         WaitForPendingSaves();
-        Directory.Delete(tempDirectory, recursive: true);
+
+        for (var attempt = 0; attempt < 20; attempt++)
+        {
+            try
+            {
+                if (Directory.Exists(tempDirectory))
+                {
+                    Directory.Delete(tempDirectory, recursive: true);
+                }
+                return;
+            }
+            catch (DirectoryNotFoundException)
+            {
+                return;
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+            {
+                if (attempt < 19)
+                {
+                    Thread.Sleep(100);
+                }
+            }
+        }
     }
 
     private static IReadOnlyList<RoutingTarget> LegacyTargets() =>

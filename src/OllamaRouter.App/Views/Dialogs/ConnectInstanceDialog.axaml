@@ -33,9 +33,8 @@
                 BorderThickness="1">
           <StackPanel Spacing="10">
             <RadioButton Name="LocalRadio" Content="Local Daemon (http://localhost:11434)"
-                         IsChecked="True" GroupName="InstanceType" />
-            <RadioButton Name="RemoteRadio" Content="Remote Router Instance"
-                         GroupName="InstanceType" />
+                         IsChecked="True" />
+            <RadioButton Name="RemoteRadio" Content="Remote Router Instance" />
           </StackPanel>
         </Border>
 
