@@ -264,18 +264,22 @@ public sealed partial class WizardBenchmarkStepViewModel : ObservableObject, IWi
     private bool? _daemonReachable;
     // Task #159: the resolved logger (the seam defaults to the static Serilog.Log.Logger).
     private readonly Serilog.ILogger _logger;
+    private readonly Func<bool> _isOnBatteryProbe;
     private bool _disposed;
 
     public WizardBenchmarkStepViewModel(
         Func<IOllamaRouterApiClient> clientAccessor,
         Func<CancellationToken, Task> pollerTick,
         Func<TimeSpan, CancellationToken, Task>? pollerDelay = null,
-        Serilog.ILogger? logger = null)
+        Serilog.ILogger? logger = null,
+        Func<bool>? isOnBatteryProbe = null)
     {
         _clientAccessor = clientAccessor ?? throw new ArgumentNullException(nameof(clientAccessor));
         _logger = logger ?? Serilog.Log.Logger;
+        _isOnBatteryProbe = isOnBatteryProbe ?? SystemPowerProbe.IsRunningOnBattery;
         _poller = new DashboardPoller(pollerTick ?? throw new ArgumentNullException(nameof(pollerTick)),
             TimeSpan.FromSeconds(2), pollerDelay);
+        _isOnBatteryPower = ProbeIsOnBattery();
     }
 
     /// <summary>
@@ -301,6 +305,14 @@ public sealed partial class WizardBenchmarkStepViewModel : ObservableObject, IWi
 
     [ObservableProperty]
     private bool _isBusy;
+
+    public const string BatteryPowerHintText =
+        "Running on battery power — plug in AC power for full GPU/CPU benchmark speeds.";
+
+    public string BatteryPowerHint => BatteryPowerHintText;
+
+    [ObservableProperty]
+    private bool _isOnBatteryPower;
 
     public bool HasMessage => !string.IsNullOrWhiteSpace(Message);
 
@@ -686,6 +698,7 @@ public sealed partial class WizardBenchmarkStepViewModel : ObservableObject, IWi
     /// <summary>The refresh core (called under <c>_refreshGate</c> — single writer).</summary>
     private async Task RefreshCoreAsync(CancellationToken ct)
     {
+        await RefreshPowerStatusAsync().ConfigureAwait(false);
         var client = _clientAccessor();
 
         // D7: the candidate plan loads once per step entry. On failure the flag stays false
@@ -756,7 +769,33 @@ public sealed partial class WizardBenchmarkStepViewModel : ObservableObject, IWi
     public Task OnStepEnteredAsync(CancellationToken ct = default)
     {
         _candidatesLoaded = false;
+        RefreshPowerStatus();
         return _poller.StartAsync();
+    }
+
+    private bool ProbeIsOnBattery()
+    {
+        try
+        {
+            return _isOnBatteryProbe();
+        }
+        catch (Exception ex)
+        {
+            _logger.Debug(ex, "Wizard step 4: battery power probe failed; assuming AC power.");
+            return false;
+        }
+    }
+
+    private void RefreshPowerStatus()
+    {
+        var onBattery = ProbeIsOnBattery();
+        AppUiThread.InvokeOrPost(() => IsOnBatteryPower = onBattery);
+    }
+
+    private Task RefreshPowerStatusAsync()
+    {
+        var onBattery = ProbeIsOnBattery();
+        return AppUiThread.RunOnUiAsync(() => IsOnBatteryPower = onBattery);
     }
 
     /// <summary>Step lifecycle: stop the poller (no orphan work).</summary>

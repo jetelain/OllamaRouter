@@ -26,6 +26,18 @@
               BorderThickness="1">
         <TextBlock Text="{Binding Error}" FontSize="12" TextWrapping="Wrap" Foreground="{DynamicResource NightCodeAccentCrimsonLightText}" />
       </Border>
+
+      <Border IsVisible="{Binding IsOnBatteryPower}"
+              Padding="10,8"
+              CornerRadius="6"
+              Background="{DynamicResource SemiColorWarningLight}"
+              BorderBrush="{DynamicResource SemiColorWarning}"
+              BorderThickness="1">
+        <TextBlock Text="{Binding BatteryPowerHint}"
+                   FontSize="12"
+                   TextWrapping="Wrap"
+                   Foreground="{DynamicResource NightCodeAccentAmber}" />
+      </Border>
       
       <!-- Header & Progress Card -->
       <Border Padding="14"

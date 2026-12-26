@@ -781,6 +781,38 @@ public sealed class MicroBenchmarkRunner : IMicroBenchmarkRunner
                 var (viable, result) = await RunSingleBenchmarkAsync(
                     url, candidate, role, ctx, effectiveUseMmap, ct).ConfigureAwait(false);
 
+                // Conditional warm retry on cold below-threshold standard rungs: keep the model
+                // resident (do NOT call UnloadModelAsync) so cold VRAM/RAM/OS page-in or laptop
+                // dGPU P0 boost clock ramp does not falsely stop the ladder. Mmap rungs already
+                // run an unmeasured NVMe page-cache warmup inside RunSingleBenchmarkAsync.
+                if (!effectiveUseMmap && result is not null && !viable &&
+                    result.Reason == "below-threshold")
+                {
+                    _logger.LogInformation(
+                        "{Model} at {NumCtx} ctx scored {Tps:0.0} t/s on cold pass; running one warm confirmation pass without unloading.",
+                        candidate.Name, ctx, result.DecodeTokensPerSecond);
+
+                    SetProgress(name, new BenchmarkTargetProgress(
+                        BenchmarkPhase.Benchmarking, candidate.Name, role, ctx,
+                        CandidateIndex: candidateIndex, CandidateCount: candidateCount,
+                        RungIndex: rungIndex, RungCount: rungCount,
+                        Detail: "warm confirmation pass",
+                        Message: $"{BenchmarkProgressText.BenchmarkingMessage(
+                            candidate.Name, ctx, candidateIndex, candidateCount, rungIndex, rungCount,
+                            useMmap: false)} — warm confirmation pass",
+                        UpdatedAt: DateTimeOffset.UtcNow));
+
+                    var (retryViable, retryResult) = await RunSingleBenchmarkAsync(
+                        url, candidate, role, ctx, useMmap: false, ct).ConfigureAwait(false);
+
+                    if (retryResult is not null &&
+                        (retryViable || retryResult.Reason == "below-threshold") &&
+                        (retryViable || retryResult.DecodeTokensPerSecond > result.DecodeTokensPerSecond))
+                    {
+                        viable = retryViable;
+                        result = retryResult;
+                    }
+                }
                 // Task #183 — bounded reactive OOM recovery: a STANDARD rung (use_mmap
                 // omitted) that failed with "oom" or a daemon-crash disconnect on an
                 // mmap-offloadable candidate gets bounded daemon-recovery polling, a
@@ -789,7 +821,7 @@ public sealed class MicroBenchmarkRunner : IMicroBenchmarkRunner
                 // row (one row per rung — the BenchmarkTargetResult invariant); a VIABLE
                 // retry latches the candidate so higher rungs run with use_mmap without
                 // retrying. At-most-once is structural (no loop).
-                if (result is not null && !viable && !effectiveUseMmap &&
+                else if (result is not null && !viable && !effectiveUseMmap &&
                     candidate.MmapOffloadableWeightsMB is { } offloadMB && offloadMB > 0 &&
                     IsRetryableDaemonFailure(result.Reason))
                 {

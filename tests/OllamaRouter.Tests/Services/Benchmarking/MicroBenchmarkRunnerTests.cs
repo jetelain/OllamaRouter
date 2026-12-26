@@ -60,6 +60,8 @@ public sealed class MicroBenchmarkRunnerTests : IDisposable
         /// response dequeue — the runner's generic catch turns it into
         /// <c>error:exception:{Type}:{Message}</c> (the detectable crash-retry shape).</summary>
         private readonly Queue<Exception> _generateExceptions = new();
+        private readonly Dictionary<int, Exception> _generateExceptionsByCall = new();
+        private int _generateCallNumber;
 
         /// <summary>Task #174: scriptable NDJSON /api/pull bodies (FIFO; default single-line
         /// success). <paramref name="LinesBeforeGate"/> (0-based count; null = no stall): when
@@ -147,6 +149,16 @@ public sealed class MicroBenchmarkRunnerTests : IDisposable
             }
         }
 
+        /// <summary>Schedules an exception to THROW on a specific 1-based /api/generate call
+        /// (so earlier calls can still return scripted responses from the FIFO queue).</summary>
+        public void EnqueueGenerateExceptionOnCall(int oneBasedGenerateCall, Exception ex)
+        {
+            lock (_generateExceptions)
+            {
+                _generateExceptionsByCall[oneBasedGenerateCall] = ex;
+            }
+        }
+
         /// <summary>Task #174: enqueues a scriptable NDJSON /api/pull response (newline-
         /// separated lines; the default single-line success body is the pre-#174 daemon
         /// behavior).</summary>
@@ -202,6 +214,11 @@ public sealed class MicroBenchmarkRunnerTests : IDisposable
                 // gate pickup and response dequeue (the request is already recorded above).
                 lock (_generateExceptions)
                 {
+                    _generateCallNumber++;
+                    if (_generateExceptionsByCall.Remove(_generateCallNumber, out var callEx))
+                    {
+                        throw callEx;
+                    }
                     if (_generateExceptions.Count > 0)
                     {
                         throw _generateExceptions.Dequeue();
@@ -725,8 +742,9 @@ public sealed class MicroBenchmarkRunnerTests : IDisposable
     public async Task FirstNonViableRow_StopsTheLadder()
     {
         var runner = CreateRunner(Profile(32_768), modelPresent: true);
-        _handler.EnqueueGenerateResponse(GenerateJson(64, 6_400_000_000)); // 16k → 10 tps
-        _handler.EnqueueGenerateResponse(GenerateJson(64, 1_000_000_000)); // must never be consumed
+        _handler.EnqueueGenerateResponse(GenerateJson(64, 6_400_000_000)); // 16k cold → 10 tps
+        _handler.EnqueueGenerateResponse(GenerateJson(64, 6_400_000_000)); // 16k warm confirmation → 10 tps
+        _handler.EnqueueGenerateResponse(GenerateJson(64, 1_000_000_000)); // 32k — must never be consumed
 
         Assert.True(runner.TryStartRun(target: null, roles: null, model: null));
         await WaitUntilRunCompleteAsync(runner);
@@ -737,7 +755,210 @@ public sealed class MicroBenchmarkRunnerTests : IDisposable
         Assert.Equal("below-threshold", row.Reason);
         Assert.Equal(10.0, row.DecodeTokensPerSecond, precision: 3);
         Assert.Single(results.Results); // the boundary row is recorded; 32k is NOT
-        Assert.Equal(1, _handler.GenerateCallCount); // 16k only; 32k never requested
+        Assert.Equal(2, _handler.GenerateCallCount); // 16k cold + 16k warm; 32k never requested
+        // Zero extra unload between cold and warm confirmation pass (only the single rung eviction).
+        _catalogClient.Verify(
+            c => c.UnloadModelAsync(TargetUrl, TestModel.Name, It.IsAny<CancellationToken>()),
+            Times.Once);
+    }
+
+    [Fact]
+    public async Task ColdBelowThreshold_WarmRetryRecovers_RecordsWarmResultAndContinuesLadder()
+    {
+        var runner = CreateRunner(Profile(32_768), modelPresent: true);
+        _handler.EnqueueGenerateResponse(GenerateJson(64, 6_400_000_000)); // 16k cold → 10 t/s
+        _handler.EnqueueGenerateResponse(GenerateJson(28, 1_000_000_000)); // 16k warm → 28 t/s (viable)
+        _handler.EnqueueGenerateResponse(GenerateJson(64, 2_000_000_000)); // 32k → 32 t/s (viable)
+
+        Assert.True(runner.TryStartRun(target: null, roles: null, model: null));
+        await WaitUntilRunCompleteAsync(runner);
+
+        var results = runner.GetAllResults().Single();
+        Assert.Equal(BenchmarkRunStatus.Succeeded, results.Status);
+        Assert.Equal(2, results.Results.Count);
+
+        var rung1 = results.Results.Single(r => r.NumCtx == 16_384);
+        Assert.True(rung1.Viable);
+        Assert.Null(rung1.Reason);
+        Assert.Equal(28.0, rung1.DecodeTokensPerSecond, precision: 3);
+        Assert.False(rung1.UseMmap);
+
+        var rung2 = results.Results.Single(r => r.NumCtx == 32_768);
+        Assert.True(rung2.Viable);
+        Assert.Equal(32.0, rung2.DecodeTokensPerSecond, precision: 3);
+
+        // 3 generates: 16k cold + 16k warm + 32k.
+        Assert.Equal(3, _handler.GenerateCallCount);
+        // Exactly 2 evictions (rung 1 + rung 2) — NO unload between cold and warm pass.
+        _catalogClient.Verify(
+            c => c.UnloadModelAsync(TargetUrl, TestModel.Name, It.IsAny<CancellationToken>()),
+            Times.Exactly(2));
+    }
+
+    [Theory]
+    [InlineData("faster", 14.0)]
+    [InlineData("slower", 8.0)]
+    [InlineData("error", 8.0)]
+    [InlineData("timeout", 8.0)]
+    public async Task ColdBelowThreshold_WarmRetryStillBelowThreshold_KeepsHigherThroughputAndStopsLadder(
+        string warmOutcome,
+        double expectedTps)
+    {
+        var runner = CreateRunner(Profile(32_768), modelPresent: true);
+        _handler.EnqueueGenerateResponse(GenerateJson(8, 1_000_000_000)); // 16k cold → 8 t/s
+
+        switch (warmOutcome)
+        {
+            case "faster":
+                _handler.EnqueueGenerateResponse(GenerateJson(14, 1_000_000_000)); // 14 t/s > 8 t/s
+                break;
+            case "slower":
+                _handler.EnqueueGenerateResponse(GenerateJson(6, 1_000_000_000)); // 6 t/s < 8 t/s
+                break;
+            case "error":
+                _handler.EnqueueGenerateResponse("{\"error\":\"transient daemon error\"}");
+                break;
+            case "timeout":
+                _handler.EnqueueGenerateExceptionOnCall(2, new TaskCanceledException("simulated timeout"));
+                break;
+        }
+
+        _handler.EnqueueGenerateResponse(GenerateJson(64, 2_000_000_000)); // 32k — must never be consumed
+
+        Assert.True(runner.TryStartRun(target: null, roles: null, model: null));
+        await WaitUntilRunCompleteAsync(runner);
+
+        var results = runner.GetAllResults().Single();
+        Assert.Equal(BenchmarkRunStatus.Succeeded, results.Status);
+        var row = Assert.Single(results.Results);
+        Assert.Equal(16_384, row.NumCtx);
+        Assert.False(row.Viable);
+        Assert.Equal("below-threshold", row.Reason);
+        Assert.Equal(expectedTps, row.DecodeTokensPerSecond, precision: 3);
+
+        // 16k cold + 16k warm; 32k never requested.
+        Assert.Equal(2, _handler.GenerateCallCount);
+        // Zero extra unload between cold and warm pass.
+        _catalogClient.Verify(
+            c => c.UnloadModelAsync(TargetUrl, TestModel.Name, It.IsAny<CancellationToken>()),
+            Times.Once);
+    }
+
+    [Fact]
+    public async Task ColdBelowThreshold_WarmRetryExactTie_KeepsColdRow()
+    {
+        var runner = CreateRunner(Profile(32_768), modelPresent: true);
+        _handler.EnqueueGenerateResponse(GenerateJson(64, 6_400_000_000)); // 16k cold → 10.0 t/s (evalCount 64)
+        _handler.EnqueueGenerateResponse(GenerateJson(32, 3_200_000_000)); // 16k warm → 10.0 t/s (evalCount 32, exact tie)
+        _handler.EnqueueGenerateResponse(GenerateJson(64, 2_000_000_000)); // 32k — must never be consumed
+
+        Assert.True(runner.TryStartRun(target: null, roles: null, model: null));
+        await WaitUntilRunCompleteAsync(runner);
+
+        var results = runner.GetAllResults().Single();
+        Assert.Equal(BenchmarkRunStatus.Succeeded, results.Status);
+        var row = Assert.Single(results.Results);
+        Assert.Equal(16_384, row.NumCtx);
+        Assert.False(row.Viable);
+        Assert.Equal("below-threshold", row.Reason);
+        Assert.Equal(10.0, row.DecodeTokensPerSecond, precision: 3);
+        Assert.Equal(64, row.EvalCount); // cold row preserved on exact tie
+
+        Assert.Equal(2, _handler.GenerateCallCount);
+        _catalogClient.Verify(
+            c => c.UnloadModelAsync(TargetUrl, TestModel.Name, It.IsAny<CancellationToken>()),
+            Times.Once);
+    }
+
+    [Fact]
+    public async Task ColdBelowThreshold_WarmRetryReturnsOom_PreservesColdRow_NoMmapRecovery()
+    {
+        // Use mmap-offloadable q8 on 65,536 non-unified (standard fit) so reactive mmap
+        // recovery WOULD trigger if ordering allowed falling through after warm retry.
+        var runner = CreateRunner(Profile(65_536), Qwen4Q8MmapCatalog(), modelPresent: true);
+        _handler.EnqueueGenerateResponse(GenerateJson(64, 6_400_000_000)); // 16k cold → 10 t/s below-threshold
+        _handler.EnqueueGenerateResponse("{\"error\":\"out of memory\"}"); // 16k warm → oom
+        _handler.EnqueueGenerateResponse(GenerateJson(64, 2_000_000_000)); // must never be consumed
+
+        Assert.True(runner.TryStartRun(target: null, roles: null, model: null));
+        await WaitUntilRunCompleteAsync(runner);
+
+        var results = runner.GetAllResults().Single();
+        Assert.Equal(BenchmarkRunStatus.Succeeded, results.Status);
+        var row = Assert.Single(results.Results);
+        Assert.Equal(16_384, row.NumCtx);
+        Assert.False(row.Viable);
+        Assert.Equal("below-threshold", row.Reason);
+        Assert.Equal(10.0, row.DecodeTokensPerSecond, precision: 3);
+        Assert.False(row.UseMmap);
+
+        // Exactly 2 generates (cold + warm); no mmap warmup/retry, no rung 2.
+        Assert.Equal(2, _handler.GenerateCallCount);
+        _catalogClient.Verify(
+            c => c.UnloadModelAsync(TargetUrl, "jetelain/Qwen4-35B-A3B:q8", It.IsAny<CancellationToken>()),
+            Times.Once);
+    }
+
+    [Fact]
+    public async Task ColdBelowThreshold_CancelledDuringWarmRetry_MarksCancelledWithNoSpuriousRow()
+    {
+        var capturingLifetime = new CapturingLifetime();
+        _fleetHardware.Setup(f => f.GetProfile(It.IsAny<string>())).Returns(Profile(32_768));
+        _catalogClient
+            .Setup(c => c.GetTagsAsync(It.IsAny<string?>(), It.IsAny<CancellationToken>()))
+            .ReturnsAsync(new JsonArray { new JsonObject { ["name"] = TestModel.Name, ["model"] = TestModel.Name } });
+        _catalogClient
+            .Setup(c => c.GetShowAsync(It.IsAny<string?>(), It.IsAny<string>(), It.IsAny<CancellationToken>()))
+            .ReturnsAsync((JsonObject?)null);
+
+        var runner = new MicroBenchmarkRunner(
+            MsOptions.Create(new CandidateModelCatalogOptions
+            {
+                Models = [TestModel],
+                BenchmarkContextLadder = [16_384, 32_768]
+            }),
+            _fleetHardware.Object,
+            new FixedTokenEstimator(),
+            new TestOptionsMonitor<OllamaRouterOptions>(_options),
+            _catalogClient.Object,
+            new HttpClient(_handler),
+            capturingLifetime,
+            NullLogger<MicroBenchmarkRunner>.Instance,
+            Path.Combine(_stateDirectory, "benchmarks.json"),
+            Path.Combine(_stateDirectory, "targets-speed.json"));
+
+        var passThroughGate = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        passThroughGate.SetResult();
+        var warmRetryGate = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        _handler.EnqueueGenerateGate(passThroughGate); // 16k cold proceeds immediately
+        _handler.EnqueueGenerateGate(warmRetryGate);   // 16k warm blocks until cancelled
+
+        _handler.EnqueueGenerateResponse(GenerateJson(64, 6_400_000_000)); // 16k cold → 10 t/s
+        _handler.EnqueueGenerateResponse(GenerateJson(64, 6_400_000_000)); // 16k warm (cancelled mid-flight)
+        _handler.EnqueueGenerateResponse(GenerateJson(64, 2_000_000_000)); // 32k — must never be consumed
+
+        Assert.True(runner.TryStartRun(target: null, roles: null, model: null));
+        try
+        {
+            var sw = Stopwatch.StartNew();
+            while (_handler.GenerateCallCount < 2 && sw.ElapsedMilliseconds < 5_000)
+            {
+                await Task.Delay(10);
+            }
+            Assert.Equal(2, _handler.GenerateCallCount);
+
+            capturingLifetime.StopApplication();
+            await WaitUntilRunCompleteAsync(runner);
+        }
+        finally
+        {
+            warmRetryGate.TrySetResult();
+        }
+
+        var results = runner.GetAllResults().Single();
+        Assert.Equal(BenchmarkRunStatus.Cancelled, results.Status);
+        Assert.Empty(results.Results); // no spurious below-threshold row recorded
+        Assert.Equal(2, _handler.GenerateCallCount); // rung 2 never requested
     }
 
     [Fact]
@@ -2676,6 +2897,38 @@ public sealed class MicroBenchmarkRunnerTests : IDisposable
         Assert.Equal(2, _handler.GenerateCallCount);
 
         // Only the per-rung eviction — no recovery unload (a third eviction would show).
+        _catalogClient.Verify(
+            c => c.UnloadModelAsync(TargetUrl, "jetelain/Qwen4-35B-A3B:q8", It.IsAny<CancellationToken>()),
+            Times.Exactly(1));
+    }
+
+    [Fact]
+    public async Task MmapRung_BelowThreshold_DoesNotRunSecondWarmRetry()
+    {
+        // Mmap rungs already perform an unmeasured NVMe page-cache warmup inside
+        // RunSingleBenchmarkAsync, so a below-threshold result must NOT trigger an extra
+        // warm confirmation pass.
+        var runner = CreateRunner(
+            Profile(60_416, systemRamMB: 65_536, unified: true),
+            Qwen4Q8MmapCatalog(),
+            modelPresent: true);
+        _handler.EnqueueGenerateResponse(GenerateJson(64, 2_000_000_000)); // rung-1 warmup (ignored)
+        _handler.EnqueueGenerateResponse(GenerateJson(64, 6_400_000_000)); // rung-1 measured → 10 t/s
+        _handler.EnqueueGenerateResponse(GenerateJson(64, 2_000_000_000)); // must never be consumed
+
+        Assert.True(runner.TryStartRun(target: null, roles: null, model: null));
+        await WaitUntilRunCompleteAsync(runner);
+
+        var results = runner.GetAllResults().Single();
+        var row = Assert.Single(results.Results);
+        Assert.Equal(16_384, row.NumCtx);
+        Assert.False(row.Viable);
+        Assert.Equal("below-threshold", row.Reason);
+        Assert.True(row.UseMmap);
+        Assert.Equal(10.0, row.DecodeTokensPerSecond, precision: 3);
+
+        // Exactly 2 generates (warmup + measured) — no extra warm retry, no rung 2.
+        Assert.Equal(2, _handler.GenerateCallCount);
         _catalogClient.Verify(
             c => c.UnloadModelAsync(TargetUrl, "jetelain/Qwen4-35B-A3B:q8", It.IsAny<CancellationToken>()),
             Times.Exactly(1));

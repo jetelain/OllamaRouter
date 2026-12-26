@@ -4259,6 +4259,62 @@ public sealed class SetupWizardViewModelsTests
         await vm.DisposeAsync();
     }
 
+    [Fact]
+    public async Task Step4_BatteryPowerProbe_ReflectsStateOnEntryAndRefresh()
+    {
+        var mock = MockClient();
+        var onBattery = true;
+        WizardBenchmarkStepViewModel vm = null!;
+        vm = new WizardBenchmarkStepViewModel(
+            () => mock.Object,
+            ct => vm.RefreshAsync(ct),
+            GatedDelay,
+            isOnBatteryProbe: () => onBattery);
+
+        var notifications = new List<string?>();
+        vm.PropertyChanged += (_, e) => notifications.Add(e.PropertyName);
+
+        Assert.True(vm.IsOnBatteryPower);
+        Assert.Equal(
+            "Running on battery power — plug in AC power for full GPU/CPU benchmark speeds.",
+            vm.BatteryPowerHint);
+
+        // Refresh flips to false when AC power is plugged in.
+        onBattery = false;
+        await vm.RefreshAsync(CancellationToken.None);
+        Assert.False(vm.IsOnBatteryPower);
+        Assert.Contains(nameof(WizardBenchmarkStepViewModel.IsOnBatteryPower), notifications);
+
+        // Re-entry flips back to true when unplugged again.
+        notifications.Clear();
+        onBattery = true;
+        await vm.OnStepEnteredAsync();
+        Assert.True(vm.IsOnBatteryPower);
+        Assert.Contains(nameof(WizardBenchmarkStepViewModel.IsOnBatteryPower), notifications);
+        await vm.OnStepLeftAsync();
+        await vm.DisposeAsync();
+    }
+
+    [Fact]
+    public async Task Step4_BatteryPowerProbe_ThrowingProbe_FailsSoftToFalse()
+    {
+        var mock = MockClient();
+        WizardBenchmarkStepViewModel vm = null!;
+        vm = new WizardBenchmarkStepViewModel(
+            () => mock.Object,
+            ct => vm.RefreshAsync(ct),
+            GatedDelay,
+            isOnBatteryProbe: () => throw new InvalidOperationException("simulated power probe failure"));
+
+        Assert.False(vm.IsOnBatteryPower);
+        await vm.OnStepEnteredAsync();
+        Assert.False(vm.IsOnBatteryPower);
+        await vm.RefreshAsync(CancellationToken.None);
+        Assert.False(vm.IsOnBatteryPower);
+        await vm.OnStepLeftAsync();
+        await vm.DisposeAsync();
+    }
+
     // ==================================================================
     //  Step 5 — WizardRecommendationsStepViewModel (renumbered by task #151)
     // ==================================================================
