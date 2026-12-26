@@ -12,10 +12,13 @@
       <Border IsVisible="{Binding HasMessage}"
               Padding="10,8"
               CornerRadius="6"
-              Background="{DynamicResource SemiColorSuccessLight}"
-              BorderBrush="{DynamicResource SemiColorSuccess}"
+              Background="{Binding MessageSeverity, Converter={x:Static conv:BannerSeverityToBrushConverter.Background}}"
+              BorderBrush="{Binding MessageSeverity, Converter={x:Static conv:BannerSeverityToBrushConverter.Border}}"
               BorderThickness="1">
-        <TextBlock Text="{Binding Message}" FontSize="12" TextWrapping="Wrap" Foreground="{DynamicResource SemiColorSuccess}" />
+        <TextBlock Text="{Binding Message}"
+                   FontSize="12"
+                   TextWrapping="Wrap"
+                   Foreground="{Binding MessageSeverity, Converter={x:Static conv:BannerSeverityToBrushConverter.Foreground}}" />
       </Border>
 
       <Border IsVisible="{Binding HasError}"
@@ -172,7 +175,7 @@
       </Border>
 
       <!-- Two-Column Run Status & Results Split (mirrors NCF Installer Step 2/3) -->
-      <Grid ColumnDefinitions="0.7*,2.3*" ColumnSpacing="12">
+      <Grid ColumnDefinitions="0.85*,2.15*" ColumnSpacing="12">
         <Border Grid.Column="0"
                 Padding="12"
                 CornerRadius="8"
@@ -201,7 +204,8 @@
                       <TextBlock Text="{Binding ProgressDetailText}"
                                  FontSize="11"
                                  Foreground="{DynamicResource SemiColorText2}"
-                                 TextTrimming="CharacterEllipsis"
+                                 TextWrapping="Wrap"
+                                 ToolTip.Tip="{Binding ProgressDetailText}"
                                  IsVisible="{Binding HasLiveProgress}" />
                       <ProgressBar Minimum="0" Maximum="100" Height="4"
                                    Value="{Binding RowProgressPercent}"

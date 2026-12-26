@@ -2,6 +2,7 @@ using System.Collections.ObjectModel;
 using System.Globalization;
 using CommunityToolkit.Mvvm.ComponentModel;
 using CommunityToolkit.Mvvm.Input;
+using OllamaRouter.App.Converters;
 using OllamaRouter.App.ViewModels;
 using OllamaRouter.App.Logging;
 using OllamaRouter.Client;
@@ -297,8 +298,29 @@ public sealed partial class WizardBenchmarkStepViewModel : ObservableObject, IWi
     /// <summary>The targets queued by the last <c>RunBenchmarks</c> (drives the self-stop).</summary>
     public IReadOnlyList<string> QueuedTargets => _queuedTargets;
 
+    private const string BenchmarkingMessagePrefix = "Benchmarking ";
+    private bool _sawRunningAfterStart;
+
     [ObservableProperty]
     private string? _message;
+
+    /// <summary>Three-state severity of <see cref="Message"/> (Info = indigo, Success = green, Error = red).</summary>
+    [ObservableProperty]
+    private BannerSeverity _messageSeverity = BannerSeverity.Info;
+
+    private void SetBanner(BannerSeverity severity, string? message)
+    {
+        if (severity != BannerSeverity.Info || !IsBenchmarkingBanner(message))
+        {
+            _sawRunningAfterStart = false;
+        }
+
+        MessageSeverity = severity;
+        Message = message;
+    }
+
+    private static bool IsBenchmarkingBanner(string? message) =>
+        message is not null && message.StartsWith(BenchmarkingMessagePrefix, StringComparison.Ordinal);
 
     [ObservableProperty]
     private string? _error;
@@ -528,7 +550,7 @@ public sealed partial class WizardBenchmarkStepViewModel : ObservableObject, IWi
             {
                 // CanExecute is false in this state too — defense in depth against an
                 // ExecuteAsync bypass.
-                Message = "Select at least one candidate model to benchmark.";
+                SetBanner(BannerSeverity.Info, "Select at least one candidate model to benchmark.");
                 return;
             }
 
@@ -541,9 +563,11 @@ public sealed partial class WizardBenchmarkStepViewModel : ObservableObject, IWi
             _queuedTargets = response.QueuedTargets.ToList();
             NotifyBenchmarkProgressChanged();
             Error = null;
-            Message = _queuedTargets.Count == 0
-                ? "No active non-Cloud targets to benchmark — add a node in Step 2 first."
-                : $"Benchmarking {_queuedTargets.Count} target(s)…";
+            _sawRunningAfterStart = false;
+            SetBanner(BannerSeverity.Info,
+                _queuedTargets.Count == 0
+                    ? "No active non-Cloud targets to benchmark — add a node in Step 2 first."
+                    : $"{BenchmarkingMessagePrefix}{_queuedTargets.Count} target(s)…");
             _logger.Information(
                 _queuedTargets.Count == 0
                     ? "Wizard step 4: benchmark run completed (0 target(s) queued — no active non-Cloud targets)"
@@ -614,7 +638,7 @@ public sealed partial class WizardBenchmarkStepViewModel : ObservableObject, IWi
             }
 
             Error = null;
-            Message = "Benchmark results cleared.";
+            SetBanner(BannerSeverity.Success, "Benchmark results cleared.");
             _logger.Information("Wizard step 4: results cleared");
             await RefreshAsync(CancellationToken.None).ConfigureAwait(false);
         }
@@ -714,6 +738,7 @@ public sealed partial class WizardBenchmarkStepViewModel : ObservableObject, IWi
             var results = await client.GetBenchmarkResultsAsync(ct).ConfigureAwait(false);
             await LoadResultsAsync(results).ConfigureAwait(false);
             Error = null;
+            await RunOnUiAsync(UpdateRunningBannerState);
             LogReachabilityTransition(true, null);
             await MaybeSelfStopAsync().ConfigureAwait(false);
         }
@@ -1171,6 +1196,27 @@ public sealed partial class WizardBenchmarkStepViewModel : ObservableObject, IWi
         }
 
         return Task.CompletedTask;
+    }
+
+    private void UpdateRunningBannerState()
+    {
+        if (MessageSeverity != BannerSeverity.Info || !IsBenchmarkingBanner(Message))
+        {
+            _sawRunningAfterStart = false;
+            return;
+        }
+
+        if (IsBenchmarkRunning)
+        {
+            _sawRunningAfterStart = true;
+            return;
+        }
+
+        if (_sawRunningAfterStart)
+        {
+            _sawRunningAfterStart = false;
+            Message = null;
+        }
     }
 
     private static bool IsTerminal(BenchmarkRunStatus status) =>

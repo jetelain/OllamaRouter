@@ -1,6 +1,7 @@
 using System.Diagnostics;
 using System.Net;
 using System.Net.Sockets;
+using OllamaRouter.Client.Process;
 using OllamaRouter.Options;
 using OllamaRouter.Services.Routing;
 
@@ -135,14 +136,64 @@ public sealed class OllamaProcessLauncher : IOllamaProcessLauncher
 
         _logger.LogInformation("Ollama is not running, starting it from {Path}.", DefaultWindowsExecutablePath);
 
-        System.Diagnostics.Process.Start(new ProcessStartInfo
-        {
-            FileName = DefaultWindowsExecutablePath,
-            WorkingDirectory = Path.GetDirectoryName(DefaultWindowsExecutablePath),
-            UseShellExecute = true,
-            Arguments = "--fast-startup hidden"
-        });
+        using var _ = WindowsProcessLauncher.SuppressStandardHandleInheritance();
+        using var process = System.Diagnostics.Process.Start(BuildWindowsStartInfo(DefaultWindowsExecutablePath));
     }
+
+    internal static ProcessStartInfo BuildWindowsStartInfo(string executablePath, string? currentPathOverride = null)
+    {
+        var directory = Path.GetDirectoryName(executablePath);
+        var startInfo = new ProcessStartInfo
+        {
+            FileName = executablePath,
+            WorkingDirectory = directory,
+            UseShellExecute = false,
+            CreateNoWindow = true,
+            Arguments = "--fast-startup hidden"
+        };
+
+        if (!string.IsNullOrWhiteSpace(directory))
+        {
+            EnsureDirectoryOnWindowsPath(startInfo, directory, currentPathOverride);
+        }
+
+        return startInfo;
+    }
+
+    internal static void EnsureDirectoryOnWindowsPath(
+        ProcessStartInfo startInfo,
+        string directory,
+        string? currentPathOverride = null)
+    {
+        var normalizedTarget = NormalizeWindowsPathSegment(directory);
+        if (normalizedTarget.Length == 0)
+        {
+            return;
+        }
+
+        var currentPath = currentPathOverride ?? startInfo.EnvironmentVariables["PATH"];
+        if (!string.IsNullOrEmpty(currentPath))
+        {
+            foreach (var segment in currentPath.Split(';'))
+            {
+                if (string.Equals(NormalizeWindowsPathSegment(segment), normalizedTarget, StringComparison.OrdinalIgnoreCase))
+                {
+                    if (currentPathOverride is not null)
+                    {
+                        startInfo.EnvironmentVariables["PATH"] = currentPath;
+                    }
+                    return;
+                }
+            }
+        }
+
+        startInfo.EnvironmentVariables["PATH"] = string.IsNullOrWhiteSpace(currentPath)
+            ? directory
+            : $"{directory};{currentPath}";
+    }
+
+    private static string NormalizeWindowsPathSegment(string segment) =>
+        segment.Trim().Trim('"').Trim().TrimEnd('\\', '/');
 
     private void StartOnMacOS(OllamaRouterOptions? options)
     {

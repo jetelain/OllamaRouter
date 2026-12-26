@@ -478,7 +478,7 @@ public sealed partial class WizardRecommendationsStepViewModel : ObservableObjec
             {
                 var aliasSuffix = aliasesCreated > 0 ? $"; created {aliasesCreated} context alias(es)" : string.Empty;
                 SetBanner(BannerSeverity.Success,
-                    $"Generated {RolesAssigned} role assignment(s) and applied ceilings ({ceilingSummary}).{aliasSuffix}");
+                    $"Generated {RolesAssigned} role assignment(s) and applied ceilings ({ceilingSummary}){aliasSuffix}.");
                 _logger.Information("Wizard step 5: recommendations applied ({Summary})", Message);
             }
         }
@@ -603,8 +603,8 @@ public sealed partial class WizardRecommendationsStepViewModel : ObservableObjec
                 OnPropertyChanged(nameof(IsGenerateAndApplyPrimary));
             });
 
-            var baseMessage = response.Targets is null || response.Targets.Count == 0
-                ? "Applied (no per-target ceilings)."
+            var baseCore = response.Targets is null || response.Targets.Count == 0
+                ? "Applied (no per-target ceilings)"
                 : "Applied: " + string.Join(", ", response.Targets.Select(t => $"{t.Target} → {t.MaxContextCeiling}"));
 
             // Task #181: the apply response only carries per-target MAX ceilings (no per-node
@@ -637,7 +637,7 @@ public sealed partial class WizardRecommendationsStepViewModel : ObservableObjec
 
             if (liveMatrix is null)
             {
-                SetBanner(BannerSeverity.Success, baseMessage);
+                SetBanner(BannerSeverity.Success, $"{baseCore}.");
                 _logger.Information("Wizard step 5: recommendations applied ({Summary})", Message);
             }
             else
@@ -647,11 +647,8 @@ public sealed partial class WizardRecommendationsStepViewModel : ObservableObjec
                     await CreateAliasesForMatrixAsync(liveMatrix, disposeToken).ConfigureAwait(false);
                 if (aliasesFailed > 0)
                 {
-                    var lead = response.Targets is null || response.Targets.Count == 0
-                        ? "Applied (no per-target ceilings)"
-                        : "Applied: " + string.Join(", ", response.Targets.Select(t => $"{t.Target} → {t.MaxContextCeiling}"));
                     SetBanner(BannerSeverity.Error,
-                        $"{lead}, but alias creation failed on {aliasesFailed} target(s): {aliasFailures[0]}.");
+                        $"{baseCore}, but alias creation failed on {aliasesFailed} target(s): {aliasFailures[0]}.");
                     _logger.Warning(
                         "Wizard step 5: alias creation failed on {Failed} target(s) (first: {FirstFailure})",
                         aliasesFailed, aliasFailures[0]);
@@ -659,7 +656,7 @@ public sealed partial class WizardRecommendationsStepViewModel : ObservableObjec
                 else
                 {
                     var aliasSuffix = aliasesCreated > 0 ? $"; created {aliasesCreated} context alias(es)" : string.Empty;
-                    SetBanner(BannerSeverity.Success, baseMessage + aliasSuffix);
+                    SetBanner(BannerSeverity.Success, $"{baseCore}{aliasSuffix}.");
                     _logger.Information("Wizard step 5: recommendations applied ({Summary})", Message);
                 }
             }

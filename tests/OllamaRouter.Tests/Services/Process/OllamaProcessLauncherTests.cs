@@ -188,4 +188,69 @@ public class OllamaProcessLauncherTests
     {
         Assert.Null(OllamaProcessLauncher.ResolveExpectedDaemonHost(null));
     }
+
+    [Fact]
+    public void BuildWindowsStartInfo_PrependsDirectoryWhenMissingFromPath()
+    {
+        const string expectedDir = @"C:\Users\test\AppData\Local\Programs\Ollama";
+        // On Linux Path.GetDirectoryName treats '\' as filename chars unless we use a path with '/'.
+        // Test the helper directly with explicit ';' PATH semantics so it runs identically on all OSes.
+        var startInfo = new System.Diagnostics.ProcessStartInfo();
+        OllamaProcessLauncher.EnsureDirectoryOnWindowsPath(
+            startInfo,
+            expectedDir,
+            @"C:\Windows\System32;C:\Windows");
+
+        Assert.Equal(
+            $@"{expectedDir};C:\Windows\System32;C:\Windows",
+            startInfo.EnvironmentVariables["PATH"]);
+    }
+
+    [Fact]
+    public void BuildWindowsStartInfo_SetsNonShellExecuteAndNoWindow()
+    {
+        var exePath = Path.Combine(Path.GetTempPath(), "Ollama", "ollama app.exe");
+        var expectedDir = Path.GetDirectoryName(exePath)!;
+
+        var startInfo = OllamaProcessLauncher.BuildWindowsStartInfo(exePath, @"C:\Windows\System32");
+
+        Assert.Equal(exePath, startInfo.FileName);
+        Assert.Equal(expectedDir, startInfo.WorkingDirectory);
+        Assert.Equal("--fast-startup hidden", startInfo.Arguments);
+        Assert.False(startInfo.UseShellExecute);
+        Assert.True(startInfo.CreateNoWindow);
+        Assert.Equal($@"{expectedDir};C:\Windows\System32", startInfo.EnvironmentVariables["PATH"]);
+    }
+
+    [Theory]
+    [InlineData(@"C:\Users\test\AppData\Local\Programs\Ollama;C:\Windows\System32")]
+    [InlineData(@"c:\users\test\appdata\local\programs\ollama\;C:\Windows\System32")]
+    [InlineData(@"""C:\Users\test\AppData\Local\Programs\Ollama/"";C:\Windows\System32")]
+    public void EnsureDirectoryOnWindowsPath_DoesNotDuplicateWhenAlreadyPresent(string existingPath)
+    {
+        const string dir = @"C:\Users\test\AppData\Local\Programs\Ollama";
+        var startInfo = new System.Diagnostics.ProcessStartInfo();
+
+        OllamaProcessLauncher.EnsureDirectoryOnWindowsPath(startInfo, dir, existingPath);
+
+        Assert.Equal(existingPath, startInfo.EnvironmentVariables["PATH"]);
+    }
+
+    [Theory]
+    [InlineData(null)]
+    [InlineData("")]
+    [InlineData("   ")]
+    public void EnsureDirectoryOnWindowsPath_EmptyOrNullPath_SetsDirectoryWithoutSemicolons(string? existingPath)
+    {
+        const string dir = @"C:\Users\test\AppData\Local\Programs\Ollama";
+        var startInfo = new System.Diagnostics.ProcessStartInfo();
+        if (existingPath is null)
+        {
+            startInfo.EnvironmentVariables["PATH"] = null;
+        }
+
+        OllamaProcessLauncher.EnsureDirectoryOnWindowsPath(startInfo, dir, existingPath);
+
+        Assert.Equal(dir, startInfo.EnvironmentVariables["PATH"]);
+    }
 }

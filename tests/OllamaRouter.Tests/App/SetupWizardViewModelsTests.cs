@@ -6836,4 +6836,338 @@ public sealed class SetupWizardViewModelsTests
         await vm.ClearResultsCommand.ExecuteAsync(null);
         Assert.StartsWith("Connection failed", vm.Error);
     }
+
+    // ------------------------------------------------------------------
+    //  beta2 UAT fixes (UAT-B2-1, UAT-B2-4a, UAT-B2-4b)
+    // ------------------------------------------------------------------
+
+    [Fact]
+    public void LocalOllamaConfigurator_PortWaitBudget_DefaultsTo30Seconds()
+    {
+        var configurator = new LocalOllamaConfigurator();
+        Assert.Equal(TimeSpan.FromSeconds(30), configurator.PortWaitBudget);
+    }
+
+    [Fact]
+    public async Task UatB2_1_WindowsStart_PrependsInstallDirWhenMissingFromProcessPath()
+    {
+        var h = new ConfigHarness(isWindows: true, isMacOS: false) { PortOpen = true };
+        h.Configurator.ProcessPathReader = () => @"C:\Windows\System32;C:\Windows";
+
+        var result = await h.Configurator.StartOllamaOnlyAsync(lanMesh: false, CancellationToken.None);
+
+        Assert.True(result.Success);
+        var app = Assert.Single(h.Starts);
+        var expectedDir = LocalOllamaConfigurator.WindowsOllamaInstallDirectory;
+        Assert.Equal($@"{expectedDir};C:\Windows\System32;C:\Windows", app.EnvironmentVariables["PATH"]);
+    }
+
+    [Theory]
+    [InlineData(0)] // exact
+    [InlineData(1)] // different case + trailing backslash
+    [InlineData(2)] // quoted + trailing forward slash
+    public async Task UatB2_1_WindowsStart_DoesNotDuplicateInstallDirWhenAlreadyOnPath(int variant)
+    {
+        var installDir = LocalOllamaConfigurator.WindowsOllamaInstallDirectory;
+        var existingPath = variant switch
+        {
+            0 => $@"{installDir};C:\Windows\System32",
+            1 => $@"{installDir.ToUpperInvariant()}\;C:\Windows\System32",
+            _ => $@"""{installDir}/"";C:\Windows\System32",
+        };
+        var h = new ConfigHarness(isWindows: true, isMacOS: false) { PortOpen = true };
+        h.Configurator.ProcessPathReader = () => existingPath;
+
+        var result = await h.Configurator.StartOllamaOnlyAsync(lanMesh: false, CancellationToken.None);
+
+        Assert.True(result.Success);
+        var app = Assert.Single(h.Starts);
+        Assert.Equal(existingPath, app.EnvironmentVariables["PATH"]);
+    }
+
+    [Fact]
+    public async Task UatB2_4a_BenchmarkStep_MessageSeverity_AndClearsStaleRunningBannerOnCompletion()
+    {
+        var fake = new FakeRouterApiClient
+        {
+            CandidatesResponse = new RouterBenchmarkCandidatesResponse([
+                new RouterBenchmarkCandidateTarget(
+                    "Local",
+                    null,
+                    [
+                        new RouterBenchmarkCandidateModel("qwen2.5:7b", [UsageRole.BasicModel], "q4_K_M", "qwen2", 4500, null, 8192, BenchmarkCandidateFit.Fits, 8192),
+                    ])
+            ]),
+            StartBenchmarkResponse = new RouterBenchmarkRunResponse(true, ["Local"]),
+            BenchmarkResults = new RouterBenchmarkResultsResponse(
+            [
+                new BenchmarkTargetResult("Local", BenchmarkRunStatus.Running, DateTimeOffset.UtcNow, null, []),
+            ]),
+        };
+        WizardBenchmarkStepViewModel vm = null!;
+        vm = new WizardBenchmarkStepViewModel(() => fake, ct => vm.RefreshAsync(ct), GatedDelay);
+
+        await vm.RefreshAsync();
+
+        // 1. Running banner uses Info severity.
+        await vm.RunBenchmarksCommand.ExecuteAsync(null);
+        Assert.Equal("Benchmarking 1 target(s)…", vm.Message);
+        Assert.Equal(BannerSeverity.Info, vm.MessageSeverity);
+
+        // 2. Completion clears the stale "Benchmarking ..." banner when ShowCompletionBanner becomes true.
+        fake.BenchmarkResults = new RouterBenchmarkResultsResponse(
+        [
+            new BenchmarkTargetResult(
+                "Local",
+                BenchmarkRunStatus.Succeeded,
+                DateTimeOffset.UtcNow,
+                DateTimeOffset.UtcNow,
+                [new BenchmarkContextResult("qwen2.5:7b", UsageRole.BasicModel, 8192, 100, 1_000_000_000, 42.0, 500.0, true, null)]),
+        ]);
+        await vm.RefreshAsync();
+        Assert.True(vm.ShowCompletionBanner);
+        Assert.Null(vm.Message);
+
+        // 3. Clearing results sets Success severity.
+        await vm.ClearResultsCommand.ExecuteAsync(null);
+        Assert.Equal("Benchmark results cleared.", vm.Message);
+        Assert.Equal(BannerSeverity.Success, vm.MessageSeverity);
+
+        // 4. Zero active targets sets Info severity.
+        fake.StartBenchmarkResponse = new RouterBenchmarkRunResponse(true, []);
+        await vm.RunBenchmarksCommand.ExecuteAsync(null);
+        Assert.Equal("No active non-Cloud targets to benchmark — add a node in Step 2 first.", vm.Message);
+        Assert.Equal(BannerSeverity.Info, vm.MessageSeverity);
+
+        // 5. No selected candidates sets Info severity.
+        vm.SelectNoneCommand.Execute(null);
+        await vm.RunBenchmarksCommand.ExecuteAsync(null);
+        Assert.Equal("Select at least one candidate model to benchmark.", vm.Message);
+        Assert.Equal(BannerSeverity.Info, vm.MessageSeverity);
+
+        await vm.DisposeAsync();
+    }
+
+    [Theory]
+    [InlineData(false, false)]
+    [InlineData(false, true)]
+    [InlineData(true, false)]
+    [InlineData(true, true)]
+    public async Task UatB2_4b_Recommendations_GenerateAndApply_BannerHasNoStrayPunctuation(bool withCeilings, bool withAliases)
+    {
+        var alias = withAliases ? "llama3:8b-4k" : null;
+        var matrix = new FleetRecommendations(
+            DateTimeOffset.UtcNow,
+            new Dictionary<string, RoleRecommendation>
+            {
+                ["basic"] = new RoleRecommendation(
+                    "basic", "llama3:8b", 4096, "Generated from benchmark evidence.",
+                    [new NodeRoleProfile("Local", 4096, null, 24.5, 8192, alias)],
+                    Alias: alias),
+            },
+            new Dictionary<string, ModelNodeProfile>
+            {
+                ["llama3:8b"] = new ModelNodeProfile(
+                    "llama3:8b", "llama", 8192, "q8_0",
+                    [new NodeRoleProfile("Local", 4096, null, 24.5, 8192, alias)]),
+            });
+        var fake = new FakeRouterApiClient
+        {
+            GenerateResponse = new RouterRecommendationsGeneratedResponse(
+                true, DateTimeOffset.UtcNow, 1, 1, ["Local"], matrix),
+            ApplyResponse = new RouterRecommendationsAppliedResponse(
+                true,
+                DateTimeOffset.UtcNow,
+                withCeilings ? [new RouterRecommendationsAppliedTarget("Local", 1, 4096)] : []),
+        };
+        var vm = new WizardRecommendationsStepViewModel(() => fake);
+
+        await vm.GenerateAndApplyCommand.ExecuteAsync(CancellationToken.None);
+
+        Assert.Equal(BannerSeverity.Success, vm.MessageSeverity);
+        Assert.NotNull(vm.Message);
+        Assert.DoesNotContain(".;", vm.Message!);
+        Assert.EndsWith(".", vm.Message!);
+        if (withAliases)
+        {
+            Assert.Contains("; created 1 context alias(es).", vm.Message!);
+        }
+        await vm.DisposeAsync();
+    }
+
+    [Theory]
+    [InlineData(false, false)]
+    [InlineData(false, true)]
+    [InlineData(true, false)]
+    [InlineData(true, true)]
+    public async Task UatB2_4b_Recommendations_Apply_BannerHasNoStrayPunctuation(bool withCeilings, bool withAliases)
+    {
+        var alias = withAliases ? "llama3:8b-4k" : null;
+        var matrix = new FleetRecommendations(
+            DateTimeOffset.UtcNow,
+            new Dictionary<string, RoleRecommendation>
+            {
+                ["basic"] = new RoleRecommendation(
+                    "basic", "llama3:8b", 4096, "Generated from benchmark evidence.",
+                    [new NodeRoleProfile("Local", 4096, null, 24.5, 8192, alias)],
+                    Alias: alias),
+            },
+            new Dictionary<string, ModelNodeProfile>
+            {
+                ["llama3:8b"] = new ModelNodeProfile(
+                    "llama3:8b", "llama", 8192, "q8_0",
+                    [new NodeRoleProfile("Local", 4096, null, 24.5, 8192, alias)]),
+            });
+        var fake = new FakeRouterApiClient
+        {
+            Recommendations = matrix,
+            ApplyResponse = new RouterRecommendationsAppliedResponse(
+                true,
+                DateTimeOffset.UtcNow,
+                withCeilings ? [new RouterRecommendationsAppliedTarget("Local", 1, 4096)] : []),
+        };
+        var vm = new WizardRecommendationsStepViewModel(() => fake);
+
+        await vm.ApplyCommand.ExecuteAsync(CancellationToken.None);
+
+        Assert.Equal(BannerSeverity.Success, vm.MessageSeverity);
+        Assert.NotNull(vm.Message);
+        Assert.DoesNotContain(".;", vm.Message!);
+        Assert.EndsWith(".", vm.Message!);
+        if (withAliases)
+        {
+            Assert.Contains("; created 1 context alias(es).", vm.Message!);
+        }
+        await vm.DisposeAsync();
+    }
+
+    [Fact]
+    public async Task UatB2_4a_BenchmarkStep_TransientNonRunningSnapshotDoesNotClearBanner_AndFailedZeroRowsClearsBanner()
+    {
+        var fake = new FakeRouterApiClient
+        {
+            CandidatesResponse = new RouterBenchmarkCandidatesResponse([
+                new RouterBenchmarkCandidateTarget(
+                    "Local",
+                    null,
+                    [
+                        new RouterBenchmarkCandidateModel("qwen2.5:7b", [UsageRole.BasicModel], "q4_K_M", "qwen2", 4500, null, 8192, BenchmarkCandidateFit.Fits, 8192),
+                    ])
+            ]),
+            StartBenchmarkResponse = new RouterBenchmarkRunResponse(true, ["Local"]),
+            // Transient snapshot before daemon marks target Running (e.g., empty targets or previous terminal row).
+            BenchmarkResults = new RouterBenchmarkResultsResponse([]),
+        };
+        WizardBenchmarkStepViewModel vm = null!;
+        vm = new WizardBenchmarkStepViewModel(() => fake, ct => vm.RefreshAsync(ct), GatedDelay);
+
+        await vm.RefreshAsync();
+
+        // 1. Right after RunBenchmarks(), transient non-running snapshot must NOT clear "Benchmarking …".
+        await vm.RunBenchmarksCommand.ExecuteAsync(null);
+        Assert.Equal("Benchmarking 1 target(s)…", vm.Message);
+        Assert.Equal(BannerSeverity.Info, vm.MessageSeverity);
+
+        // Even another non-running poll before Running is ever observed keeps the banner visible.
+        fake.BenchmarkResults = new RouterBenchmarkResultsResponse(
+        [
+            new BenchmarkTargetResult(
+                "Local",
+                BenchmarkRunStatus.Succeeded,
+                DateTimeOffset.UtcNow,
+                DateTimeOffset.UtcNow,
+                [new BenchmarkContextResult("qwen2.5:7b", UsageRole.BasicModel, 8192, 100, 1_000_000_000, 42.0, 500.0, true, null)]),
+        ]);
+        await vm.RefreshAsync();
+        Assert.Equal("Benchmarking 1 target(s)…", vm.Message);
+        Assert.Equal(BannerSeverity.Info, vm.MessageSeverity);
+
+        // 2. Once Running is observed, a transition to Failed with 0 ResultRows DOES clear the stale banner.
+        fake.BenchmarkResults = new RouterBenchmarkResultsResponse(
+        [
+            new BenchmarkTargetResult("Local", BenchmarkRunStatus.Running, DateTimeOffset.UtcNow, null, []),
+        ]);
+        await vm.RefreshAsync();
+        Assert.Equal("Benchmarking 1 target(s)…", vm.Message);
+
+        fake.BenchmarkResults = new RouterBenchmarkResultsResponse(
+        [
+            new BenchmarkTargetResult("Local", BenchmarkRunStatus.Failed, DateTimeOffset.UtcNow, DateTimeOffset.UtcNow, []),
+        ]);
+        await vm.RefreshAsync();
+        Assert.Empty(vm.ResultRows);
+        Assert.Null(vm.Message);
+
+        await vm.DisposeAsync();
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task UatB2_4b_Recommendations_Apply_LiveMatrixNull_BannerHasValidPunctuation(bool withCeilings)
+    {
+        var mock = MockClient();
+        mock.Setup(c => c.ApplyRecommendationsAsync(It.IsAny<CancellationToken>()))
+            .ReturnsAsync(new RouterRecommendationsAppliedResponse(
+                true,
+                DateTimeOffset.UtcNow,
+                withCeilings ? [new RouterRecommendationsAppliedTarget("Local", 1, 4096)] : []));
+        mock.Setup(c => c.GetRecommendationsAsync(It.IsAny<CancellationToken>()))
+            .ThrowsAsync(new OllamaRouterApiException(HttpStatusCode.InternalServerError, "matrix unavailable"));
+        var vm = new WizardRecommendationsStepViewModel(() => mock.Object);
+
+        await vm.ApplyCommand.ExecuteAsync(CancellationToken.None);
+
+        Assert.Equal(BannerSeverity.Success, vm.MessageSeverity);
+        Assert.Equal(
+            withCeilings ? "Applied: Local → 4096." : "Applied (no per-target ceilings).",
+            vm.Message);
+        await vm.DisposeAsync();
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task UatB2_4b_Recommendations_Apply_AliasesFailed_BannerHasValidPunctuation(bool withCeilings)
+    {
+        var matrix = new FleetRecommendations(
+            DateTimeOffset.UtcNow,
+            new Dictionary<string, RoleRecommendation>
+            {
+                ["basic"] = new RoleRecommendation(
+                    "basic", "llama3:8b", 4096, "Generated from benchmark evidence.",
+                    [new NodeRoleProfile("Local", 4096, null, 24.5, 8192, "llama3:8b-4k")],
+                    Alias: "llama3:8b-4k"),
+            },
+            new Dictionary<string, ModelNodeProfile>
+            {
+                ["llama3:8b"] = new ModelNodeProfile(
+                    "llama3:8b", "llama", 8192, "q8_0",
+                    [new NodeRoleProfile("Local", 4096, null, 24.5, 8192, "llama3:8b-4k")]),
+            });
+        var fake = new FakeRouterApiClient
+        {
+            Recommendations = matrix,
+            ApplyResponse = new RouterRecommendationsAppliedResponse(
+                true,
+                DateTimeOffset.UtcNow,
+                withCeilings ? [new RouterRecommendationsAppliedTarget("Local", 1, 4096)] : []),
+            PullFailTargets = { "Local" },
+            PullFailError = "boom",
+        };
+        var vm = new WizardRecommendationsStepViewModel(() => fake);
+
+        await vm.ApplyCommand.ExecuteAsync(CancellationToken.None);
+
+        Assert.Equal(BannerSeverity.Error, vm.MessageSeverity);
+        Assert.NotNull(vm.Message);
+        Assert.DoesNotContain(".;", vm.Message!);
+        Assert.StartsWith(
+            withCeilings
+                ? "Applied: Local → 4096, but alias creation failed on 1 target(s):"
+                : "Applied (no per-target ceilings), but alias creation failed on 1 target(s):",
+            vm.Message!);
+        Assert.EndsWith(".", vm.Message!);
+        await vm.DisposeAsync();
+    }
 }

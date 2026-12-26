@@ -152,8 +152,12 @@ internal sealed class LocalOllamaConfigurator
     /// <summary>Port-wait delay (tests: a manual gate — never a real sleep in tests).</summary>
     internal Func<CancellationToken, Task>? Delay { get; set; }
 
-    /// <summary>The port-wait time budget (default 10 s; tests shorten it for the timeout case).</summary>
-    internal TimeSpan PortWaitBudget { get; set; } = TimeSpan.FromSeconds(10);
+    /// <summary>The port-wait time budget (default 30 s; tests shorten it for the timeout case).</summary>
+    internal TimeSpan PortWaitBudget { get; set; } = TimeSpan.FromSeconds(30);
+
+    /// <summary>Optional reader for the process <c>PATH</c> environment variable used when
+    /// building Windows launch info (default <c>null</c> reads <c>startInfo.EnvironmentVariables["PATH"]</c>).</summary>
+    internal Func<string?>? ProcessPathReader { get; set; }
 
     /// <summary>
     /// Runs a process to completion and captures the exit code + stdout/stderr tails (task
@@ -809,12 +813,14 @@ internal sealed class LocalOllamaConfigurator
                 return null;
             }
 
+            var trayDir = Path.GetDirectoryName(tray)!;
             var app = new ProcessStartInfo(tray, "--fast-startup hidden")
             {
                 UseShellExecute = false, // required: honored only when false — the env below matters
                 CreateNoWindow = true, // no-op for the GUI tray app; preserves the "no window" intent
-                WorkingDirectory = Path.GetDirectoryName(tray)!,
+                WorkingDirectory = trayDir,
             };
+            EnsureDirectoryOnWindowsPath(app, trayDir, ProcessPathReader?.Invoke());
             app.EnvironmentVariables[HostEnvVar] = host;
             app.EnvironmentVariables[FlashAttentionEnvVar] = "1";
             app.EnvironmentVariables[KvCacheTypeEnvVar] = "q8_0";
@@ -849,6 +855,46 @@ internal sealed class LocalOllamaConfigurator
             UseShellExecute = false,
         };
     }
+
+    /// <summary>
+    /// Ensures <paramref name="directory"/> is present on <paramref name="startInfo"/>'s
+    /// <c>PATH</c> using explicit <c>';'</c> splitting so Windows stale-<c>PATH</c> / Go
+    /// <c>exec.ErrDot</c> handling behaves identically under Linux CI.
+    /// </summary>
+    internal static void EnsureDirectoryOnWindowsPath(
+        ProcessStartInfo startInfo,
+        string directory,
+        string? currentPathOverride = null)
+    {
+        var normalizedTarget = NormalizeWindowsPathSegment(directory);
+        if (normalizedTarget.Length == 0)
+        {
+            return;
+        }
+
+        var currentPath = currentPathOverride ?? startInfo.EnvironmentVariables["PATH"];
+        if (!string.IsNullOrEmpty(currentPath))
+        {
+            foreach (var segment in currentPath.Split(';'))
+            {
+                if (string.Equals(NormalizeWindowsPathSegment(segment), normalizedTarget, StringComparison.OrdinalIgnoreCase))
+                {
+                    if (currentPathOverride is not null)
+                    {
+                        startInfo.EnvironmentVariables["PATH"] = currentPath;
+                    }
+                    return;
+                }
+            }
+        }
+
+        startInfo.EnvironmentVariables["PATH"] = string.IsNullOrWhiteSpace(currentPath)
+            ? directory
+            : $"{directory};{currentPath}";
+    }
+
+    private static string NormalizeWindowsPathSegment(string segment) =>
+        segment.Trim().Trim('"').Trim().TrimEnd('\\', '/');
 
     private async Task<bool> WaitForPortAsync(int port, CancellationToken ct)
     {
