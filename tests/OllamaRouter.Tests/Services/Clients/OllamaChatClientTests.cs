@@ -140,8 +140,8 @@ public class OllamaChatClientTests
         var body = await ParseBodyAsync(handler);
         var options = body.GetProperty("options");
         Assert.Equal(JsonValueKind.Object, options.ValueKind);
-        Assert.Equal(0, options.EnumerateObject().Count());
-        Assert.Equal(0, body.GetProperty("CustomHeaders").EnumerateObject().Count());
+        Assert.Empty(options.EnumerateObject());
+        Assert.Empty(body.GetProperty("CustomHeaders").EnumerateObject());
     }
 
     [Theory]
@@ -159,7 +159,7 @@ public class OllamaChatClientTests
             new ChatOptions { ModelId = "m" }).ToListAsync();
 
         var finish = updates.Single(u => u.FinishReason is not null).FinishReason;
-        Assert.True(string.Equals(finish.ToString(), expectedValue, StringComparison.OrdinalIgnoreCase));
+        Assert.Equal(expectedValue, finish?.ToString(), ignoreCase: true);
     }
 
     [Fact]
@@ -622,6 +622,7 @@ public class OllamaChatClientTests
         // Ollama conveys no server-side call id: a synthetic one is generated on read.
         Assert.Equal(8, call.CallId.Length);
         // In AOT context mode, object-typed argument values deserialize as JsonElement.
+        Assert.NotNull(call.Arguments);
         var city = call.Arguments["city"] switch
         {
             string s => s,

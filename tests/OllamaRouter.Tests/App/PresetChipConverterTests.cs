@@ -1,3 +1,4 @@
+using System.Globalization;
 using Avalonia.Media;
 using Avalonia.Media.Immutable;
 using OllamaRouter.App.Converters;
@@ -18,7 +19,7 @@ public sealed class PresetChipConverterTests
     public void Convert_MatchingIds_ReturnsTheSoftAccent()
     {
         var brush = Assert.IsType<ImmutableSolidColorBrush>(
-            PresetChipConverter.Instance.Convert("groq", typeof(IBrush), "groq", null));
+            PresetChipConverter.Instance.Convert("groq", typeof(IBrush), "groq", CultureInfo.InvariantCulture));
 
         Assert.NotEqual(byte.MaxValue, brush.Color.A); // the SOFT highlight (semi-transparent)
         Assert.NotEqual(0, brush.Color.A);
@@ -28,7 +29,7 @@ public sealed class PresetChipConverterTests
     public void Convert_MatchIsCaseInsensitive()
     {
         var brush = Assert.IsType<ImmutableSolidColorBrush>(
-            PresetChipConverter.Instance.Convert("GROQ", typeof(IBrush), "groq", null));
+            PresetChipConverter.Instance.Convert("GROQ", typeof(IBrush), "groq", CultureInfo.InvariantCulture));
 
         Assert.NotEqual(0, brush.Color.A);
     }
@@ -40,7 +41,7 @@ public sealed class PresetChipConverterTests
     public void Convert_NoActivePresetOrDifferentChip_StaysTransparent(string? activeId, string? chipId)
     {
         var brush = Assert.IsType<ImmutableSolidColorBrush>(
-            PresetChipConverter.Instance.Convert(activeId, typeof(IBrush), chipId, null));
+            PresetChipConverter.Instance.Convert(activeId, typeof(IBrush), chipId, CultureInfo.InvariantCulture));
 
         Assert.Equal(0, brush.Color.A);
     }
@@ -49,6 +50,6 @@ public sealed class PresetChipConverterTests
     public void ConvertBack_Throws()
     {
         Assert.Throws<NotSupportedException>(() =>
-            PresetChipConverter.Instance.ConvertBack(null, typeof(string), "groq", null));
+            PresetChipConverter.Instance.ConvertBack(null, typeof(string), "groq", CultureInfo.InvariantCulture));
     }
 }

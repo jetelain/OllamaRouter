@@ -176,7 +176,7 @@ public sealed class RouterBenchmarkEndpointsTests : IDisposable
         var body = JsonNode.Parse(await response.Content.ReadAsStringAsync());
         Assert.True(body?["started"]?.GetValue<bool>() == true);
         Assert.Equal(["Local", "Peer"],
-            body?["queuedTargets"]?.AsArray().Select(n => n.ToString()).ToList());
+            body?["queuedTargets"]?.AsArray().Select(n => n!.ToString()).ToList());
 
         // The runner was invoked with no explicit target.
         Assert.Equal(1, runner.TryStartCalls);
@@ -194,7 +194,7 @@ public sealed class RouterBenchmarkEndpointsTests : IDisposable
         Assert.Equal(System.Net.HttpStatusCode.Accepted, response.StatusCode);
 
         var body = JsonNode.Parse(await response.Content.ReadAsStringAsync());
-        Assert.Equal(["Peer"], body?["queuedTargets"]?.AsArray().Select(n => n.ToString()).ToList());
+        Assert.Equal(["Peer"], body?["queuedTargets"]?.AsArray().Select(n => n!.ToString()).ToList());
 
         Assert.Equal("Peer", runner.LastTarget?.Value);
         Assert.Equal([UsageRole.AgenticChat], runner.LastRoles);

@@ -501,7 +501,7 @@ public sealed class FakeOllamaDaemon : IAsyncDisposable
         }
     }
 
-    private static string ReadModel(HttpRequest request)
+    private static string? ReadModel(HttpRequest request)
     {
         // The observation middleware already buffered non-GET bodies and rewound Position.
         request.EnableBuffering();

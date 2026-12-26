@@ -350,7 +350,8 @@ public sealed class Stream6AWizardUxTests
         Assert.Contains(candGroup!.GetLogicalDescendants(), d => d is WrapPanel);
         var candModelsIc = candGroup!.GetLogicalDescendants().OfType<ItemsControl>().Single();
         var candModelRow = candModelsIc.ItemTemplate!.Build(null);
-        var modelTb = candModelRow!.GetLogicalDescendants().OfType<TextBlock>().Single(t => BindingPath(t, TextBlock.TextProperty) == "Model");
+        Assert.NotNull(candModelRow);
+        var modelTb = candModelRow.GetLogicalDescendants().OfType<TextBlock>().Single(t => BindingPath(t, TextBlock.TextProperty) == "Model");
         var rolesTb = candModelRow.GetLogicalDescendants().OfType<TextBlock>().Single(t => BindingPath(t, TextBlock.TextProperty) == "RolesText");
         Assert.Equal(TextTrimming.CharacterEllipsis, modelTb.TextTrimming);
         Assert.Equal(TextTrimming.CharacterEllipsis, rolesTb.TextTrimming);

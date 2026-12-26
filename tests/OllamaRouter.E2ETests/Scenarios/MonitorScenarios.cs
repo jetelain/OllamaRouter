@@ -66,7 +66,7 @@ internal static class MonitorScenarios
         foreach (var entry in fleetArray)
         {
             var value = entry?["contextAllocation"]?.GetValue<string>();
-            if (value != "-" && !contextShape.IsMatch(value))
+            if (value is null || (value != "-" && !contextShape.IsMatch(value)))
             {
                 return $"Fleet entry '{entry?["name"]?.GetValue<string>()}' has unexpected contextAllocation shape '{value}' (expected '-' or a compact token value like '512', '4k', '1.3M').";
             }

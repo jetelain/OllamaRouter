@@ -1,3 +1,4 @@
+using System.Diagnostics.CodeAnalysis;
 using System.Net.Http.Headers;
 using System.Runtime.CompilerServices;
 using System.Text;
@@ -124,7 +125,7 @@ public class DualPathRoutingMiddlewareTests
     {
         public IChatClient? GetClient(string targetName) => TryResolve(targetName, out var client) ? client : null;
 
-        public bool TryResolve(string targetName, out IChatClient? client)
+        public bool TryResolve(string targetName, [NotNullWhen(true)] out IChatClient? client)
         {
             client = null;
             return !string.IsNullOrWhiteSpace(targetName)
@@ -1220,7 +1221,7 @@ public class DualPathRoutingMiddlewareTests
         Assert.Equal(ReasoningEffort.High, options.Reasoning!.Effort);
         Assert.NotNull(options.AdditionalProperties);
         Assert.Equal(32768, Assert.IsType<int>(options.AdditionalProperties!["num_ctx"])); // BOXED int
-        Assert.Equal(1, options.AdditionalProperties!.Count); // repeat_penalty NOT extracted
+        Assert.Single(options.AdditionalProperties!); // repeat_penalty NOT extracted
 
         // SSE output: reasoning_content + tool_calls + finish_reason upgrade.
         var body = ReadBody(context);

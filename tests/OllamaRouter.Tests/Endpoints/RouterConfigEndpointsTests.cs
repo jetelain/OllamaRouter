@@ -264,7 +264,7 @@ public class RouterConfigEndpointsTests
         Assert.Equal("openrouter", third["provider"]!.GetValue<string>());
         Assert.True(third["apiKeyConfigured"]!.GetValue<bool>());
         var thirdModels = (third["models"]! as JsonArray)!;
-        Assert.Equal(1, thirdModels.Count);
+        Assert.Single(thirdModels);
         Assert.Equal("openai/gpt-4o", (thirdModels[0] as JsonObject)!["name"]!.GetValue<string>());
 
         var cloud = (json["cloud"]! as JsonObject)!;

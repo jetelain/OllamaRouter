@@ -1,3 +1,4 @@
+using System.Diagnostics.CodeAnalysis;
 using System.Text.Json;
 using Microsoft.Extensions.Logging;
 using OllamaRouter.Serialization;
@@ -108,7 +109,7 @@ public sealed partial class RecommendationStore : IRecommendationStore
     }
 
     /// <inheritdoc/>
-    public bool TryGetModelProfile(string modelName, out ModelNodeProfile? profile)
+    public bool TryGetModelProfile(string modelName, [NotNullWhen(true)] out ModelNodeProfile? profile)
     {
         if (string.IsNullOrWhiteSpace(modelName))
         {

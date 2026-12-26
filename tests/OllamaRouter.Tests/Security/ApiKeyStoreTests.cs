@@ -339,7 +339,7 @@ public class ApiKeyStoreTests : IAsyncLifetime
         var root = (JsonObject)JsonNode.Parse(fileText)!;
         var keys = (JsonArray)root["keys"]!;
         var saltA = Convert.FromBase64String(keys![0]!["salt"]!.GetValue<string>()!);
-        var saltB = Convert.FromBase64String(keys[1]["salt"]!.GetValue<string>()!);
+        var saltB = Convert.FromBase64String(keys[1]!["salt"]!.GetValue<string>()!);
         Assert.Equal(ApiKeyCrypto.SaltByteLength, saltA.Length);
         Assert.Equal(ApiKeyCrypto.SaltByteLength, saltB.Length);
         Assert.False(

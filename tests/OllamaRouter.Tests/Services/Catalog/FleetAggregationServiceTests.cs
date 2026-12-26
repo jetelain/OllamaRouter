@@ -136,7 +136,7 @@ public class FleetAggregationServiceTests : IDisposable
 
         // First-encountered (higher-priority) target wins on the duplicate key.
         var shared = merged.Single(m => m?["name"]?.GetValue<string>() == "shared");
-        Assert.Equal(1, shared["size"]!.GetValue<long>());
+        Assert.Equal(1, shared!["size"]!.GetValue<long>());
     }
 
     [Fact]

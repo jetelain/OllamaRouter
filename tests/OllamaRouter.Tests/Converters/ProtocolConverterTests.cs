@@ -1037,7 +1037,7 @@ public partial class ProtocolConverterTests
             {"options": {"num_ctx": 32768, "repeat_penalty": 1.2, "keep_alive": "10m"}}
             """);
             Assert.NotNull(positive.AdditionalProperties);
-            Assert.Equal(1, positive.AdditionalProperties!.Count); // ONLY num_ctx is extracted
+            Assert.Single(positive.AdditionalProperties!); // ONLY num_ctx is extracted
             Assert.Equal(32768, Assert.IsType<int>(positive.AdditionalProperties["num_ctx"]));
 
             // Zero / negative / non-number values are dropped; an absent options object keeps a null dict.

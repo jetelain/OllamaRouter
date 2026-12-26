@@ -125,7 +125,7 @@ public class OllamaRoutingMiddlewareTests
             effectiveTargetAvailability.Object,
             effectiveTargetLiveness.Object,
             effectiveCapabilityEngine,
-            new TestOptionsMonitor<OllamaRouterOptions>(new OllamaRouterOptions { LocalUrl = "http://localhost:11435", RemoteUrl = "http://remote:11434" }),
+            new TestOptionsMonitor<OllamaRouterOptions>(new OllamaRouterOptions { Targets = [new OllamaTargetOptions { Name = "Local", Url = "http://localhost:11435" }, new OllamaTargetOptions { Name = "Remote", Url = "http://remote:11434" }] }),
             NullLogger<OllamaRoutingMiddleware>.Instance,
             CreateForwarder(next, forwarder).Object,
             streakTracker ?? new TargetFailureStreakService(),
@@ -1317,7 +1317,7 @@ public class OllamaRoutingMiddlewareTests
 
     private static (OllamaRouterOptions Options, Microsoft.Extensions.Options.IOptionsMonitor<OllamaRouterOptions> OptionsWrapper) OptionsWithCloud(string? cloudModel)
     {
-        var options = new OllamaRouterOptions { LocalUrl = "http://localhost:11435", RemoteUrl = "http://remote:11434" };
+        var options = new OllamaRouterOptions { Targets = [new OllamaTargetOptions { Name = "Local", Url = "http://localhost:11435" }, new OllamaTargetOptions { Name = "Remote", Url = "http://remote:11434" }] };
         if (cloudModel is not null)
         {
             options.Models["llama3"] = new ModelThresholds { CloudModel = cloudModel };
@@ -1738,7 +1738,7 @@ public class OllamaRoutingMiddlewareTests
                 ["model_info"] = new JsonObject { ["qwen35.expert_count"] = 128 }
             });
 
-        var options = new OllamaRouterOptions { LocalUrl = "http://localhost:11435" };
+        var options = new OllamaRouterOptions();
         options.Targets.Add(new OllamaTargetOptions { Name = "Local", Url = "http://localhost:11435", MaxVramMB = 98304 });
 
         var captured = new string[1];
@@ -1795,7 +1795,7 @@ public class OllamaRoutingMiddlewareTests
                 }
             });
 
-        var options = new OllamaRouterOptions { LocalUrl = "http://localhost:11435" };
+        var options = new OllamaRouterOptions();
         options.Targets.Add(new OllamaTargetOptions { Name = "Local", Url = "http://localhost:11435", MaxVramMB = 98304 });
 
         var captured = new string[1];
@@ -1843,7 +1843,7 @@ public class OllamaRoutingMiddlewareTests
                 ["model_info"] = new JsonObject { ["general.parameter_count"] = 27_800_000_000L }
             });
 
-        var options = new OllamaRouterOptions { LocalUrl = "http://localhost:11435" };
+        var options = new OllamaRouterOptions();
         options.Targets.Add(new OllamaTargetOptions { Name = "Local", Url = "http://localhost:11435", MaxVramMB = 16384 });
 
         var captured = new string[1];
@@ -1887,7 +1887,7 @@ public class OllamaRoutingMiddlewareTests
                 ["model_info"] = new JsonObject { ["general.parameter_count"] = 27_800_000_000L }
             });
 
-        var options = new OllamaRouterOptions { LocalUrl = "http://localhost:11435" };
+        var options = new OllamaRouterOptions();
         options.Targets.Add(new OllamaTargetOptions { Name = "Local", Url = "http://localhost:11435", MaxVramMB = 16384 });
         options.DynamicContext.DenseClampEnabled = false;
 
@@ -1974,7 +1974,7 @@ public class OllamaRoutingMiddlewareTests
                 TargetCMax: 65536));
 
         var capabilityEngine = CreateCapabilityEngine(out _);
-        var options = new OllamaRouterOptions { RemoteUrl = "http://remoteserver:11434" };
+        var options = new OllamaRouterOptions();
         options.Targets.Add(new OllamaTargetOptions { Name = "Remote", Url = "http://remoteserver:11434", MaxVramMB = 98304 });
 
         var captured = new string[1];
@@ -2015,7 +2015,7 @@ public class OllamaRoutingMiddlewareTests
                 IsFallback: false));
 
         var capabilityEngine = CreateCapabilityEngine(out _);
-        var options = new OllamaRouterOptions { LocalUrl = "http://localhost:11434" };
+        var options = new OllamaRouterOptions();
         options.Targets.Add(new OllamaTargetOptions { Name = "Local", Url = "http://localhost:11434" });
 
         var captured = new string[1];
@@ -2056,8 +2056,11 @@ public class OllamaRoutingMiddlewareTests
         var (availability, liveness) = OnlineMocks();
         var options = new OllamaRouterOptions
         {
-            LocalUrl = FailoverLocalUrl,
-            RemoteUrl = FailoverRemoteUrl,
+            Targets =
+            [
+                new OllamaTargetOptions { Name = "Local", Url = FailoverLocalUrl },
+                new OllamaTargetOptions { Name = "Remote", Url = FailoverRemoteUrl }
+            ],
             CloudOverflow = new CloudOverflowOptions { Enabled = true, DefaultModel = "cloud-model" }
         };
 
@@ -2109,7 +2112,7 @@ public class OllamaRoutingMiddlewareTests
             .Setup(c => c.GetShowAsync(It.IsAny<string?>(), It.IsAny<string>(), It.IsAny<CancellationToken>()))
             .ReturnsAsync(new JsonObject { ["model_info"] = new JsonObject { ["qwen35.expert_count"] = 128 } });
 
-        var options = new OllamaRouterOptions { LocalUrl = "http://localhost:11435" };
+        var options = new OllamaRouterOptions { Targets = [new OllamaTargetOptions { Name = "Local", Url = "http://localhost:11435" }] };
 
         var captured = new string[1];
         var sut = CreateSizingSut(
@@ -2146,7 +2149,7 @@ public class OllamaRoutingMiddlewareTests
 
         var capabilityEngine = CreateCapabilityEngine(out var catalogClient);
 
-        var options = new OllamaRouterOptions { LocalUrl = "http://localhost:11435" };
+        var options = new OllamaRouterOptions { Targets = [new OllamaTargetOptions { Name = "Local", Url = "http://localhost:11435" }] };
         options.DynamicContext.Enabled = false;
 
         var captured = new string[1];
@@ -2186,7 +2189,7 @@ public class OllamaRoutingMiddlewareTests
 
         var capabilityEngine = CreateCapabilityEngine(out var catalogClient);
 
-        var options = new OllamaRouterOptions { LocalUrl = "http://localhost:11435" };
+        var options = new OllamaRouterOptions { Targets = [new OllamaTargetOptions { Name = "Local", Url = "http://localhost:11435" }] };
 
         var captured = new string[1];
         // Task #214: a LOOSE (digest-null) catalog cache — the dispatch loop's new secondary
@@ -2230,7 +2233,7 @@ public class OllamaRoutingMiddlewareTests
 
         var capabilityEngine = CreateCapabilityEngine(out var catalogClient);
 
-        var options = new OllamaRouterOptions { LocalUrl = "http://localhost:11435", RemoteUrl = "http://remote:11434" };
+        var options = new OllamaRouterOptions { Targets = [new OllamaTargetOptions { Name = "Local", Url = "http://localhost:11435" }, new OllamaTargetOptions { Name = "Remote", Url = "http://remote:11434" }] };
         options.Models["llama3"] = new ModelThresholds { CloudModel = "llama3-cloud" };
 
         var captured = new string[1];
@@ -2285,7 +2288,7 @@ public class OllamaRoutingMiddlewareTests
 
         var capabilityEngine = CreateCapabilityEngine(out var catalogClient);
 
-        var options = new OllamaRouterOptions { LocalUrl = "http://localhost:11435" };
+        var options = new OllamaRouterOptions { Targets = [new OllamaTargetOptions { Name = "Local", Url = "http://localhost:11435" }] };
 
         var captured = new string[1];
         // The instance is unreachable/empty: the catalog digest is "" → permissive pass-through.
@@ -2332,7 +2335,7 @@ public class OllamaRoutingMiddlewareTests
                 ["model_info"] = new JsonObject { ["general.parameter_count"] = 4_000_000_000L }
             });
 
-        var options = new OllamaRouterOptions { LocalUrl = "http://localhost:11435" };
+        var options = new OllamaRouterOptions { Targets = [new OllamaTargetOptions { Name = "Local", Url = "http://localhost:11435" }] };
 
         var captured = new string[1];
         var sut = CreateSizingSut(
@@ -2532,7 +2535,14 @@ public class OllamaRoutingMiddlewareTests
     }
 
     private static OllamaRouterOptions TwoTargetOptions() =>
-        new() { LocalUrl = FailoverLocalUrl, RemoteUrl = FailoverRemoteUrl };
+        new()
+        {
+            Targets =
+            [
+                new OllamaTargetOptions { Name = "Local", Url = FailoverLocalUrl },
+                new OllamaTargetOptions { Name = "Remote", Url = FailoverRemoteUrl }
+            ]
+        };
 
     // 1. Uncommitted failover: first attempt fails before commit → body rewound → second attempt 200.
     [Fact]
@@ -3499,7 +3509,7 @@ public class OllamaRoutingMiddlewareTests
 
         var sut = CreateSut(_ => Task.CompletedTask, tokenEstimator, routingDecisionService,
             sessionAffinity: new SessionAffinityService(
-                new TestOptionsMonitor<OllamaRouterOptions>(new OllamaRouterOptions { LocalUrl = "http://localhost:11435", RemoteUrl = "http://remote:11434" }),
+                new TestOptionsMonitor<OllamaRouterOptions>(new OllamaRouterOptions { Targets = [new OllamaTargetOptions { Name = "Local", Url = "http://localhost:11435" }, new OllamaTargetOptions { Name = "Remote", Url = "http://remote:11434" }] }),
                 NullLogger<SessionAffinityService>.Instance));
 
         await sut.InvokeAsync(context);
@@ -3527,7 +3537,7 @@ public class OllamaRoutingMiddlewareTests
 
         var sut = CreateSut(_ => Task.CompletedTask, tokenEstimator, routingDecisionService,
             sessionAffinity: new SessionAffinityService(
-                new TestOptionsMonitor<OllamaRouterOptions>(new OllamaRouterOptions { LocalUrl = "http://localhost:11435", RemoteUrl = "http://remote:11434" }),
+                new TestOptionsMonitor<OllamaRouterOptions>(new OllamaRouterOptions { Targets = [new OllamaTargetOptions { Name = "Local", Url = "http://localhost:11435" }, new OllamaTargetOptions { Name = "Remote", Url = "http://remote:11434" }] }),
                 NullLogger<SessionAffinityService>.Instance));
 
         await sut.InvokeAsync(context);
@@ -3553,7 +3563,7 @@ public class OllamaRoutingMiddlewareTests
 
         var sut = CreateSut(_ => Task.CompletedTask, tokenEstimator, routingDecisionService,
             sessionAffinity: new SessionAffinityService(
-                new TestOptionsMonitor<OllamaRouterOptions>(new OllamaRouterOptions { LocalUrl = "http://localhost:11435", RemoteUrl = "http://remote:11434" }),
+                new TestOptionsMonitor<OllamaRouterOptions>(new OllamaRouterOptions { Targets = [new OllamaTargetOptions { Name = "Local", Url = "http://localhost:11435" }, new OllamaTargetOptions { Name = "Remote", Url = "http://remote:11434" }] }),
                 NullLogger<SessionAffinityService>.Instance));
 
         await sut.InvokeAsync(context);
@@ -3580,7 +3590,7 @@ public class OllamaRoutingMiddlewareTests
         // still use the legacy overload and emit no session response header.
         var sut = CreateSut(_ => Task.CompletedTask, tokenEstimator, routingDecisionService,
             sessionAffinity: new SessionAffinityService(
-                new TestOptionsMonitor<OllamaRouterOptions>(new OllamaRouterOptions { LocalUrl = "http://localhost:11435", RemoteUrl = "http://remote:11434" }),
+                new TestOptionsMonitor<OllamaRouterOptions>(new OllamaRouterOptions { Targets = [new OllamaTargetOptions { Name = "Local", Url = "http://localhost:11435" }, new OllamaTargetOptions { Name = "Remote", Url = "http://remote:11434" }] }),
                 NullLogger<SessionAffinityService>.Instance));
 
         await sut.InvokeAsync(context);
@@ -3606,7 +3616,7 @@ public class OllamaRoutingMiddlewareTests
 
         var sut = CreateSut(_ => Task.CompletedTask, tokenEstimator, routingDecisionService,
             sessionAffinity: new SessionAffinityService(
-                new TestOptionsMonitor<OllamaRouterOptions>(new OllamaRouterOptions { LocalUrl = "http://localhost:11435", RemoteUrl = "http://remote:11434" }),
+                new TestOptionsMonitor<OllamaRouterOptions>(new OllamaRouterOptions { Targets = [new OllamaTargetOptions { Name = "Local", Url = "http://localhost:11435" }, new OllamaTargetOptions { Name = "Remote", Url = "http://remote:11434" }] }),
                 NullLogger<SessionAffinityService>.Instance));
 
         await sut.InvokeAsync(context);
@@ -3626,7 +3636,7 @@ public class OllamaRoutingMiddlewareTests
         // into both the middleware and observed here) holds the lease turn 1's winner set —
         // the same store the production decision service reads for the +150 bonus in turn 2.
         var affinity = new SessionAffinityService(
-            new TestOptionsMonitor<OllamaRouterOptions>(new OllamaRouterOptions { LocalUrl = "http://localhost:11435", RemoteUrl = "http://remote:11434" }),
+            new TestOptionsMonitor<OllamaRouterOptions>(new OllamaRouterOptions { Targets = [new OllamaTargetOptions { Name = "Local", Url = "http://localhost:11435" }, new OllamaTargetOptions { Name = "Remote", Url = "http://remote:11434" }] }),
             NullLogger<SessionAffinityService>.Instance);
         var tokenEstimator = new Mock<ITokenEstimator>();
         tokenEstimator.Setup(t => t.EstimateTokens(It.IsAny<IReadOnlyList<string>>())).Returns(100);

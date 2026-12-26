@@ -1,3 +1,5 @@
+using System.Diagnostics.CodeAnalysis;
+
 namespace OllamaRouter.Services.Recommendations;
 
 /// <summary>
@@ -58,7 +60,7 @@ public interface IRecommendationStore
     /// <see cref="NodeRoleProfile.BaselineContext"/> values for dynamic sizing (task #66);
     /// false when no recommendation is active for the model.
     /// </summary>
-    bool TryGetModelProfile(string modelName, out ModelNodeProfile? profile);
+    bool TryGetModelProfile(string modelName, [NotNullWhen(true)] out ModelNodeProfile? profile);
 
     /// <summary>
     /// Atomically swaps the active in-memory matrix (used by

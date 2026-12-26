@@ -416,8 +416,8 @@ public class RouterSessionUsageEndpointsTests
         Assert.Null(node["actualCloudCost"]);
         Assert.Null(node["cost"]);
         Assert.Null(node["perTarget"]!.AsArray()[0]!["cloudValue"]);
-        Assert.Null(node["perTarget"].AsArray()[0]!["electricityCost"]);
-        Assert.Null(node["perTarget"].AsArray()[0]!["savings"]);
+        Assert.Null(node["perTarget"]!.AsArray()[0]!["electricityCost"]);
+        Assert.Null(node["perTarget"]!.AsArray()[0]!["savings"]);
 
         // The list rows omit the new fields too (token totals always present).
         using var listResponse = await harness.Client.GetAsync("/api/router/monitor/sessions");

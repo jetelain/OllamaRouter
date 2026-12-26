@@ -391,7 +391,7 @@ public class AcceptanceMatrixScenarios
         var before = fleet.Daemons.Sum(d => d.ChatHits().Count);
 
         var sw = Stopwatch.StartNew();
-        var tasks = new List<Task<(HttpStatusCode Status, string? Body, string? Served, int? ContextSize, string? ContextMode)>>
+        var tasks = new List<Task<(HttpStatusCode Status, string Body, string? Served, int? ContextSize, string? ContextMode)>>
         {
             Task.Run(() => MeshTestHelpers.ChatAsync(r1, MeshCatalog.MoeModel, 16)),
             Task.Run(() => MeshTestHelpers.ChatAsync(r2, MeshCatalog.MoeModel, 16)),

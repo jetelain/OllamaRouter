@@ -279,10 +279,6 @@ internal static class RouterOpenApiDocumentTransformer
     {
         var schema = await context.GetOrCreateSchemaAsync(
             type, null, cancellationToken).ConfigureAwait(false);
-        if (schema is OpenApiSchemaReference)
-        {
-            return schema;
-        }
 
         var components = document.Components ??= new OpenApiComponents();
         components.Schemas ??= new Dictionary<string, IOpenApiSchema>();
@@ -676,14 +672,14 @@ internal static class RouterOpenApiDocumentTransformer
             ["GET /api/router/recommendations"] = new(typeof(FleetRecommendations),
                 [("200", typeof(FleetRecommendations), "The live role recommendation matrix (role → NATIVE model + per-node context ceilings + MoE baselines); stable empty shape (generatedAt null, empty roles/models) when nothing is active — read-only, no key required in default mode.")]),
 
-            ["POST /api/router/recommendations/generate"] = new RouterOperationSpec(null,
+            ["POST /api/router/recommendations/generate"] = new(typeof(RouterRecommendationsGeneratedResponse),
                 responses:
                 [
                     ("200", typeof(RouterRecommendationsGeneratedResponse), "Recomputed from the benchmark results + fleet hardware profiles, persisted to <stateDir>/recommended.json (atomic write) and activated in the live store — the Stage-1 ceilings + dense clamp/inject + MoE baseline take effect immediately."),
                     ("409", typeof(OllamaErrorResponse), "no benchmark results available; run POST /api/router/benchmark first")
                 ]),
 
-            ["POST /api/router/recommendations/apply"] = new RouterOperationSpec(null,
+            ["POST /api/router/recommendations/apply"] = new(typeof(RouterRecommendationsAppliedResponse),
                 responses:
                 [
                     ("200", typeof(RouterRecommendationsAppliedResponse), "Idempotent re-activation of <stateDir>/recommended.json into the live store (after a manual edit, a fleet/target change, or a router restart); reports the per-target ceilings now enforced."),

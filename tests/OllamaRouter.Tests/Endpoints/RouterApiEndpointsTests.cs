@@ -106,7 +106,7 @@ public class RouterApiEndpointsTests
         var liveness = livenessEntries is null
             ? null
             : new Mock<ITargetLivenessService>();
-        if (liveness is not null)
+        if (liveness is not null && livenessEntries is not null)
         {
             liveness.Setup(l => l.GetEntries()).Returns(livenessEntries);
         }
@@ -114,7 +114,7 @@ public class RouterApiEndpointsTests
         var tracker = executionStates is null
             ? null
             : new Mock<ITargetExecutionTracker>();
-        if (tracker is not null)
+        if (tracker is not null && executionStates is not null)
         {
             tracker
                 .Setup(t => t.GetState(It.IsAny<RoutingTarget>()))
@@ -256,8 +256,8 @@ public class RouterApiEndpointsTests
     private static TargetLivenessEntry Entry(RoutingTarget target, TargetLivenessState state, long? latencyMs = null) =>
         new(target, state, state == TargetLivenessState.Offline ? "connection error" : null, DateTimeOffset.UtcNow, latencyMs);
 
-    private static JsonNode? TargetItem(JsonNode root, string name) =>
-        root["targets"]!.AsArray().First(node => node!["name"]!.ToString() == name)!;
+    private static JsonNode TargetItem(JsonNode? root, string name) =>
+        root!["targets"]!.AsArray().First(node => node!["name"]!.ToString() == name)!;
 
     // ------------------------------------------------------------------
     //  GET /api/router/info
@@ -329,7 +329,7 @@ public class RouterApiEndpointsTests
     {
         var options = new OllamaRouterOptions
         {
-            LocalUrl = "http://127.0.0.1:11435",
+            Targets = [new OllamaTargetOptions { Name = "Local", Url = "http://127.0.0.1:11435" }],
             CloudOverflow = { Enabled = true }
         };
         await using var harness = await CreateTestAppAsync(
@@ -346,7 +346,7 @@ public class RouterApiEndpointsTests
         using var response = await harness.Client.GetAsync("/api/router/info");
         var node = JsonNode.Parse(await response.Content.ReadAsStringAsync());
 
-        // 1 synthesized "Local" target (catalog says it has models) + Cloud (enabled).
+        // 1 configured "Local" target (catalog says it has models) + Cloud (enabled).
         Assert.Equal(System.Net.HttpStatusCode.OK, response.StatusCode);
         Assert.Equal("2", node!["fleet"]!["totalTargets"]!.ToString());
         Assert.Equal("2", node["fleet"]!["onlineTargets"]!.ToString());
@@ -617,7 +617,7 @@ public class RouterApiEndpointsTests
         var desktop = TargetItem(node, "Desktop");
         Assert.Equal(900, desktop["preload"]!["keepAliveSeconds"]!.GetValue<int>());
         Assert.Equal("class", desktop["preload"]!["keepAliveSource"]!.ToString());
-        Assert.Equal(900, desktop["preload"]!["keepAliveSeconds"].GetValue<int>()); // equals GetEffectivePreloadKeepAliveSeconds
+        Assert.Equal(900, desktop["preload"]!["keepAliveSeconds"]!.GetValue<int>()); // equals GetEffectivePreloadKeepAliveSeconds
         var desktopResident = desktop["execution"]!["residentModels"]!.AsArray().Select(n => n!.ToString()).ToArray();
         Assert.Equal(["llama3:8b", "qwen:2b"], desktopResident);
         Assert.Equal("llama3:8b", desktop["execution"]!["activeModel"]!.ToString());
@@ -824,7 +824,7 @@ public class RouterApiEndpointsTests
         var local = TargetItem(node, "Local");
         Assert.Equal("Nvidia", local["hardware"]!["gpuVendor"]!.ToString());
         Assert.Equal("GeForce RTX 4080", local["hardware"]!["gpuName"]!.ToString());
-        Assert.Equal(1, local["hardware"]!["devices"]!.AsArray().Count);
+        Assert.Single(local["hardware"]!["devices"]!.AsArray());
 
         var workbench = TargetItem(node, "Workbench");
         Assert.Equal("Unknown", workbench["hardware"]!["gpuVendor"]!.ToString());
@@ -834,7 +834,7 @@ public class RouterApiEndpointsTests
         var server = TargetItem(node, "Server");
         Assert.Equal("Nvidia", server["hardware"]!["gpuVendor"]!.ToString());
         Assert.Equal("RTX 4090", server["hardware"]!["gpuName"]!.ToString());
-        Assert.Equal(1, server["hardware"]!["devices"]!.AsArray().Count);
+        Assert.Single(server["hardware"]!["devices"]!.AsArray());
 
         // The GPU CLI snapshot is NEVER probed during /api/router/fleet.
         harness.GpuVramProvider!.Verify(

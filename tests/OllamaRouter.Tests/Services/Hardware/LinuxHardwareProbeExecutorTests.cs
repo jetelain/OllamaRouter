@@ -488,7 +488,8 @@ public class LinuxHardwareProbeExecutorTests
         var result = await executor.ProbeLocalAsync();
 
         Assert.Null(result.Profile);
-        Assert.EndsWith("root-cause-at-the-tail", result.Error!, StringComparison.Ordinal);
+        Assert.NotNull(result.Error);
+        Assert.EndsWith("root-cause-at-the-tail", result.Error, StringComparison.Ordinal);
         // The stderr tail is capped at ~512 chars (plus the short error prefix).
         var xCount = result.Error.Count(c => c == 'x');
         Assert.True(xCount <= 512, $"stderr tail must be capped at 512 chars, got {xCount} leading 'x' chars");

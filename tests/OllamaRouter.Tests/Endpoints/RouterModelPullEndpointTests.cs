@@ -83,7 +83,7 @@ public class RouterModelPullEndpointTests
             var path = request.RequestUri!.AbsolutePath;
             if (path == "/api/pull")
             {
-                PullRequestBody = await request.Content.ReadAsStringAsync(cancellationToken);
+                PullRequestBody = await request.Content!.ReadAsStringAsync(cancellationToken);
                 if (PullErrorResponse is { } error)
                 {
                     return new HttpResponseMessage(error.Status)
@@ -109,7 +109,7 @@ public class RouterModelPullEndpointTests
 
             if (path == "/api/create")
             {
-                CreateRequestBody = await request.Content.ReadAsStringAsync(cancellationToken);
+                CreateRequestBody = await request.Content!.ReadAsStringAsync(cancellationToken);
                 return new HttpResponseMessage(CreateResponse.Status)
                 {
                     Content = new StringContent(CreateResponse.Body, Encoding.UTF8, "application/json")

@@ -10,6 +10,7 @@ public class OllamaRouterOptionsTests
     [Fact]
     public void GetEffectiveTargets_ConfiguredFleet_PassesThroughInOrderAndSkipsInvalidEntries()
     {
+#pragma warning disable CS0618
         var options = new OllamaRouterOptions
         {
             LocalUrl = "http://127.0.0.1:11435",
@@ -22,6 +23,7 @@ public class OllamaRouterOptionsTests
                 new OllamaTargetOptions { Name = "server1", Url = "http://aiserver.local:11434" }
             ]
         };
+#pragma warning restore CS0618
 
         var effective = options.GetEffectiveTargets();
 
@@ -42,6 +44,7 @@ public class OllamaRouterOptionsTests
     [Fact]
     public void GetEffectiveTargets_LegacyConfig_SynthesizesLocalAndRemoteOnly()
     {
+#pragma warning disable CS0618
         var options = new OllamaRouterOptions
         {
             LocalUrl = "http://127.0.0.1:11435",
@@ -59,15 +62,18 @@ public class OllamaRouterOptionsTests
         }
         Assert.Equal(options.LocalUrl, effective[0].Url);
         Assert.Equal(options.RemoteUrl, effective[1].Url);
+#pragma warning restore CS0618
     }
 
     [Fact]
     public void GetEffectiveTargets_LegacyConfigWithOnlyLocalUrl_SynthesizesLocalOnly()
     {
+#pragma warning disable CS0618
         var options = new OllamaRouterOptions
         {
             LocalUrl = "http://127.0.0.1:11435"
         };
+#pragma warning restore CS0618
 
         var effective = options.GetEffectiveTargets();
 
@@ -79,10 +85,12 @@ public class OllamaRouterOptionsTests
     [Fact]
     public void GetEffectiveTargets_LegacyConfigWithOnlyRemoteUrl_SynthesizesRemoteOnly()
     {
+#pragma warning disable CS0618
         var options = new OllamaRouterOptions
         {
             RemoteUrl = "http://aiserver.local:11434"
         };
+#pragma warning restore CS0618
 
         var effective = options.GetEffectiveTargets();
 
@@ -462,11 +470,13 @@ public class OllamaRouterOptionsTests
     [Fact]
     public void GetEffectiveTargets_LegacyConfig_SynthesizedTargetsKeepDefaultSpeedFactor()
     {
+#pragma warning disable CS0618
         var options = new OllamaRouterOptions
         {
             LocalUrl = "http://127.0.0.1:11435",
             RemoteUrl = "http://aiserver.local:11434"
         };
+#pragma warning restore CS0618
 
         var effective = options.GetEffectiveTargets();
 

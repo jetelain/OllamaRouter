@@ -219,7 +219,7 @@ public class SessionUsageStoreTests
     }
 
     [Fact]
-    public void Record_ConcurrentCalls_YieldExactTotals_NoLostUpdates_NoCorruption()
+    public async Task Record_ConcurrentCalls_YieldExactTotals_NoLostUpdates_NoCorruption()
     {
         var store = CreateStore(maxSessions: 1000);
         const int threads = 8;
@@ -236,7 +236,7 @@ public class SessionUsageStoreTests
                 }
             }))
             .ToArray();
-        Task.WaitAll(tasks);
+        await Task.WhenAll(tasks);
 
         Assert.Equal(1, store.Count);
         var totals = store.TryGetSession("shared")!.ByTarget[(RoutingTarget)"desktop"];

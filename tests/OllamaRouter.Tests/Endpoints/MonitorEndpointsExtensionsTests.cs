@@ -87,7 +87,9 @@ public class MonitorEndpointsExtensionsTests
         builder.Services.AddSingleton(mocks.ModelCatalogCache.Object);
         builder.Services.AddSingleton<IOptionsMonitor<OllamaRouterOptions>>(new TestOptionsMonitor<OllamaRouterOptions>(options ?? new OllamaRouterOptions
         {
-            LocalUrl = localUrl,
+            Targets = string.IsNullOrWhiteSpace(localUrl)
+                ? []
+                : [new OllamaTargetOptions { Name = "Local", Url = localUrl }],
             Pricing = pricing
         }));
 
@@ -2211,7 +2213,7 @@ public class MonitorEndpointsExtensionsTests
     {
         var options = new OllamaRouterOptions
         {
-            LocalUrl = "http://127.0.0.1:11435",
+            Targets = [new OllamaTargetOptions { Name = "Local", Url = "http://127.0.0.1:11435" }],
             MaxConsecutiveFailures = 3, // default 60 s cooldown
             FailureStreakCooldownSeconds = 60
         };

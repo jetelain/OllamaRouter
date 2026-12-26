@@ -167,7 +167,7 @@ public sealed class InstallTargetsStepViewModelTests
 
         await step.OnStepEnteredAsync();
         Assert.Equal(["Gamma"], Names(step));
-        Assert.Equal(1, step.Rows.Select(r => r.Name).Distinct(StringComparer.OrdinalIgnoreCase).Count());
+        Assert.Single(step.Rows.Select(r => r.Name).Distinct(StringComparer.OrdinalIgnoreCase));
         Assert.False(step.IsFetching);
     }
 
@@ -325,7 +325,7 @@ public sealed class InstallTargetsStepViewModelTests
 
         // A SECOND step entry fires NO further probes (every row is known now).
         await step.OnStepEnteredAsync();
-        Assert.Equal(1, fake.ProbeCalls.Count);
+        Assert.Single(fake.ProbeCalls);
     }
 
     [Fact]
@@ -358,7 +358,7 @@ public sealed class InstallTargetsStepViewModelTests
         Assert.Equal(DefaultProbeLine, alpha.HardwareText); // updated in place
         Assert.False(alpha.ShowReprobe);
         Assert.Null(step.Error);
-        Assert.Equal(1, fake.ProbeCalls.Count);
+        Assert.Single(fake.ProbeCalls);
     }
 
     [Fact]
@@ -406,7 +406,7 @@ public sealed class InstallTargetsStepViewModelTests
         var alpha = step.Rows.Single(r => r.Name == "Alpha");
         Assert.True(alpha.ShowReprobe);
         Assert.Equal("CPU · BW 1 GB/s", alpha.HardwareText);
-        Assert.Equal(1, fake.ProbeCalls.Count);
+        Assert.Single(fake.ProbeCalls);
 
         // The manual re-probe (the row's affordance) triggers a SECOND probe call with the
         // busy state applied…

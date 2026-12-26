@@ -10,8 +10,11 @@ public class OllamaReverseProxyConfigTests
     {
         var options = new OllamaRouterOptions
         {
-            LocalUrl = "http://127.0.0.1:11435",
-            RemoteUrl = "http://aiserver.local:11434"
+            Targets =
+            [
+                new OllamaTargetOptions { Name = "Local", Url = "http://127.0.0.1:11435" },
+                new OllamaTargetOptions { Name = "Remote", Url = "http://aiserver.local:11434" }
+            ]
         };
 
         var (routes, clusters) = OllamaReverseProxyConfig.Build(options);
@@ -25,8 +28,11 @@ public class OllamaReverseProxyConfigTests
     {
         var options = new OllamaRouterOptions
         {
-            LocalUrl = "http://127.0.0.1:11435",
-            RemoteUrl = "http://aiserver.local:11434"
+            Targets =
+            [
+                new OllamaTargetOptions { Name = "Local", Url = "http://127.0.0.1:11435" },
+                new OllamaTargetOptions { Name = "Remote", Url = "http://aiserver.local:11434" }
+            ]
         };
 
         var (routes, _) = OllamaReverseProxyConfig.Build(options);
@@ -44,16 +50,21 @@ public class OllamaReverseProxyConfigTests
     [Fact]
     public void Build_ClustersUseConfiguredAddresses()
     {
+        const string localUrl = "http://127.0.0.1:11435";
+        const string remoteUrl = "http://aiserver.local:11434";
         var options = new OllamaRouterOptions
         {
-            LocalUrl = "http://127.0.0.1:11435",
-            RemoteUrl = "http://aiserver.local:11434"
+            Targets =
+            [
+                new OllamaTargetOptions { Name = "Local", Url = localUrl },
+                new OllamaTargetOptions { Name = "Remote", Url = remoteUrl }
+            ]
         };
 
         var (_, clusters) = OllamaReverseProxyConfig.Build(options);
 
-        var localCluster = Assert.Single(clusters, c => c.Destinations!.Values.Any(d => d.Address == options.LocalUrl));
-        var remoteCluster = Assert.Single(clusters, c => c.Destinations!.Values.Any(d => d.Address == options.RemoteUrl));
+        var localCluster = Assert.Single(clusters, c => c.Destinations!.Values.Any(d => d.Address == localUrl));
+        var remoteCluster = Assert.Single(clusters, c => c.Destinations!.Values.Any(d => d.Address == remoteUrl));
         Assert.NotEqual(localCluster.ClusterId, remoteCluster.ClusterId);
     }
 

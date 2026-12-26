@@ -568,7 +568,7 @@ public class RouterCartographyEndpointsTests
         var detailRoot = (JsonObject)JsonNode.Parse(await detail.Content.ReadAsStringAsync())!;
 
         var detailTargets = detailRoot["targets"]!.AsArray()
-            .ToDictionary(n => n?["target"]?.ToString(), n => (JsonObject)n!, StringComparer.Ordinal);
+            .ToDictionary(n => n!["target"]!.GetValue<string>(), n => (JsonObject)n!, StringComparer.Ordinal);
 
         foreach (var target in new[] { "Local", "Server", "Laptop" })
         {

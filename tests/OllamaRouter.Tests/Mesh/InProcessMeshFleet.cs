@@ -213,7 +213,7 @@ public sealed class MeshRouter : IAsyncDisposable
         var addresses = app.Services
             .GetRequiredService<IServer>()
             .Features
-            .Get<IServerAddressesFeature>()
+            .Get<IServerAddressesFeature>()!
             .Addresses;
         return addresses.First(a => a.StartsWith("http://", StringComparison.OrdinalIgnoreCase));
     }

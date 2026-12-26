@@ -183,7 +183,7 @@ public sealed class ModelPreloadService : IModelPreloadService
             : contextIntentTokens is null
                 ? ", node default context preserved (soft intent)"
                 : ", node default context preserved (node default covers intent)";
-        var reason = $"selected {selected.Name}: in-flight {winner.InFlightRequests}, context ceiling {winner.ContextCeiling} covers intent {intent} tokens, keep_alive {appliedKeepAlive}{numCtxClause}";
+        var reason = $"selected {selected.Name}: in-flight {winner?.InFlightRequests ?? 0}, context ceiling {winner?.ContextCeiling ?? selection.SelectedCeiling!.Value} covers intent {intent} tokens, keep_alive {appliedKeepAlive}{numCtxClause}";
         _logger.LogInformation(
             "Preload '{Model}' on '{Target}' (keep_alive {KeepAlive}, num_ctx {NumCtx}): accepted={Accepted}, residency={Residency}, {Duration} ms",
             resolvedName, selected.Name, appliedKeepAlive, appliedNumCtx?.ToString(CultureInfo.InvariantCulture) ?? "node-default", loadAccepted, residencyConfirmed, durationMs);

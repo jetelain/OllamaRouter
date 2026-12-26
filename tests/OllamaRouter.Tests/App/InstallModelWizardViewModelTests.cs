@@ -369,7 +369,7 @@ public sealed class InstallModelWizardViewModelTests
         Assert.Equal("Cancelled", vm.ReviewStep.RunResultText);
         Assert.True(vm.ReviewStep.RunCompleted);
         Assert.True(vm.DoneCommand.CanExecute(null));
-        Assert.Equal(1, fake.PullCalls.Count); // the second target never started
+        Assert.Single(fake.PullCalls); // the second target never started
 
         await vm.DisposeAsync();
     }

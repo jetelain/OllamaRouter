@@ -384,7 +384,14 @@ public class LocalClientIdentityResolverTests
         try
         {
             services.AddOllamaRouter(
-                new OllamaRouterOptions { LocalUrl = "http://localhost:11434", RemoteUrl = "http://remote:11434" },
+                new OllamaRouterOptions
+                {
+                    Targets =
+                    [
+                        new OllamaTargetOptions { Name = "Local", Url = "http://localhost:11434" },
+                        new OllamaTargetOptions { Name = "Remote", Url = "http://remote:11434" }
+                    ]
+                },
                 stateDirectory: stateDirectory);
 
             var descriptors = services

@@ -77,7 +77,7 @@ public class MeshPreloadScenarios
         Assert.True((bool)body["loadAccepted"]!);
         Assert.True((bool)body["residencyConfirmed"]!);
         var candidates = body["candidates"]!.AsArray();
-        Assert.False((bool)candidates.First(c => c!["target"]!.GetValue<string>() == "desktop")["eligible"]!);
+        Assert.False((bool)candidates.First(c => c!["target"]!.GetValue<string>() == "desktop")!["eligible"]!);
 
         // The load call hit ONLY the server daemon, WITHOUT options.num_ctx (the daemon keeps
         // its Modelfile default), and the daemon's /api/ps now reflects the residency.
@@ -129,7 +129,7 @@ public class MeshPreloadScenarios
             Assert.Equal(900, body["keepAliveSeconds"]!.GetValue<int>()); // desktop class default (15 min)
             var serverCandidate = body["candidates"]!.AsArray()
                 .First(c => c!["target"]!.GetValue<string>() == "server");
-            Assert.True((bool)serverCandidate["eligible"]!);
+            Assert.True((bool)serverCandidate!["eligible"]!);
             Assert.True((bool)serverCandidate["busy"]!);
 
             Assert.Empty(server.GenerateHits()); // the load never hit the busy node

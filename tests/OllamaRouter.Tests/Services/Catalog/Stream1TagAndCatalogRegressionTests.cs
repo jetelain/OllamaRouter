@@ -225,7 +225,7 @@ public class Stream1TagAndCatalogRegressionTests : IDisposable
 
         var targets = sut.GetFanOutTargets();
 
-        Assert.Equal(["Remote"], targets.Select(t => t.Name).ToArray());
+        Assert.Equal(["Remote"], targets.Select(t => t.Name!).ToArray());
     }
 
     [Fact]

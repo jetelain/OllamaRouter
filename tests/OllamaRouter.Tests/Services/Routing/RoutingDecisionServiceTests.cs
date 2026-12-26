@@ -62,7 +62,7 @@ public class RoutingDecisionServiceTests
         public Task<RoutingTarget> Decide(int tokens, string model, int? numCtx = null)
             => SUT.DecideWithEvaluationsAsync(tokens, model, numCtx, e => Evaluations.Add(e));
 
-        public Task<RoutingTarget> Decide(int tokens, string model, string sessionId)
+        public Task<RoutingTarget> Decide(int tokens, string model, string? sessionId)
             => SUT.DecideWithEvaluationsAsync(tokens, model, null, e => Evaluations.Add(e), sessionId: sessionId);
 
         public Task<RoutingDecisionResult> DecideDetailed(int tokens, string model, int? numCtx = null, string? sessionId = null)
@@ -187,7 +187,7 @@ public class RoutingDecisionServiceTests
                 .Returns((string? url, string model, CancellationToken _) =>
                 {
                     JsonObject? show = metaMap.Show(url ?? "", model) ?? new JsonObject();
-                    return Task.FromResult(show);
+                    return Task.FromResult<JsonObject?>(show);
                 });
 
             engine = new ModelCapabilityEngine(
@@ -680,12 +680,14 @@ public class RoutingDecisionServiceTests
     public async Task LegacyTwoTier_SynthesizedFleet_UnconfiguredModel_FirstDeclaredWins()
     {
         // No Targets configured; LocalUrl/RemoteUrl synthesize Local(16gb) + Remote(16gb).
+#pragma warning disable CS0618
         var options = new OllamaRouterOptions
         {
             LocalUrl = "http://127.0.0.1:11435",
             RemoteUrl = "http://aiserver.local:11434"
             // Models empty ⇒ the requested model is unconfigured (no thresholds).
         };
+#pragma warning restore CS0618
 
         var (h, _) = Build(
             options,

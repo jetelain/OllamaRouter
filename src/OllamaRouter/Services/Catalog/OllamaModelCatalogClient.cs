@@ -37,7 +37,7 @@ public sealed class OllamaModelCatalogClient(HttpClient httpClient, IHttpClientF
     /// <summary>
     /// The injected shared catalog client (the 4 s bound for every non-load catalog call).
     /// </summary>
-    internal HttpClient CatalogHttp { get; } = httpClient;
+    internal HttpClient CatalogHttp => httpClient;
 
     public async Task<JsonArray> GetMergedTagsAsync(string? localUrl, string? remoteUrl, CancellationToken cancellationToken = default)
     {

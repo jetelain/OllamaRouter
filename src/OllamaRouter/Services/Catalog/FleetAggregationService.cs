@@ -232,7 +232,7 @@ public sealed class FleetAggregationService(
 
         // The 500 ms budget expired or the fetch failed: serve the (possibly stale) cached
         // value when one exists, otherwise let the endpoint answer 502.
-        return memoryCache.TryGetValue<JsonObject>(cacheKey, out var staleShow) ? (JsonObject?)staleShow.DeepClone() : null;
+        return memoryCache.TryGetValue<JsonObject>(cacheKey, out var staleShow) && staleShow is not null ? (JsonObject?)staleShow.DeepClone() : null;
     }
 
     /// <summary>

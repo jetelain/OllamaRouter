@@ -252,10 +252,12 @@ public class AggregatedEndpointsTests
             Assert.Equal(3, modelsArray.Count);
 
             var llamaDesktop = modelsArray.Single(m => m?["pid"]?.GetValue<long>() == 10);
+            Assert.NotNull(llamaDesktop);
             Assert.Equal("Desktop", llamaDesktop["router_target"]?.GetValue<string>());
             Assert.Equal(1000, llamaDesktop["size_vram"]?.GetValue<long>());
 
             var llamaServer = modelsArray.Single(m => m?["pid"]?.GetValue<long>() == 90);
+            Assert.NotNull(llamaServer);
             Assert.Equal("Server", llamaServer["router_target"]?.GetValue<string>());
             Assert.Equal(4000, llamaServer["size_vram"]?.GetValue<long>());
         }

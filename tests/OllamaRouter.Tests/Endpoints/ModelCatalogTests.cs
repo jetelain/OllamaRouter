@@ -56,8 +56,11 @@ public class ModelCatalogTests
 
         var routerOptions = new OllamaRouterOptions
         {
-            LocalUrl = "http://127.0.0.1:11435",
-            RemoteUrl = "http://192.168.1.25:11434",
+            Targets =
+            [
+                new OllamaTargetOptions { Name = "Local", Url = "http://127.0.0.1:11435" },
+                new OllamaTargetOptions { Name = "Remote", Url = "http://192.168.1.25:11434" }
+            ],
             Models = models ?? new()
         };
 
@@ -131,6 +134,7 @@ public class ModelCatalogTests
             Assert.All(modelsArray, m => Assert.Null(m?["__router_source_target"]));
 
             var cloudEntry = modelsArray.Single(m => m?["name"]?.GetValue<string>() == "deepseek-v3.1:671b-cloud");
+            Assert.NotNull(cloudEntry);
             Assert.Equal(0, cloudEntry["size"]?.GetValue<long>());
             Assert.Equal("cloud", cloudEntry["details"]?["family"]?.GetValue<string>());
         }
@@ -178,6 +182,7 @@ public class ModelCatalogTests
             Assert.Equal(new[] { "llama3.2:latest", "qwen3:14b", "glm-5.3-flash:cloud" }, ids);
 
             var cloudEntry = dataArray.Single(m => m?["id"]?.GetValue<string>() == "glm-5.3-flash:cloud");
+            Assert.NotNull(cloudEntry);
             Assert.Equal("cloud", cloudEntry["owned_by"]?.GetValue<string>());
             Assert.Equal("model", cloudEntry["object"]?.GetValue<string>());
         }
@@ -264,9 +269,11 @@ public class ModelCatalogTests
             Assert.Equal(3, modelsArray.Count);
 
             var llamaOnRemote = modelsArray.Single(m => m?["pid"]?.GetValue<long>() == 900);
+            Assert.NotNull(llamaOnRemote);
             Assert.Equal("Remote", llamaOnRemote["router_target"]?.GetValue<string>());
             Assert.Equal(4000, llamaOnRemote["size_vram"]?.GetValue<long>());
             var llamaOnLocal = modelsArray.Single(m => m?["pid"]?.GetValue<long>() == 100);
+            Assert.NotNull(llamaOnLocal);
             Assert.Equal("Local", llamaOnLocal["router_target"]?.GetValue<string>());
             Assert.Equal(1000, llamaOnLocal["size_vram"]?.GetValue<long>());
         }

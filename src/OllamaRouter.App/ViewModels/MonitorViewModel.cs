@@ -337,7 +337,7 @@ public sealed partial class MonitorViewModel : RouterTabViewModel
     /// legend's natural width, so it can never drive horizontal overflow.
     /// </summary>
     public static IReadOnlyList<IReadOnlyList<MonitorUsageRatioItem>> BuildUsageRatioLegendRows(
-        IReadOnlyList<MonitorUsageRatioItem> items, int itemsPerRow = 2)
+        IReadOnlyList<MonitorUsageRatioItem>? items, int itemsPerRow = 2)
     {
         if (itemsPerRow < 1)
         {

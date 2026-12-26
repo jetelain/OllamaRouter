@@ -103,8 +103,11 @@ public class TargetLivenessServiceTests : IDisposable
         var client = new HttpClient(handler) { Timeout = probeTimeout ?? TimeSpan.FromSeconds(2) };
         var options = new TestOptionsMonitor<OllamaRouterOptions>(new OllamaRouterOptions
         {
-            LocalUrl = LocalUrl,
-            RemoteUrl = RemoteUrl,
+            Targets =
+            [
+                new OllamaTargetOptions { Name = "Local", Url = LocalUrl },
+                new OllamaTargetOptions { Name = "Remote", Url = RemoteUrl }
+            ],
             ResetStreakOnLivenessRecovery = resetStreakOnLivenessRecovery
         });
         var catalog = new CountingCatalogCache();
@@ -591,7 +594,10 @@ public class TargetLivenessServiceTests : IDisposable
         var port = ((IPEndPoint)listener.LocalEndpoint).Port;
         var url = $"http://127.0.0.1:{port}";
 
-        var options = new TestOptionsMonitor<OllamaRouterOptions>(new OllamaRouterOptions { LocalUrl = url });
+        var options = new TestOptionsMonitor<OllamaRouterOptions>(new OllamaRouterOptions
+        {
+            Targets = [new OllamaTargetOptions { Name = "Local", Url = url }]
+        });
         var catalog = new CountingCatalogCache();
         var client = new HttpClient { Timeout = TimeSpan.FromMilliseconds(300) };
         _clients.Add(client);
@@ -634,7 +640,10 @@ public class TargetLivenessServiceTests : IDisposable
             }
         });
 
-        var onlineOptions = new TestOptionsMonitor<OllamaRouterOptions>(new OllamaRouterOptions { LocalUrl = $"http://127.0.0.1:{okPort}" });
+        var onlineOptions = new TestOptionsMonitor<OllamaRouterOptions>(new OllamaRouterOptions
+        {
+            Targets = [new OllamaTargetOptions { Name = "Local", Url = $"http://127.0.0.1:{okPort}" }]
+        });
         var onlineSut = new TargetLivenessService(onlineOptions, catalog, client, NullLogger<TargetLivenessService>.Instance);
         var state = await onlineSut.EnsureKnownAsync(RoutingTarget.Local);
 
@@ -865,8 +874,11 @@ public class TargetLivenessServiceTests : IDisposable
         var client = new HttpClient(handler) { Timeout = TimeSpan.FromSeconds(2) };
         var options = new TestOptionsMonitor<OllamaRouterOptions>(new OllamaRouterOptions
         {
-            LocalUrl = LocalUrl,
-            RemoteUrl = RemoteUrl
+            Targets =
+            [
+                new OllamaTargetOptions { Name = "Local", Url = LocalUrl },
+                new OllamaTargetOptions { Name = "Remote", Url = RemoteUrl }
+            ]
         });
         var catalog = new CountingCatalogCache();
         var sut = new TargetLivenessService(

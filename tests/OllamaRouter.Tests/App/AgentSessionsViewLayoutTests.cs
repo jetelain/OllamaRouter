@@ -53,7 +53,7 @@ public sealed class AgentSessionsViewLayoutTests
             .Where(t => t is not null)
             .ToList();
 
-        Assert.Empty(texts.Where(t => t!.StartsWith("EST. COST", StringComparison.Ordinal)));
+        Assert.DoesNotContain(texts, t => t!.StartsWith("EST. COST", StringComparison.Ordinal));
     }
 
     [Fact]
@@ -235,8 +235,9 @@ public sealed class AgentSessionsViewLayoutTests
             s.Selector?.ToString() == "ListBox > ListBoxItem");
 
         var setter = style.Setters.OfType<Setter>().Single();
+        Assert.NotNull(setter.Property);
         Assert.Equal("Padding", setter.Property.Name);
-        Assert.Equal(new Thickness(0), (Thickness)setter.Value);
+        Assert.Equal(new Thickness(0), Assert.IsType<Thickness>(setter.Value));
     }
 
     [Fact]
@@ -592,6 +593,7 @@ public sealed class AgentSessionsViewLayoutTests
     {
         var template = Assert.IsType<DataTemplate>(itemsControl.ItemTemplate);
         var built = template.Build(null);
+        Assert.NotNull(built);
         return AllControls(built).OfType<Grid>().First();
     }
 

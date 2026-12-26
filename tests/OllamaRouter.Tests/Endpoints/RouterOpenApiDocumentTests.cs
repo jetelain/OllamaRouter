@@ -370,7 +370,7 @@ public class RouterOpenApiDocumentTests
         };
 
     private static string[] JsonObjectKeys(JsonObject obj) =>
-        ((IDictionary<string, JsonNode>)obj).Keys.ToArray();
+        ((IDictionary<string, JsonNode?>)obj).Keys.ToArray();
 
     private static async Task<JsonObject> FetchDocumentAsync(DocHarness harness)
     {
@@ -431,8 +431,7 @@ public class RouterOpenApiDocumentTests
 
         // The version MUST match the assembly informational version AND the version reported
         // by GET /api/router/info (same source: RouterApiEndpointsExtensions.GetRouterVersion).
-        var assemblyVersion = Assembly
-            .GetAssembly(typeof(RouterApiEndpointsExtensions))
+        var assemblyVersion = typeof(RouterApiEndpointsExtensions).Assembly
             .GetCustomAttribute<AssemblyInformationalVersionAttribute>()?.InformationalVersion;
         Assert.False(string.IsNullOrWhiteSpace(assemblyVersion));
         Assert.Equal(assemblyVersion, info["version"]?.GetValue<string>());

@@ -81,6 +81,7 @@ public class OllamaProcessLauncherTests
     [Fact]
     public void ResolveExpectedDaemonPort_NonLoopbackFirstTarget_FallsBackToLocalUrl()
     {
+#pragma warning disable CS0618
         var options = new OllamaRouterOptions
         {
             LocalUrl = "http://127.0.0.1:11435",
@@ -89,6 +90,7 @@ public class OllamaProcessLauncherTests
                 new OllamaTargetOptions { Name = "laptop", Url = "http://192.168.1.20:11435" }
             ]
         };
+#pragma warning restore CS0618
 
         Assert.Equal(11435, OllamaProcessLauncher.ResolveExpectedDaemonPort(options));
     }

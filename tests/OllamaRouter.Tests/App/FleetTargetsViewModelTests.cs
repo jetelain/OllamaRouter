@@ -768,7 +768,7 @@ public sealed class FleetTargetsViewModelTests : IAsyncLifetime
         // A further refresh fires NO auto-probe (GpuBox is profiled now; the others were
         // never eligible).
         await _viewModel.RefreshAsync();
-        Assert.Equal(1, _client.ProbeCalls.Count);
+        Assert.Single(_client.ProbeCalls);
     }
 
     [Fact]
@@ -784,7 +784,7 @@ public sealed class FleetTargetsViewModelTests : IAsyncLifetime
 
         // Tick 2 while the first probe is gated: deduped by the in-flight set — no second call.
         await _viewModel.RefreshAsync();
-        Assert.Equal(1, _client.ProbeCalls.Count);
+        Assert.Single(_client.ProbeCalls);
         Assert.True(_viewModel.Rows.Single(r => r.Name == "GpuBox").IsProbing); // carried by name
 
         gate.SetResult();
@@ -809,7 +809,7 @@ public sealed class FleetTargetsViewModelTests : IAsyncLifetime
         // auto calls.
         await _viewModel.RefreshAsync();
         await _viewModel.RefreshAsync();
-        Assert.Equal(1, _client.ProbeCalls.Count);
+        Assert.Single(_client.ProbeCalls);
 
         // A successful config save of that target LIFTS the suppression → the next refresh
         // auto-probes again (the ssh credential may have been fixed).

@@ -254,7 +254,7 @@ public sealed class ModelCatalogCacheService(
     {
         // GetAsync (no factory): a slot is created only by Set* (live success), so a
         // null miss must NOT create a persistent null entry.
-        return Task.FromResult(memoryCache.TryGetValue<JsonArray>(cacheKey, out var slot) ? (JsonArray?)slot.DeepClone() : null);
+        return Task.FromResult(memoryCache.TryGetValue<JsonArray>(cacheKey, out var slot) && slot is not null ? (JsonArray?)slot.DeepClone() : null);
     }
 
     private void SetStaleSlot(string cacheKey, JsonArray value)

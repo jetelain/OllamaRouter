@@ -1331,7 +1331,7 @@ public class HardwareProfileTests
     }
 
     [Fact]
-    public void GetProfile_CaseInsensitive_AndUnknownReturnsNull()
+    public async Task GetProfile_CaseInsensitive_AndUnknownReturnsNull()
     {
         using var state = new TempStateDir();
         var service = CreateService(state.Path);
@@ -1339,7 +1339,7 @@ public class HardwareProfileTests
             Array.Empty<GpuDeviceProfile>(), 1024, 25.6);
 
         Assert.Null(service.GetProfile("PEER")); // not stored yet
-        service.UpsertProfileAsync("Peer", profile).GetAwaiter().GetResult();
+        await service.UpsertProfileAsync("Peer", profile);
 
         Assert.Same(profile, service.GetProfile("peer"));
         Assert.Same(profile, service.GetProfile("pEeR"));

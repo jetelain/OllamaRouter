@@ -295,8 +295,8 @@ public sealed class RouterRecommendationEndpointsTests : IDisposable
         // basic/junior, Qwen3.8-27B:latest for the three expert roles).
         Assert.Equal(5, body?["roleCount"]?.GetValue<int>());
         Assert.Equal(2, body?["modelCount"]?.GetValue<int>());
-        Assert.Equal(["Desktop", "Aiserver"], body?["targets"]?.AsArray().Select(n => n.ToString()).ToList());
-        Assert.Equal("jetelain/Qwen3.8-27B:latest", body?["recommendations"]["roles"]["senior_developer"]["model"]?.GetValue<string>());
+        Assert.Equal(["Desktop", "Aiserver"], body?["targets"]?.AsArray().Select(n => n!.ToString()).ToList());
+        Assert.Equal("jetelain/Qwen3.8-27B:latest", body?["recommendations"]?["roles"]?["senior_developer"]?["model"]?.GetValue<string>());
         // Task #181: role + node aliases in the generate response...
         Assert.Equal("jetelain/Qwen3.8-27B:latest-256k", body?["recommendations"]?["roles"]?["senior_developer"]?["alias"]?.GetValue<string>());
         var generatedSeniorNodes = body?["recommendations"]?["roles"]?["senior_developer"]?["nodes"]?.AsArray()!;
@@ -311,7 +311,7 @@ public sealed class RouterRecommendationEndpointsTests : IDisposable
         // Activation happened: a subsequent GET returns the new matrix.
         using var get = await harness.Client.GetAsync("/api/router/recommendations");
         var getBody = JsonNode.Parse(await get.Content.ReadAsStringAsync());
-        Assert.Equal("jetelain/Qwen3.8-27B:latest", getBody?["roles"]["senior_developer"]["model"]?.GetValue<string>());
+        Assert.Equal("jetelain/Qwen3.8-27B:latest", getBody?["roles"]?["senior_developer"]?["model"]?.GetValue<string>());
         // Qwen3.6-35B-A3B:q4 wins basic/junior on BOTH nodes → the store ceiling lookup holds.
         Assert.True(harness.Store.TryGetNodeContextCeiling("Desktop", "jetelain/Qwen3.6-35B-A3B:q4", out var ceiling));
         Assert.Equal(262_144, ceiling);

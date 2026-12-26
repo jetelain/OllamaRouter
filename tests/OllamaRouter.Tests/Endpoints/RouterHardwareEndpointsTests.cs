@@ -180,7 +180,7 @@ public class RouterHardwareEndpointsTests
     private static string SshArgsFor(OllamaTargetOptions target) =>
         OllamaRouter.Services.Hardware.LinuxHardwareProbeExecutor.BuildSshArguments(
             target.SshUser!,
-            new Uri(target.Url).Host,
+            new Uri(target.Url!).Host,
             target.GetEffectiveSshPort(),
             Convert.ToBase64String(System.Text.Encoding.UTF8.GetBytes(
                 OllamaRouter.Services.Hardware.LinuxHardwareProbeScript.ScriptText)));
