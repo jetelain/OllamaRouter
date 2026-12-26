@@ -1,4 +1,5 @@
 using OllamaRouter.Tests.TestHelpers;
+using System.Diagnostics;
 using System.Net;
 using System.Net.Http.Json;
 using System.Reflection;
@@ -2215,15 +2216,18 @@ public class MonitorEndpointsExtensionsTests
             FailureStreakCooldownSeconds = 60
         };
         var streakService = new TargetFailureStreakService();
-        for (var i = 0; i < 4; i++)
-        {
-            streakService.RecordFailure(RoutingTarget.Local); // 4 > 3 ⇒ tripped (Open/"Cooldown")
-        }
 
         var (app, client, _) = await CreateTestAppAsync(options: options, streakService: streakService);
         try
         {
+            var elapsed = Stopwatch.StartNew();
+            for (var i = 0; i < 4; i++)
+            {
+                streakService.RecordFailure(RoutingTarget.Local); // 4 > 3 ⇒ tripped (Open/"Cooldown")
+            }
+
             var response = await client.GetAsync("/monitor/api");
+            elapsed.Stop();
             Assert.Equal(HttpStatusCode.OK, response.StatusCode);
             var json = (JsonObject)JsonNode.Parse(await response.Content.ReadAsStringAsync())!;
             var fleet = json["fleet"]!.AsArray();
@@ -2234,7 +2238,7 @@ public class MonitorEndpointsExtensionsTests
             Assert.Equal(4, local["failureStreak"]!.GetValue<int>());
             Assert.Equal("Cooldown", local["circuitState"]!.GetValue<string>());
             var remaining = local["cooldownRemainingSeconds"]!.GetValue<double>();
-            Assert.InRange(remaining, 55.0, 60.5);
+            Assert.InRange(remaining, Math.Max(1.0, 60.0 - elapsed.Elapsed.TotalSeconds - 2.0), 60.5);
 
             // Cloud pseudo-target row: always the degraded defaults.
             var cloud = fleet[1]!;

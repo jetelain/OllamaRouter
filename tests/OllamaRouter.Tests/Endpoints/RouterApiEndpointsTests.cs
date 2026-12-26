@@ -1,3 +1,4 @@
+using System.Diagnostics;
 using System.Net.Http.Json;
 using System.Text.Json.Nodes;
 using Microsoft.AspNetCore.Builder;
@@ -509,14 +510,17 @@ public class RouterApiEndpointsTests
         // Cloud pseudo-target → always the degraded defaults.
         var options = ThreeTargetOptions(maxConsecutiveFailures: 3); // default 60 s cooldown
         var streakService = new TargetFailureStreakService();
+
+        await using var harness = await CreateTestAppAsync(options, streakService: streakService);
+
+        var elapsed = Stopwatch.StartNew();
         for (var i = 0; i < 4; i++)
         {
             streakService.RecordFailure(RoutingTarget.Local); // 4 > 3 ⇒ tripped (Open/"Cooldown")
         }
 
-        await using var harness = await CreateTestAppAsync(options, streakService: streakService);
-
         using var response = await harness.Client.GetAsync("/api/router/fleet");
+        elapsed.Stop();
         Assert.Equal(System.Net.HttpStatusCode.OK, response.StatusCode);
         var node = JsonNode.Parse(await response.Content.ReadAsStringAsync())!;
 
@@ -524,7 +528,7 @@ public class RouterApiEndpointsTests
         Assert.Equal(4, local!["failureStreak"]!.GetValue<int>());
         Assert.Equal("Cooldown", local["circuitState"]!.GetValue<string>());
         var remaining = local["cooldownRemainingSeconds"]!.GetValue<double>();
-        Assert.InRange(remaining, 55.0, 60.5);
+        Assert.InRange(remaining, Math.Max(1.0, 60.0 - elapsed.Elapsed.TotalSeconds - 2.0), 60.5);
 
         var server = TargetItem(node, "Server");
         Assert.Equal(0, server!["failureStreak"]!.GetValue<int>());

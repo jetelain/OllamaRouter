@@ -1,4 +1,5 @@
 using OllamaRouter.Tests.TestHelpers;
+using System.Diagnostics;
 using System.Net;
 using System.Text.Json;
 using System.Text.Json.Nodes;
@@ -1002,16 +1003,18 @@ public class RouterCartographyEndpointsTests
         options.FailureStreakCooldownSeconds = 60;
         var streakService = new TargetFailureStreakService();
 
-        // Trip Server (4 > threshold 3) — record the failure right before the request so the
-        // remaining cooldown is measured against the same wall clock the service uses.
+        await using var harness = await StartStreakHarnessAsync(options, streakService);
+
+        // Trip Server (4 > threshold 3) after the host is up so startup delay doesn't eat
+        // into the 60 s cooldown tolerance band.
+        var elapsed = Stopwatch.StartNew();
         for (var i = 0; i < 4; i++)
         {
             streakService.RecordFailure(Server);
         }
 
-        await using var harness = await StartStreakHarnessAsync(options, streakService);
-
         using var response = await harness.Client.GetAsync("/api/router/cartography");
+        elapsed.Stop();
         Assert.Equal(HttpStatusCode.OK, response.StatusCode);
         var root = (JsonObject)JsonNode.Parse(await response.Content.ReadAsStringAsync())!;
 
@@ -1021,7 +1024,7 @@ public class RouterCartographyEndpointsTests
         Assert.Equal(4, serverNode["failureStreak"]!.GetValue<int>());
         Assert.Equal("Cooldown", serverNode["circuitState"]!.GetValue<string>());
         var remaining = serverNode["cooldownRemainingSeconds"]!.GetValue<double>();
-        Assert.InRange(remaining, 55.0, 60.5);
+        Assert.InRange(remaining, Math.Max(1.0, 60.0 - elapsed.Elapsed.TotalSeconds - 2.0), 60.5);
 
         // Clean node: streak 0, "Closed", cooldownRemainingSeconds omitted.
         var localNode = NodeNode(root, "Local")!;
