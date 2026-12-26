@@ -24,6 +24,11 @@ public sealed class FitTextToBrushConverter : IValueConverter
     {
         if (value is string s)
         {
+            if (s.Contains("CPU offload", StringComparison.OrdinalIgnoreCase))
+            {
+                return PrunedBrush;
+            }
+
             if (s.StartsWith("ctx", StringComparison.OrdinalIgnoreCase))
             {
                 return FitsBrush;

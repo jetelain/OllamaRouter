@@ -17,6 +17,7 @@
 
   <Color x:Key="NightCodeBorderSubtleColor">#2D3345</Color>
   <Color x:Key="NightCodeBorderMediumColor">#3B4256</Color>
+  <Color x:Key="NightCodeBorderStrongColor">#4E5A72</Color>
   <Color x:Key="NightCodeBorderFocusColor">#6366F1</Color>
   <Color x:Key="NightCodeBorderAccentColor">#596366F1</Color>
 
@@ -171,6 +172,7 @@
   <SolidColorBrush x:Key="ButtonDefaultPrimaryForeground" Color="{StaticResource NightCodeAccentIndigoLightTextColor}" />
   <SolidColorBrush x:Key="ButtonDefaultSecondaryForeground" Color="#5EEAD4" />
   <SolidColorBrush x:Key="ButtonDefaultTertiaryForeground" Color="{StaticResource NightCodeTextPrimaryColor}" />
+  <SolidColorBrush x:Key="ButtonDefaultForeground" Color="{StaticResource NightCodeTextPrimaryColor}" />
   <SolidColorBrush x:Key="ButtonDefaultSuccessForeground" Color="#34D399" />
   <SolidColorBrush x:Key="ButtonDefaultWarningForeground" Color="#FBBF24" />
   <SolidColorBrush x:Key="ButtonDefaultDangerForeground" Color="{StaticResource NightCodeAccentCrimsonLightTextColor}" />
@@ -178,7 +180,7 @@
   <SolidColorBrush x:Key="ButtonDefaultBackground" Color="{StaticResource NightCodeBgCardColor}" />
   <SolidColorBrush x:Key="ButtonDefaultPointeroverBackground" Color="{StaticResource NightCodeBgCardHoverColor}" />
   <SolidColorBrush x:Key="ButtonDefaultPressedBackground" Color="{StaticResource NightCodeBgElevatedColor}" />
-  <SolidColorBrush x:Key="ButtonDefaultBorderBrush" Color="{StaticResource NightCodeBorderSubtleColor}" />
+  <SolidColorBrush x:Key="ButtonDefaultBorderBrush" Color="{StaticResource NightCodeBorderStrongColor}" />
   <SolidColorBrush x:Key="ButtonDefaultPointeroverBorderBrush" Color="{StaticResource NightCodeBorderFocusColor}" />
   <SolidColorBrush x:Key="ButtonDefaultPressedBorderBrush" Color="{StaticResource NightCodeAccentIndigoHoverColor}" />
 

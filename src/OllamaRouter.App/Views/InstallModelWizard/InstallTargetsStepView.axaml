@@ -34,7 +34,7 @@
                    Foreground="{DynamicResource NightCodeAccentAmber}" />
       </Border>
 
-      <ProgressBar IsIndeterminate="True" IsVisible="{Binding IsFetching}" Height="4" />
+      <ProgressBar IsIndeterminate="{Binding IsFetching}" IsVisible="{Binding IsFetching}" Height="4" />
 
       <Border Padding="10,8"
               CornerRadius="6"

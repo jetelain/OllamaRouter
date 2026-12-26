@@ -989,7 +989,7 @@ public sealed class SetupWizardViewModelsTests
     // ==================================================================
 
     [Fact]
-    public async Task Step150_Install_Windows_PowershellInstallScript_UacElevated()
+    public async Task Step150_Install_Windows_PowershellInstallScript_PerUserNoElevation()
     {
         var h = new ConfigHarness(isWindows: true, isMacOS: false);
         var result = await h.Configurator.InstallOllamaAsync(CancellationToken.None);
@@ -1001,7 +1001,8 @@ public sealed class SetupWizardViewModelsTests
         Assert.Equal("powershell.exe", info.FileName);
         Assert.Equal("-NoProfile -ExecutionPolicy Bypass -Command \"irm https://ollama.com/install.ps1 | iex\"", info.Arguments);
         Assert.True(info.UseShellExecute);
-        Assert.Equal("runas", info.Verb);
+        Assert.True(string.IsNullOrEmpty(info.Verb));
+        Assert.Equal(System.Diagnostics.ProcessWindowStyle.Normal, info.WindowStyle);
         // An install runs ONLY the script: no env writes, no kills, no serve starts.
         Assert.Empty(h.EnvWrites);
         Assert.Empty(h.Kills);
@@ -1615,7 +1616,9 @@ public sealed class SetupWizardViewModelsTests
 
         await vm.InstallOllamaCommand.ExecuteAsync(CancellationToken.None);
 
-        Assert.Contains("installer finished", vm.Message!);
+        Assert.Contains("Ollama installed", vm.Message!);
+        Assert.DoesNotContain("detecting the new state", vm.Message!);
+        Assert.Equal(BannerSeverity.Success, vm.MessageSeverity);
         Assert.False(vm.MessageIsError);
         Assert.True(vm.OllamaInstalled); // the re-detect reflected the new state automatically
         Assert.False(vm.ShowInstallButton);
@@ -1623,6 +1626,55 @@ public sealed class SetupWizardViewModelsTests
         Assert.True(vm.UpdateOllamaCommand.CanExecute(null));
         Assert.False(vm.IsBusy);
         Assert.Equal(probesBefore + 1, h.ProbedPaths.Count); // the re-detect is exactly ONE detection
+    }
+
+    [Fact]
+    public async Task Uat4_NotInstalledButRunning_UpdatesDetectionTextAndHidesInstallWhenPortOk()
+    {
+        var (vm, h, _) = BuildEnvStep();
+        h.Detection = new OllamaDetection(false, null, true);
+        h.PortMap[LocalOllamaConfigurator.OllamaPort] = true;
+        await vm.RefreshAsync();
+
+        Assert.False(vm.OllamaInstalled);
+        Assert.True(vm.OllamaRunning);
+        Assert.Equal(OllamaPortStatus.Ok, vm.OllamaPortStatus);
+        Assert.Equal("Ollama is running (installed under another user or custom location)", vm.DetectionText);
+        Assert.False(vm.ShowInstallButton);
+        Assert.False(vm.InstallOllamaCommand.CanExecute(null));
+
+        // Running on wrong port: detection still explains running state, install remains available.
+        h.PortMap[LocalOllamaConfigurator.OllamaPort] = false;
+        h.PortMap[11434] = true;
+        await vm.RefreshAsync();
+        Assert.Equal(OllamaPortStatus.WrongPort, vm.OllamaPortStatus);
+        Assert.Equal("Ollama is running (installed under another user or custom location)", vm.DetectionText);
+        Assert.True(vm.ShowInstallButton);
+    }
+
+    [Fact]
+    public async Task Uat4_Install_PostInstallBannerReflectsDetectedOutcome_AndRecheckClearsBanner()
+    {
+        var (vm, h, _) = BuildEnvStep();
+        h.Detection = new OllamaDetection(false, null, false);
+        await vm.RefreshAsync();
+
+        h.Configurator.ScriptRunner = (info, _) =>
+        {
+            Assert.Equal(BannerSeverity.Info, vm.MessageSeverity);
+            h.Detection = new OllamaDetection(true, @"C:\Users\me\AppData\Local\Programs\Ollama\ollama.exe", true);
+            h.PortMap[LocalOllamaConfigurator.OllamaPort] = true;
+            return Task.FromResult(new ProcessRunResult(0, string.Empty, string.Empty));
+        };
+
+        await vm.InstallOllamaCommand.ExecuteAsync(CancellationToken.None);
+
+        Assert.Equal(BannerSeverity.Success, vm.MessageSeverity);
+        Assert.Contains("serving on :11435", vm.Message!);
+
+        await vm.RecheckCommand.ExecuteAsync(CancellationToken.None);
+        Assert.Null(vm.Message);
+        Assert.False(vm.HasMessage);
     }
 
     [Fact]
@@ -3514,14 +3566,14 @@ public sealed class SetupWizardViewModelsTests
         var local = vm.CandidateGroups.Single(g => g.Target == "Local");
         Assert.Equal("RTX 4090", local.GpuName);
         Assert.Equal("Fast memory: 24 GB", local.VramText);
-        Assert.Equal("BW: 1032192 MB/s", local.BandwidthText); // 1008 GB/s × 1024
+        Assert.Equal("BW: 1008 GB/s", local.BandwidthText);
         Assert.Null(local.Note);
         Assert.Equal("won't fit this node", local.Models.Single(m => m.Model == "qwen3.8:27b").FitText);
         Assert.Contains("8192", local.Models.Single(m => m.Model == "llama3:8b").FitText);
         var unified = vm.CandidateGroups.Single(g => g.Target == "Unified");
         Assert.Equal("Strix Halo", unified.GpuName);
         Assert.Equal("Fast memory: 91.2 GB", unified.VramText); // 93379 MB — NOT "512 MB" iGPU
-        Assert.Equal("BW: 349389 MB/s", unified.BandwidthText); // 341.2 GB/s × 1024
+        Assert.Equal("BW: 341.2 GB/s", unified.BandwidthText);
         Assert.Null(unified.Note);
         var remote = vm.CandidateGroups.Single(g => g.Target == "Remote");
         Assert.Equal("No hardware profile detected", remote.Note);
@@ -3735,20 +3787,74 @@ public sealed class SetupWizardViewModelsTests
             rows.Select(r => r.RolesText).ToArray());
 
         // FitText + IsSelected from the COMPUTED 8 GB verdicts (pinned computed truth):
-        // the six offloadable MoEs fit (Qwen3.6:code capped at 196_608); the strict Expert
-        // models are weights-pruned → unchecked.
+        // the six offloadable MoEs fit via CPU offload (annotated "CPU offload — slower");
+        // the strict Expert models are weights-pruned → unchecked. Because ALL fitting
+        // candidates offload to RAM on this 8 GB discrete GPU, smart default pre-selection
+        // checks ONLY the single smallest fitting candidate (Qwen3.6-35B-A3B:q4, ~22.0 GB).
         Assert.Equal(
             [
-                "ctx ≤ 262144", "ctx ≤ 262144", "ctx ≤ 262144", "ctx ≤ 196608",
-                "won't fit this node", "won't fit this node", "ctx ≤ 262144", "ctx ≤ 262144",
-                "won't fit this node", "won't fit this node", "won't fit this node",
+                "ctx ≤ 262144 · CPU offload — slower",
+                "ctx ≤ 262144 · CPU offload — slower",
+                "ctx ≤ 262144 · CPU offload — slower",
+                "ctx ≤ 196608 · CPU offload — slower",
+                "won't fit this node",
+                "won't fit this node",
+                "ctx ≤ 262144 · CPU offload — slower",
+                "ctx ≤ 262144 · CPU offload — slower",
+                "won't fit this node",
+                "won't fit this node",
+                "won't fit this node",
             ],
             rows.Select(r => r.FitText).ToArray());
         Assert.Equal(
-            [true, true, true, true, false, false, true, true, false, false, false],
+            [false, false, true, false, false, false, false, false, false, false, false],
             rows.Select(r => r.IsSelected).ToArray());
+        Assert.All(rows.Where(r => r.FitText.Contains("ctx")), r => Assert.True(r.IsCpuOffloaded));
         Assert.False(rows.Single(r => r.Model == "jetelain/Qwen3.8-27B:latest").IsSelected);
+        Assert.Equal("Selected: 1 model (~22.0 GB)", vm.SelectedSummaryText);
+        Assert.True(vm.CandidateGroups[0].HasCpuOffloadHint);
+        Assert.Contains("Cloud provider in Step 3", vm.CandidateGroups[0].CpuOffloadHint!);
         Assert.True(vm.RunBenchmarksCommand.CanExecute(null));
+
+        // FitTextToBrushConverter highlights CPU-offloaded verdict text as amber warning.
+        var offloadBrush = Assert.IsAssignableFrom<Avalonia.Media.ISolidColorBrush>(
+            FitTextToBrushConverter.Instance.Convert(
+                "ctx ≤ 262144 · CPU offload — slower", typeof(object), null, CultureInfo.InvariantCulture));
+        Assert.Equal(Avalonia.Media.Color.Parse("#F59E0B"), offloadBrush.Color);
+        await vm.DisposeAsync();
+    }
+
+    [Fact]
+    public async Task Uat3_SmartPreselection_DiscreteGpu_PrefersOneVramResidentPerFamily()
+    {
+        var profile = new NodeHardwareProfile(
+            "local", "windows", "x64", false, 65_536, SystemRamType.Ddr5,
+            [new GpuDeviceProfile("nvidia", "RTX 4090", 24_576, "GDDR6X", 384, 1008)],
+            24_576, 1008.0);
+        var mock = MockClient();
+        mock.Setup(c => c.GetBenchmarkCandidatesAsync(It.IsAny<CancellationToken>())).ReturnsAsync(
+            new RouterBenchmarkCandidatesResponse(
+            [
+                new RouterBenchmarkCandidateTarget("Local", profile,
+                [
+                    new RouterBenchmarkCandidateModel("family/a:q4", [UsageRole.BasicModel], "q4", "Dense", 8_000_000_000, null, 131_072, BenchmarkCandidateFit.Fits, 131_072, EstimatedWeightsMB: 5_000),
+                    new RouterBenchmarkCandidateModel("family/a:q8", [UsageRole.BasicModel], "q8", "Dense", 8_000_000_000, null, 131_072, BenchmarkCandidateFit.Fits, 131_072, EstimatedWeightsMB: 9_000),
+                    new RouterBenchmarkCandidateModel("family/b:q4", [UsageRole.SeniorDeveloper], "q4", "MoE", 35_000_000_000, 3_000_000_000, 262_144, BenchmarkCandidateFit.Fits, 262_144, "MoE", true, EstimatedWeightsMB: 30_000),
+                ]),
+            ]));
+        WizardBenchmarkStepViewModel vm = null!;
+        vm = BuildBenchmark(mock, ct => vm.RefreshAsync(ct), GatedDelay);
+
+        await vm.OnStepEnteredAsync();
+        await WaitUntilAsync(() => vm.CandidateGroups.Count == 1, "candidate group");
+
+        var rows = vm.CandidateGroups[0].Models;
+        Assert.True(rows.Single(r => r.Model == "family/a:q4").IsSelected);
+        Assert.False(rows.Single(r => r.Model == "family/a:q8").IsSelected);
+        Assert.False(rows.Single(r => r.Model == "family/b:q4").IsSelected);
+        Assert.True(rows.Single(r => r.Model == "family/b:q4").IsCpuOffloaded);
+        Assert.Equal("Selected: 1 model (~4.9 GB)", vm.SelectedSummaryText);
+        Assert.False(vm.CandidateGroups[0].HasCpuOffloadHint);
         await vm.DisposeAsync();
     }
 
@@ -4638,7 +4744,7 @@ public sealed class SetupWizardViewModelsTests
         bool goTo = false;
         var vm = new WizardRecommendationsStepViewModel(() => fake, () => goTo = true);
         await vm.GenerateCommand.ExecuteAsync(CancellationToken.None);
-        Assert.Contains("run the Step 4 micro-benchmark", vm.Message);
+        Assert.Equal("No benchmark results available — run the Step 4 micro-benchmark first", vm.Message);
         Assert.False(goTo);
         Assert.True(vm.GoToBenchmarkCommand.CanExecute(null));
         vm.GoToBenchmarkCommand.Execute(null);
@@ -5218,9 +5324,177 @@ public sealed class SetupWizardViewModelsTests
         await conflictVm.GenerateAndApplyCommand.ExecuteAsync(CancellationToken.None);
 
         Assert.True(conflictVm.MessageIsError);
+        Assert.Equal("No benchmark results available — run the Step 4 micro-benchmark first", conflictVm.Message);
         Assert.True(conflictVm.GoToBenchmarkCommand.CanExecute(null));
         await vm.DisposeAsync();
         await conflictVm.DisposeAsync();
+    }
+
+    [Fact]
+    public async Task ReviewFix_Step5_RawMissingBenchmark409_ShowsFriendlyMessage_AndResetAfterClear()
+    {
+        var fake = new FakeRouterApiClient
+        {
+            GenerateError = (HttpStatusCode.Conflict, "no benchmark results available; run POST /api/router/benchmark first"),
+            BenchmarkResults = new RouterBenchmarkResultsResponse([]),
+        };
+        var vm = new WizardRecommendationsStepViewModel(() => fake);
+
+        await vm.RefreshAsync();
+        await vm.GenerateAndApplyCommand.ExecuteAsync(CancellationToken.None);
+        Assert.Equal("No benchmark results available — run the Step 4 micro-benchmark first", vm.Message);
+        Assert.DoesNotContain("POST /api/router/benchmark", vm.Message!);
+        Assert.All(vm.RoleRows, r => Assert.Equal("Not benchmarked yet — run the Step 4 micro-benchmark.", r.Description));
+
+        // Terminal Failed run on step entry flips unassigned role descriptions.
+        fake.BenchmarkResults = new RouterBenchmarkResultsResponse([
+            new BenchmarkTargetResult("Local", BenchmarkRunStatus.Failed, DateTimeOffset.UtcNow, DateTimeOffset.UtcNow, [])
+        ]);
+        await vm.OnStepEnteredAsync();
+        Assert.All(vm.RoleRows, r =>
+            Assert.Equal("No benchmarked model met speed/context requirements (≥ 20 t/s @ 128k).", r.Description));
+
+        // Clearing Step 4 results and re-entering Step 5 resets back to Not benchmarked.
+        fake.BenchmarkResults = new RouterBenchmarkResultsResponse([]);
+        await vm.OnStepEnteredAsync();
+        Assert.All(vm.RoleRows, r => Assert.Equal("Not benchmarked yet — run the Step 4 micro-benchmark.", r.Description));
+        await vm.DisposeAsync();
+    }
+
+    [Fact]
+    public async Task ReviewFix_Step1_LinuxPostInstallBanner_AndMessageIsErrorFalseTransitionsToInfo()
+    {
+        var (vm, h, _) = BuildEnvStep(isWindows: false, isMacOS: false);
+        h.Detection = new OllamaDetection(false, null, false);
+        await vm.RefreshAsync();
+
+        h.Configurator.ScriptRunner = (_, _) =>
+        {
+            h.Detection = new OllamaDetection(true, "/usr/local/bin/ollama", false);
+            return Task.FromResult(new ProcessRunResult(0, string.Empty, string.Empty));
+        };
+
+        await vm.InstallOllamaCommand.ExecuteAsync(CancellationToken.None);
+        Assert.Equal(BannerSeverity.Success, vm.MessageSeverity);
+        Assert.Equal("Ollama installed — start the Ollama service to launch it.", vm.Message);
+
+        vm.MessageIsError = true;
+        Assert.Equal(BannerSeverity.Error, vm.MessageSeverity);
+        vm.MessageIsError = false;
+        Assert.Equal(BannerSeverity.Info, vm.MessageSeverity);
+    }
+
+    [Fact]
+    public async Task ReviewFix_Step4_Discrete12Gb_NullWeightsAndMixedAssumed_AndDedupSummary()
+    {
+        var profile12Gb = new NodeHardwareProfile(
+            "local", "windows", "x64", false, 65_536, SystemRamType.Ddr5,
+            [new GpuDeviceProfile("nvidia", "RTX 4070", 12_288, "GDDR6X", 192, 504)],
+            12_288, 504.0);
+        var profile2 = new NodeHardwareProfile(
+            "node2", "linux", "x64", false, 65_536, SystemRamType.Ddr5,
+            [new GpuDeviceProfile("nvidia", "RTX 4070", 12_288, "GDDR6X", 192, 504)],
+            12_288, 504.0);
+
+        var mock = MockClient();
+        mock.Setup(c => c.GetBenchmarkCandidatesAsync(It.IsAny<CancellationToken>())).ReturnsAsync(
+            new RouterBenchmarkCandidatesResponse(
+            [
+                new RouterBenchmarkCandidateTarget("Local", profile12Gb,
+                [
+                    // Unknown size (null) must NOT be treated as proven VRAM-resident.
+                    new RouterBenchmarkCandidateModel("unknown-size:q4", [UsageRole.BasicModel], "q4", "Dense", 7_000_000_000, null, 131_072, BenchmarkCandidateFit.Fits, 131_072, EstimatedWeightsMB: null),
+                    new RouterBenchmarkCandidateModel("moe-small:q4", [UsageRole.BasicModel], "q4", "MoE", 35_000_000_000, 3_000_000_000, 262_144, BenchmarkCandidateFit.Fits, 262_144, "MoE", true, EstimatedWeightsMB: 22_528),
+                    new RouterBenchmarkCandidateModel("moe-large:q8", [UsageRole.BasicModel], "q8", "MoE", 35_000_000_000, 3_000_000_000, 262_144, BenchmarkCandidateFit.Fits, 262_144, "MoE", true, EstimatedWeightsMB: 40_960),
+                    new RouterBenchmarkCandidateModel("assumed-model:q4", [UsageRole.SeniorDeveloper], "q4", "Dense", 14_000_000_000, null, 131_072, BenchmarkCandidateFit.Assumed, 131_072, EstimatedWeightsMB: 10_000),
+                ]),
+                new RouterBenchmarkCandidateTarget("Node2", profile2,
+                [
+                    new RouterBenchmarkCandidateModel("moe-small:q4", [UsageRole.BasicModel], "q4", "MoE", 35_000_000_000, 3_000_000_000, 262_144, BenchmarkCandidateFit.Fits, 262_144, "MoE", true, EstimatedWeightsMB: 22_528),
+                    new RouterBenchmarkCandidateModel("moe-large:q8", [UsageRole.BasicModel], "q8", "MoE", 35_000_000_000, 3_000_000_000, 262_144, BenchmarkCandidateFit.Fits, 262_144, "MoE", true, EstimatedWeightsMB: 40_960),
+                ]),
+            ]));
+        WizardBenchmarkStepViewModel vm = null!;
+        vm = BuildBenchmark(mock, ct => vm.RefreshAsync(ct), GatedDelay);
+
+        await vm.OnStepEnteredAsync();
+        await WaitUntilAsync(() => vm.CandidateGroups.Count == 2, "two candidate groups");
+
+        // Local: mixed Assumed + offloaded Fits + null-weights Fits → single fitting candidate chosen.
+        var localRows = vm.CandidateGroups.Single(g => g.Target == "Local").Models;
+        Assert.Equal(1, localRows.Count(r => r.IsSelected));
+        Assert.False(localRows.Single(r => r.Model == "moe-large:q8").IsSelected);
+        Assert.False(localRows.Single(r => r.Model == "assumed-model:q4").IsSelected);
+
+        // Node2: 12 GB discrete GPU with ONLY CPU-offloaded fits shows hint naming 12 GB VRAM!
+        var node2Group = vm.CandidateGroups.Single(g => g.Target == "Node2");
+        Assert.True(node2Group.HasCpuOffloadHint);
+        Assert.Contains("12 GB", node2Group.CpuOffloadHint!);
+        Assert.True(node2Group.Models.Single(r => r.Model == "moe-small:q4").IsSelected);
+        Assert.False(node2Group.Models.Single(r => r.Model == "moe-large:q8").IsSelected);
+
+        // Select moe-small:q4 on Local too and verify deduplicated download size summary.
+        localRows.Single(r => r.Model == "unknown-size:q4").IsSelected = false;
+        localRows.Single(r => r.Model == "moe-small:q4").IsSelected = true;
+        Assert.Equal("Selected: 1 model (~22.0 GB)", vm.SelectedSummaryText);
+        await vm.DisposeAsync();
+    }
+
+    [Fact]
+    public async Task Uat3_Step5_409_SurfacesServerDiagnostic_AndDifferentiatesUnassignedRoleText()
+    {
+        const string diagnostic =
+            "Benchmarked 1 model(s), but none met role requirements (≥ 20 t/s @ ≥ 128k ctx). Best measured: jetelain/Qwen3.6-35B-A3B:q4 (5.9 t/s @ ctx 131072). Try a smaller model or configure a Cloud provider.";
+        var fake = new FakeRouterApiClient
+        {
+            GenerateError = (HttpStatusCode.Conflict, diagnostic),
+        };
+        var vm = new WizardRecommendationsStepViewModel(() => fake);
+
+        await vm.RefreshAsync();
+        Assert.All(vm.RoleRows, r => Assert.Equal("Not benchmarked yet — run the Step 4 micro-benchmark.", r.Description));
+
+        await vm.GenerateAndApplyCommand.ExecuteAsync(CancellationToken.None);
+
+        Assert.True(vm.MessageIsError);
+        Assert.Equal(BannerSeverity.Error, vm.MessageSeverity);
+        Assert.Equal(diagnostic, vm.Message);
+        Assert.All(vm.RoleRows, r =>
+            Assert.Equal("No benchmarked model met speed/context requirements (≥ 20 t/s @ 128k).", r.Description));
+        await vm.DisposeAsync();
+    }
+
+    [Fact]
+    public void Uat12c_BannerSeverityToBrushConverter_MapsThreeStates()
+    {
+        var culture = CultureInfo.InvariantCulture;
+
+        Assert.Equal(Avalonia.Media.Color.Parse("#266366F1"),
+            Assert.IsAssignableFrom<Avalonia.Media.ISolidColorBrush>(
+                BannerSeverityToBrushConverter.Background.Convert(BannerSeverity.Info, typeof(object), null, culture)).Color);
+        Assert.Equal(Avalonia.Media.Color.Parse("#6366F1"),
+            Assert.IsAssignableFrom<Avalonia.Media.ISolidColorBrush>(
+                BannerSeverityToBrushConverter.Border.Convert(BannerSeverity.Info, typeof(object), null, culture)).Color);
+        Assert.Equal(Avalonia.Media.Color.Parse("#A5B4FC"),
+            Assert.IsAssignableFrom<Avalonia.Media.ISolidColorBrush>(
+                BannerSeverityToBrushConverter.Foreground.Convert(BannerSeverity.Info, typeof(object), null, culture)).Color);
+
+        Assert.Equal(Avalonia.Media.Color.Parse("#10B981"),
+            Assert.IsAssignableFrom<Avalonia.Media.ISolidColorBrush>(
+                BannerSeverityToBrushConverter.Border.Convert(BannerSeverity.Success, typeof(object), null, culture)).Color);
+        Assert.Equal(Avalonia.Media.Color.Parse("#10B981"),
+            Assert.IsAssignableFrom<Avalonia.Media.ISolidColorBrush>(
+                BannerSeverityToBrushConverter.Foreground.Convert(BannerSeverity.Success, typeof(object), null, culture)).Color);
+
+        Assert.Equal(Avalonia.Media.Color.Parse("#EF4444"),
+            Assert.IsAssignableFrom<Avalonia.Media.ISolidColorBrush>(
+                BannerSeverityToBrushConverter.Border.Convert(BannerSeverity.Error, typeof(object), null, culture)).Color);
+        Assert.Equal(Avalonia.Media.Color.Parse("#F87171"),
+            Assert.IsAssignableFrom<Avalonia.Media.ISolidColorBrush>(
+                BannerSeverityToBrushConverter.Foreground.Convert(BannerSeverity.Error, typeof(object), null, culture)).Color);
+
+        Assert.Throws<NotSupportedException>(() =>
+            BannerSeverityToBrushConverter.Background.ConvertBack(null, typeof(object), null, culture));
     }
 
     // ==================================================================
@@ -5864,7 +6138,7 @@ public sealed class SetupWizardViewModelsTests
 
         await vm.GenerateAndApplyCommand.ExecuteAsync(CancellationToken.None);
         Assert.True(vm.MessageIsError);
-        Assert.Contains("run the Step 4 micro-benchmark first", vm.Message!);
+        Assert.Equal("No benchmark results available — run the Step 4 micro-benchmark first", vm.Message);
         Assert.True(vm.GoToBenchmarkCommand.CanExecute(null));
 
         // IsBusy gates GoToBenchmarkCommand

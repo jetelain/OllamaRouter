@@ -8,6 +8,7 @@ using OllamaRouter.Client;
 using OllamaRouter.Endpoints.RouterApi.Benchmark;
 using OllamaRouter.Options;
 using OllamaRouter.Services.Benchmarking;
+using OllamaRouter.Services.Hardware;
 using Serilog;
 
 namespace OllamaRouter.App.ViewModels.Wizard;
@@ -35,7 +36,9 @@ public sealed partial class BenchmarkCandidateRow : ObservableObject
         Action selectionChanged,
         bool isSelected = true,
         bool isPruned = false,
-        bool requiresMmap = false)
+        bool requiresMmap = false,
+        bool isCpuOffloaded = false,
+        double? estimatedWeightsMB = null)
     {
         Target = target ?? throw new ArgumentNullException(nameof(target));
         Model = model ?? throw new ArgumentNullException(nameof(model));
@@ -46,6 +49,8 @@ public sealed partial class BenchmarkCandidateRow : ObservableObject
         _isSelected = isSelected;
         IsPruned = isPruned;
         RequiresMmap = requiresMmap;
+        IsCpuOffloaded = isCpuOffloaded;
+        EstimatedWeightsMB = estimatedWeightsMB;
     }
 
     /// <summary>The target (group) this candidate is tested on.</summary>
@@ -64,6 +69,17 @@ public sealed partial class BenchmarkCandidateRow : ObservableObject
     /// the <c>" (SSD mmap)"</c> badge; the flag is otherwise inert for non-Fits verdicts.
     /// </summary>
     public bool RequiresMmap { get; }
+
+    /// <summary>
+    /// Whether the candidate's estimated weights exceed the discrete GPU fast-memory budget
+    /// (0.92 × TotalFastMemoryMB), meaning inference will offload weights to system RAM.
+    /// </summary>
+    public bool IsCpuOffloaded { get; }
+
+    /// <summary>
+    /// Estimated model weights size in MiB (null when the catalog has no curated anchor).
+    /// </summary>
+    public double? EstimatedWeightsMB { get; }
 
     /// <summary>
     /// The class/offload/size annotation (task #169, display only):
@@ -120,6 +136,8 @@ public sealed class BenchmarkCandidateGroupRow
     public string VramText { get; init; } = string.Empty;
     public string BandwidthText { get; init; } = string.Empty;
     public string? Note { get; init; }
+    public string? CpuOffloadHint { get; init; }
+    public bool HasCpuOffloadHint => !string.IsNullOrWhiteSpace(CpuOffloadHint);
     public required IReadOnlyList<BenchmarkCandidateRow> Models { get; init; }
 }
 
@@ -219,6 +237,9 @@ public sealed partial class WizardBenchmarkStepViewModel : ObservableObject, IWi
     /// <c>CandidateModelCatalogOptions.MinViableTokensPerSecond</c>) for the display decision.</summary>
     internal const double MinViableTokensPerSecond = 20.0;
 
+    /// <summary>Fast-memory occupancy limit (mirrors <c>CandidateModelCatalogOptions.FastMemoryOccupancyLimit</c>).</summary>
+    private const double FastMemoryOccupancyLimit = 0.92;
+
     private readonly Func<IOllamaRouterApiClient> _clientAccessor;
     private readonly DashboardPoller _poller;
     // Single-writer gate (task #130 addendum): the poller tick (thread pool) and the command-
@@ -306,6 +327,32 @@ public sealed partial class WizardBenchmarkStepViewModel : ObservableObject, IWi
     public string IdleHintText => HasSelectedCandidate
         ? "Ready: click 'Run benchmarks' and wait for completion before continuing."
         : "Select at least one candidate model below, then click 'Run benchmarks'.";
+
+    /// <summary>Summary of selected unique candidate models and total estimated download size.</summary>
+    public string SelectedSummaryText
+    {
+        get
+        {
+            var uniqueModels = CandidateGroups.ToList()
+                .SelectMany(g => g.Models)
+                .Where(m => m.IsSelected)
+                .GroupBy(m => m.Model, StringComparer.OrdinalIgnoreCase)
+                .ToList();
+            var count = uniqueModels.Count;
+            var label = count == 1 ? "model" : "models";
+            var totalMB = uniqueModels
+                .Select(g => g.First().EstimatedWeightsMB)
+                .Where(mb => mb.HasValue)
+                .Sum(mb => mb!.Value);
+            if (count > 0 && totalMB > 0)
+            {
+                var gb = (totalMB / 1024.0).ToString("0.0", CultureInfo.InvariantCulture);
+                return $"Selected: {count} {label} (~{gb} GB)";
+            }
+
+            return $"Selected: {count} {label}";
+        }
+    }
 
     /// <summary>Whether the benchmark completion banner should be shown.</summary>
     public bool ShowCompletionBanner => !IsBenchmarkRunning && HasResultRows && !HasError;
@@ -769,22 +816,42 @@ public sealed partial class WizardBenchmarkStepViewModel : ObservableObject, IWi
         {
             var hardware = target.Hardware;
             var gpu = hardware?.Gpus.FirstOrDefault();
+            var defaultSelected = SelectDefaultModels(target.Candidates, hardware);
             var rows = new List<BenchmarkCandidateRow>(target.Candidates.Count);
+            var fittingCount = 0;
+            var allFittingOffloaded = true;
             foreach (var candidate in target.Candidates)
             {
+                var isCpuOffloaded = candidate.Fit == BenchmarkCandidateFit.Fits && IsCpuOffloaded(candidate, hardware);
+                if (candidate.Fit == BenchmarkCandidateFit.Fits)
+                {
+                    fittingCount++;
+                    if (!isCpuOffloaded)
+                    {
+                        allFittingOffloaded = false;
+                    }
+                }
+
                 rows.Add(new BenchmarkCandidateRow(
                     target.Target,
                     candidate.Model,
                     ClassTextOf(candidate),
                     RolesTextOf(candidate.Roles),
-                    FitTextOf(candidate.Fit, candidate.MaxFitsContext, candidate.RequiresMmap),
+                    FitTextOf(candidate.Fit, candidate.MaxFitsContext, candidate.RequiresMmap, isCpuOffloaded),
                     NotifyRunCanExecute,
-                    // Task #169 (D3): pre-flight Pruned candidates start UNCHECKED (no
-                    // pre-checked 70+ GB model on an 8 GB node) but stay fully toggleable.
-                    isSelected: candidate.Fit != BenchmarkCandidateFit.Pruned,
+                    isSelected: defaultSelected.Contains(candidate.Model),
                     isPruned: candidate.Fit == BenchmarkCandidateFit.Pruned,
-                    requiresMmap: candidate.RequiresMmap));
+                    requiresMmap: candidate.RequiresMmap,
+                    isCpuOffloaded: isCpuOffloaded,
+                    estimatedWeightsMB: candidate.EstimatedWeightsMB));
             }
+
+            var isDiscreteGpu = hardware is not null
+                && !hardware.IsUnifiedMemory
+                && hardware.TotalFastMemoryMB > 0;
+            var cpuOffloadHint = isDiscreteGpu && fittingCount > 0 && allFittingOffloaded
+                ? $"This GPU has {FleetTargetDisplay.FormatMemoryMB(hardware!.TotalFastMemoryMB)} VRAM — large MoE models offload to system RAM (slower decode). You can also configure a Cloud provider in Step 3."
+                : null;
 
             groups.Add(new BenchmarkCandidateGroupRow
             {
@@ -798,9 +865,10 @@ public sealed partial class WizardBenchmarkStepViewModel : ObservableObject, IWi
                     ? $"Fast memory: {FleetTargetDisplay.FormatMemoryMB(hardware.TotalFastMemoryMB)}"
                     : string.Empty,
                 BandwidthText = hardware is { } profile && profile.EffectiveBandwidthGBs > 0
-                    ? $"BW: {profile.EffectiveBandwidthGBs * 1024.0:0} MB/s"
+                    ? $"BW: {profile.EffectiveBandwidthGBs.ToString("0.##", CultureInfo.InvariantCulture)} GB/s"
                     : string.Empty,
                 Note = hardware is null ? "No hardware profile detected" : null,
+                CpuOffloadHint = cpuOffloadHint,
                 Models = rows
             });
         }
@@ -822,15 +890,102 @@ public sealed partial class WizardBenchmarkStepViewModel : ObservableObject, IWi
     }
 
     /// <summary>
+    /// Returns true when a candidate's estimated weights exceed the discrete GPU fast-memory
+    /// budget (0.92 × TotalFastMemoryMB), requiring CPU/RAM offload during inference.
+    /// </summary>
+    private static bool IsCpuOffloaded(RouterBenchmarkCandidateModel candidate, NodeHardwareProfile? hardware) =>
+        hardware is not null
+        && !hardware.IsUnifiedMemory
+        && hardware.TotalFastMemoryMB > 0
+        && candidate.EstimatedWeightsMB is { } weightsMB
+        && weightsMB > FastMemoryOccupancyLimit * hardware.TotalFastMemoryMB;
+
+    /// <summary>
+    /// Extracts the family key (model name without its trailing quantization tag).
+    /// </summary>
+    private static string ModelFamilyKey(string modelName)
+    {
+        var colon = modelName.LastIndexOf(':');
+        var slash = modelName.LastIndexOf('/');
+        return colon > slash && colon > 0 ? modelName[..colon] : modelName;
+    }
+
+    /// <summary>
+    /// Smart default pre-selection: picks at most one quantization per family (preferring
+    /// VRAM-resident models over CPU-offloaded ones). On a discrete GPU where only
+    /// CPU-offloaded models fit, pre-selects at most the single smallest fitting candidate.
+    /// </summary>
+    private static HashSet<string> SelectDefaultModels(
+        IReadOnlyList<RouterBenchmarkCandidateModel> candidates,
+        NodeHardwareProfile? hardware)
+    {
+        var selected = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        var eligible = candidates
+            .Where(c => c.Fit != BenchmarkCandidateFit.Pruned)
+            .ToList();
+        if (eligible.Count == 0)
+        {
+            return selected;
+        }
+
+        var isDiscreteGpu = hardware is not null && !hardware.IsUnifiedMemory && hardware.TotalFastMemoryMB > 0;
+        if (isDiscreteGpu)
+        {
+            var fitsCandidates = eligible.Where(c => c.Fit == BenchmarkCandidateFit.Fits).ToList();
+            var knownVramResident = fitsCandidates
+                .Where(c => !IsCpuOffloaded(c, hardware) && c.EstimatedWeightsMB is > 0)
+                .ToList();
+            if (knownVramResident.Count > 0)
+            {
+                eligible = knownVramResident;
+            }
+            else if (fitsCandidates.Count > 0)
+            {
+                // On a discrete GPU with no proven VRAM-resident candidate (only CPU-offloaded
+                // or unknown-size fits), pre-select at most the single smallest fitting candidate
+                // — even when Assumed entries are also present.
+                var smallest = fitsCandidates
+                    .OrderBy(c => IsCpuOffloaded(c, hardware) ? 1 : 0)
+                    .ThenBy(c => c.EstimatedWeightsMB ?? double.MaxValue)
+                    .ThenBy(c => c.RequiresMmap ? 1 : 0)
+                    .ThenByDescending(c => c.MaxFitsContext)
+                    .ThenBy(c => c.Model, StringComparer.OrdinalIgnoreCase)
+                    .First();
+                selected.Add(smallest.Model);
+                return selected;
+            }
+        }
+
+        foreach (var familyGroup in eligible.GroupBy(c => ModelFamilyKey(c.Model), StringComparer.OrdinalIgnoreCase))
+        {
+            var pick = familyGroup
+                .OrderBy(c => c.Fit == BenchmarkCandidateFit.Fits ? 0 : 1)
+                .ThenBy(c => IsCpuOffloaded(c, hardware) ? 1 : 0)
+                .ThenBy(c => c.RequiresMmap ? 1 : 0)
+                .ThenByDescending(c => c.MaxFitsContext)
+                .ThenBy(c => c.EstimatedWeightsMB ?? double.MaxValue)
+                .ThenBy(c => c.Model, StringComparer.OrdinalIgnoreCase)
+                .First();
+            selected.Add(pick.Model);
+        }
+
+        return selected;
+    }
+
+    /// <summary>
     /// The fit verdict text of one candidate (task #185): the Fits branch renders
     /// "ctx ≤ {maxFitsContext}" plus the " (SSD mmap)" badge when <paramref name="requiresMmap"/>
-    /// (the wire <c>requiresMmap</c>: the rung at the context only fits with mmap-offloaded
-    /// weights). The Pruned / Assumed strings are BYTE-IDENTICAL regardless of the flag
-    /// (a pruned rung has no context to annotate; the flag is inert for them).
+    /// and " · CPU offload — slower" when <paramref name="isCpuOffloaded"/>. The Pruned /
+    /// Assumed strings are BYTE-IDENTICAL regardless of the flags.
     /// </summary>
-    private static string FitTextOf(BenchmarkCandidateFit fit, int maxFitsContext, bool requiresMmap = false) => fit switch
+    private static string FitTextOf(
+        BenchmarkCandidateFit fit,
+        int maxFitsContext,
+        bool requiresMmap = false,
+        bool isCpuOffloaded = false) => fit switch
     {
-        BenchmarkCandidateFit.Fits => $"ctx ≤ {maxFitsContext}{(requiresMmap ? " (SSD mmap)" : string.Empty)}",
+        BenchmarkCandidateFit.Fits =>
+            $"ctx ≤ {maxFitsContext}{(requiresMmap ? " (SSD mmap)" : string.Empty)}{(isCpuOffloaded ? " · CPU offload — slower" : string.Empty)}",
         BenchmarkCandidateFit.Pruned => "won't fit this node",
         _ => "no profile (assumed)"
     };
@@ -872,6 +1027,7 @@ public sealed partial class WizardBenchmarkStepViewModel : ObservableObject, IWi
         {
             RunBenchmarksCommand.NotifyCanExecuteChanged();
             OnPropertyChanged(nameof(IdleHintText));
+            OnPropertyChanged(nameof(SelectedSummaryText));
         });
 
     /// <summary>Builds the benchmark/result rows on the calling thread, then marshles one

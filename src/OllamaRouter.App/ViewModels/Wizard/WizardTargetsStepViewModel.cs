@@ -2,6 +2,7 @@ using System.Collections.ObjectModel;
 using System.Net;
 using CommunityToolkit.Mvvm.ComponentModel;
 using CommunityToolkit.Mvvm.Input;
+using OllamaRouter.App.Converters;
 using OllamaRouter.App.ViewModels;
 using OllamaRouter.App.Logging;
 using OllamaRouter.Client;
@@ -105,14 +106,16 @@ public sealed partial class WizardTargetsStepViewModel : ObservableObject, IWiza
     /// guard already prevents redundant raises; this makes the invariant explicit and
     /// directly unit-testable.)
     /// </summary>
-    private void SetFailureMessage(string message)
+    private void SetBanner(BannerSeverity severity, string? message)
     {
-        MessageIsError = true;
+        MessageSeverity = severity;
         if (!string.Equals(Message, message, StringComparison.Ordinal))
         {
             Message = message;
         }
     }
+
+    private void SetFailureMessage(string message) => SetBanner(BannerSeverity.Error, message);
 
     /// <summary>The live fleet rows (the Cloud pseudo-target excluded; refreshed from
     /// <c>GET /api/router/fleet</c>).</summary>
@@ -125,6 +128,9 @@ public sealed partial class WizardTargetsStepViewModel : ObservableObject, IWiza
     private bool _messageIsError;
 
     [ObservableProperty]
+    private BannerSeverity _messageSeverity = BannerSeverity.Info;
+
+    [ObservableProperty]
     private bool _isBusy;
 
     public bool HasMessage => !string.IsNullOrWhiteSpace(Message);
@@ -132,6 +138,23 @@ public sealed partial class WizardTargetsStepViewModel : ObservableObject, IWiza
     public bool HasNoRows => Rows.Count == 0;
 
     partial void OnMessageChanged(string? value) => OnPropertyChanged(nameof(HasMessage));
+
+    partial void OnMessageIsErrorChanged(bool value)
+    {
+        if (value)
+        {
+            MessageSeverity = BannerSeverity.Error;
+        }
+        else if (MessageSeverity == BannerSeverity.Error)
+        {
+            MessageSeverity = BannerSeverity.Info;
+        }
+    }
+
+    partial void OnMessageSeverityChanged(BannerSeverity value)
+    {
+        MessageIsError = value == BannerSeverity.Error;
+    }
 
     /// <summary>
     /// Adds a target from the main app's dedicated dialog (task #151 — the
@@ -151,8 +174,7 @@ public sealed partial class WizardTargetsStepViewModel : ObservableObject, IWiza
             await _clientAccessor().AddTargetAsync(request).ConfigureAwait(false);
             _logger.Information("Wizard step 2: target '{TargetName}' added", request.Name);
             _messageIsTransientDaemonError = false;
-            MessageIsError = false;
-            Message = $"Target '{request.Name}' added.";
+            SetBanner(BannerSeverity.Success, $"Target '{request.Name}' added.");
         }
         catch (OllamaRouterApiException ex)
         {
@@ -270,8 +292,7 @@ public sealed partial class WizardTargetsStepViewModel : ObservableObject, IWiza
             if (_messageIsTransientDaemonError)
             {
                 _messageIsTransientDaemonError = false;
-                MessageIsError = false;
-                Message = null;
+                SetBanner(BannerSeverity.Info, null);
             }
 
             LogReachabilityTransition(true, null);
@@ -387,15 +408,13 @@ public sealed partial class WizardTargetsStepViewModel : ObservableObject, IWiza
                     .ConfigureAwait(false);
                 _logger.Information("Wizard step 2: local node auto-add → added");
                 _messageIsTransientDaemonError = false;
-                MessageIsError = false;
-                Message = "Local node added.";
+                SetBanner(BannerSeverity.Success, "Local node added.");
             }
             catch (OllamaRouterApiException ex) when (ex.Status == HttpStatusCode.Conflict)
             {
                 _logger.Warning("Wizard step 2: local node auto-add → conflict (left unchanged): {Message}", ex.Message);
                 _messageIsTransientDaemonError = false;
-                MessageIsError = false;
-                Message = "A target named 'Local' already exists — left unchanged.";
+                SetBanner(BannerSeverity.Info, "A target named 'Local' already exists — left unchanged.");
             }
             catch (OllamaRouterApiException ex) when (ex.Status == HttpStatusCode.UnprocessableEntity)
             {

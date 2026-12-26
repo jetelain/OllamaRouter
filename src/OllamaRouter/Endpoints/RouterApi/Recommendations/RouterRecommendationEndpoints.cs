@@ -53,18 +53,69 @@ public static class RouterRecommendationEndpoints
             // benchmark results (the runner is already backed by <state>/benchmarks.json) +
             // the fleet hardware profiles (<state>/targets-hardware.json).
             var currentCatalog = catalog.Value;
+            var benchmarkResults = benchmarkRunner.GetAllResults();
             var matrix = engine.Generate(
-                benchmarkRunner.GetAllResults(),
+                benchmarkResults,
                 currentCatalog.Models,
                 hardwareProfileLookup: name => fleetHardware.GetProfile(name),
                 roleFamilyPreference: currentCatalog.RoleFamilyPreference);
 
             if (matrix.Models.Count == 0 && matrix.Roles.Count == 0)
             {
-                // Zero terminal-status benchmark data contributed any viable row: the
-                // wizard must run the benchmark first (no file write, no activation).
+                var terminalResults = benchmarkResults
+                    .Where(r => r is not null &&
+                        r.Status is not (BenchmarkRunStatus.Running or BenchmarkRunStatus.NotStarted))
+                    .ToList();
+
+                if (terminalResults.Count == 0)
+                {
+                    // Zero terminal-status benchmark data: the wizard must run the benchmark
+                    // first (no file write, no activation).
+                    return Results.Json(
+                        new OllamaErrorResponse("no benchmark results available; run POST /api/router/benchmark first"),
+                        OllamaRouterJsonSerializerContext.Default.OllamaErrorResponse,
+                        statusCode: StatusCodes.Status409Conflict);
+                }
+
+                // Terminal benchmark results exist, but none met the eligibility requirements
+                // (≥ 20 t/s at ≥ 128k context). Return an accurate diagnostic message.
+                var measuredRows = terminalResults
+                    .SelectMany(r => r.Results)
+                    .Where(r => r is not null && double.IsFinite(r.DecodeTokensPerSecond) && r.DecodeTokensPerSecond > 0)
+                    .ToList();
+
+                string diagnostic;
+                if (measuredRows.Count > 0)
+                {
+                    var modelCount = measuredRows
+                        .Select(r => r.Model)
+                        .Distinct(StringComparer.OrdinalIgnoreCase)
+                        .Count();
+                    var best = measuredRows
+                        .OrderByDescending(r => r.Viable)
+                        .ThenByDescending(r => r.DecodeTokensPerSecond)
+                        .ThenByDescending(r => r.NumCtx)
+                        .First();
+
+                    diagnostic = FormattableString.Invariant(
+                        $"Benchmarked {modelCount} model(s), but none met role requirements (≥ {CandidateModelCatalogOptions.MinViableTokensPerSecond:0} t/s @ ≥ {CandidateModelCatalogOptions.MinEligibleContextTokens / 1024}k ctx). Best measured: {best.Model} ({best.DecodeTokensPerSecond:0.0} t/s @ ctx {best.NumCtx}). Try a smaller model or configure a Cloud provider.");
+                }
+                else
+                {
+                    var attemptedCount = terminalResults
+                        .SelectMany(r => r.Results)
+                        .Select(r => r.Model)
+                        .Distinct(StringComparer.OrdinalIgnoreCase)
+                        .Count();
+                    diagnostic = attemptedCount > 0
+                        ? FormattableString.Invariant(
+                            $"Benchmarked {attemptedCount} model(s), but none completed with usable throughput (≥ {CandidateModelCatalogOptions.MinViableTokensPerSecond:0} t/s @ ≥ {CandidateModelCatalogOptions.MinEligibleContextTokens / 1024}k ctx). Try a smaller model or configure a Cloud provider.")
+                        : FormattableString.Invariant(
+                            $"Benchmark completed on {terminalResults.Count} target(s), but produced no eligible models (≥ {CandidateModelCatalogOptions.MinViableTokensPerSecond:0} t/s @ ≥ {CandidateModelCatalogOptions.MinEligibleContextTokens / 1024}k ctx). Try a smaller model or configure a Cloud provider.");
+                }
+
                 return Results.Json(
-                    new OllamaErrorResponse("no benchmark results available; run POST /api/router/benchmark first"),
+                    new OllamaErrorResponse(diagnostic),
                     OllamaRouterJsonSerializerContext.Default.OllamaErrorResponse,
                     statusCode: StatusCodes.Status409Conflict);
             }

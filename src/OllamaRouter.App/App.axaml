@@ -45,6 +45,7 @@
     </Style>
     <Style Selector="Button.Primary:disabled /template/ ContentPresenter#PART_ContentPresenter">
       <Setter Property="Background" Value="{DynamicResource ButtonSolidDisabledBackground}" />
+      <Setter Property="BorderBrush" Value="{DynamicResource SemiColorDisabledBorder}" />
       <Setter Property="Foreground" Value="{DynamicResource ButtonSolidDisabledForeground}" />
     </Style>
   </Application.Styles>

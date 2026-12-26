@@ -37,7 +37,7 @@
                    TextWrapping="Wrap"
                    Foreground="{DynamicResource NightCodeAccentCrimsonLightText}" />
       </Border>
-      <ProgressBar Height="2" IsIndeterminate="True" IsVisible="{Binding IsBusy}" />
+      <ProgressBar Height="2" IsIndeterminate="{Binding IsBusy}" IsVisible="{Binding IsBusy}" />
     </StackPanel>
 
     <StackPanel DockPanel.Dock="Bottom" Orientation="Horizontal" HorizontalAlignment="Right" Spacing="8" Margin="0,8,0,0">

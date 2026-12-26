@@ -1,6 +1,7 @@
 using CommunityToolkit.Mvvm.ComponentModel;
 using CommunityToolkit.Mvvm.Input;
 using OllamaRouter.App.Connection;
+using OllamaRouter.App.Converters;
 using OllamaRouter.App.Logging;
 using OllamaRouter.Client.Process;
 using Serilog;
@@ -95,10 +96,20 @@ public sealed partial class WizardEnvironmentStepViewModel : ObservableObject, I
     [ObservableProperty]
     private string? _message;
 
-    /// <summary>The severity of <see cref="Message"/> (true → rendered red): set from each
-    /// action's Success flag; informational text (e.g. the refresh hints) stays non-error.</summary>
+    /// <summary>The severity of <see cref="Message"/> (true → rendered red): kept in sync with
+    /// <see cref="MessageSeverity"/> for backwards compatibility with existing callers/tests.</summary>
     [ObservableProperty]
     private bool _messageIsError;
+
+    /// <summary>Three-state severity of <see cref="Message"/> (Info = indigo, Success = green, Error = red).</summary>
+    [ObservableProperty]
+    private BannerSeverity _messageSeverity = BannerSeverity.Info;
+
+    private void SetBanner(BannerSeverity severity, string? message)
+    {
+        MessageSeverity = severity;
+        Message = message;
+    }
 
     /// <summary>Whether <see cref="Message"/> has content to display in the status banner.</summary>
     public bool HasMessage => !string.IsNullOrWhiteSpace(Message);
@@ -128,12 +139,14 @@ public sealed partial class WizardEnvironmentStepViewModel : ObservableObject, I
     public string DetectionText => OllamaInstalled
         ? $"Ollama {(OllamaRunning ? "is running" : "is installed but not running")}"
           + (string.IsNullOrWhiteSpace(OllamaBinaryPath) ? string.Empty : $" ({OllamaBinaryPath})")
-        : "Ollama not found on this machine";
+        : OllamaRunning
+            ? "Ollama is running (installed under another user or custom location)"
+            : "Ollama not found on this machine";
 
     // -- Section 1 "Ollama": state → visible actions (task #150 contract matrix) ----------
 
-    /// <summary>Not installed → the one-click Install (official script, all OSes).</summary>
-    public bool ShowInstallButton => !OllamaInstalled;
+    /// <summary>Not installed and not already running cleanly on :11435 → the one-click Install (official script, all OSes).</summary>
+    public bool ShowInstallButton => !OllamaInstalled && !(OllamaRunning && OllamaPortStatus == OllamaPortStatus.Ok);
 
     /// <summary>Installed + stopped → the one-click Start (Win/macOS only).</summary>
     public bool ShowStartButton => OllamaInstalled && !OllamaRunning && !IsLinux;
@@ -212,8 +225,8 @@ public sealed partial class WizardEnvironmentStepViewModel : ObservableObject, I
 
     /// <summary>
     /// One-click Install (task #150): runs the official ollama.com script for the platform
-    /// (elevated on Windows) with a "several minutes" status message, then re-detects — the
-    /// new state is reflected without a manual Re-check.
+    /// (per-user on Windows without elevation) with a "several minutes" status message, then
+    /// re-detects — the new state is reflected without a manual Re-check.
     /// </summary>
     [RelayCommand(CanExecute = nameof(CanInstallOllama))]
     private async Task InstallOllama()
@@ -222,13 +235,42 @@ public sealed partial class WizardEnvironmentStepViewModel : ObservableObject, I
         try
         {
             _logger.Information("Wizard step 1: install started");
-            MessageIsError = false;
-            Message = "Installing Ollama via the official script — this can take several minutes…";
+            SetBanner(BannerSeverity.Info, "Installing Ollama via the official script — this can take several minutes…");
             var result = await _configurator.InstallOllamaAsync(CancellationToken.None).ConfigureAwait(false);
             LogStepOutcome("install", result);
-            MessageIsError = !result.Success;
-            Message = result.Message;
+            if (!result.Success)
+            {
+                SetBanner(BannerSeverity.Error, result.Message);
+                await RefreshAsync(CancellationToken.None).ConfigureAwait(false);
+                return;
+            }
+
             await RefreshAsync(CancellationToken.None).ConfigureAwait(false);
+            if (OllamaInstalled && OllamaRunning && OllamaPortStatus == OllamaPortStatus.Ok)
+            {
+                SetBanner(BannerSeverity.Success, $"Ollama installed and serving on :{LocalOllamaConfigurator.OllamaPort} ✓");
+            }
+            else if (OllamaInstalled && OllamaRunning)
+            {
+                var portSuffix = OllamaDetectedPort is { } p ? $" on :{p}" : string.Empty;
+                SetBanner(BannerSeverity.Success, $"Ollama installed and running{portSuffix}.");
+            }
+            else if (OllamaInstalled)
+            {
+                SetBanner(
+                    BannerSeverity.Success,
+                    IsLinux
+                        ? "Ollama installed — start the Ollama service to launch it."
+                        : "Ollama installed — click Start Ollama to launch it.");
+            }
+            else if (OllamaRunning)
+            {
+                SetBanner(BannerSeverity.Info, "Ollama installer finished — Ollama is running (installed under another user or custom location).");
+            }
+            else
+            {
+                SetBanner(BannerSeverity.Info, "Ollama installer finished, but Ollama was not detected yet — click Re-check or restart the app.");
+            }
         }
         finally
         {
@@ -249,12 +291,10 @@ public sealed partial class WizardEnvironmentStepViewModel : ObservableObject, I
         try
         {
             _logger.Information("Wizard step 1: update started");
-            MessageIsError = false;
-            Message = "Updating Ollama: stop → official script → restart…";
+            SetBanner(BannerSeverity.Info, "Updating Ollama: stop → official script → restart…");
             var result = await _configurator.UpdateOllamaAsync(OllamaLanState == OllamaLanState.Lan, CancellationToken.None).ConfigureAwait(false);
             LogStepOutcome("update", result);
-            MessageIsError = !result.Success;
-            Message = result.Message;
+            SetBanner(result.Success ? BannerSeverity.Success : BannerSeverity.Error, result.Message);
             await RefreshAsync(CancellationToken.None).ConfigureAwait(false);
         }
         finally
@@ -280,12 +320,10 @@ public sealed partial class WizardEnvironmentStepViewModel : ObservableObject, I
         try
         {
             _logger.Information("Wizard step 1: start started");
-            MessageIsError = false;
-            Message = "Starting Ollama…";
+            SetBanner(BannerSeverity.Info, "Starting Ollama…");
             var result = await _configurator.StartOllamaOnlyAsync(OllamaLanState == OllamaLanState.Lan, CancellationToken.None).ConfigureAwait(false);
             LogStepOutcome("start", result);
-            MessageIsError = !result.Success;
-            Message = result.Message;
+            SetBanner(result.Success ? BannerSeverity.Success : BannerSeverity.Error, result.Message);
             await RefreshAsync(CancellationToken.None).ConfigureAwait(false);
 
             if (result.Success && Port11434Status == Port11434Status.Free && _connection.DaemonLauncher is not null)
@@ -314,12 +352,10 @@ public sealed partial class WizardEnvironmentStepViewModel : ObservableObject, I
         try
         {
             _logger.Information("Wizard step 1: change port started");
-            MessageIsError = false;
-            Message = "Changing the Ollama port (set OLLAMA_HOST and restart Ollama)…";
+            SetBanner(BannerSeverity.Info, "Changing the Ollama port (set OLLAMA_HOST and restart Ollama)…");
             var result = await _configurator.StartOllamaOnlyAsync(OllamaLanState == OllamaLanState.Lan, CancellationToken.None).ConfigureAwait(false);
             LogStepOutcome("change port", result);
-            MessageIsError = !result.Success;
-            Message = result.Message;
+            SetBanner(result.Success ? BannerSeverity.Success : BannerSeverity.Error, result.Message);
             await RefreshAsync(CancellationToken.None).ConfigureAwait(false);
 
             if (result.Success && Port11434Status == Port11434Status.Free && _connection.DaemonLauncher is not null)
@@ -350,14 +386,12 @@ public sealed partial class WizardEnvironmentStepViewModel : ObservableObject, I
         try
         {
             _logger.Information("Wizard step 1: lan toggle started ({Target})", target ? "LAN" : "loopback");
-            MessageIsError = false;
-            Message = target
+            SetBanner(BannerSeverity.Info, target
                 ? $"Exposing Ollama on the LAN (set OLLAMA_HOST to 0.0.0.0:{LocalOllamaConfigurator.OllamaPort} and restart Ollama)…"
-                : $"Restricting Ollama to localhost (set OLLAMA_HOST to 127.0.0.1:{LocalOllamaConfigurator.OllamaPort} and restart Ollama)…";
+                : $"Restricting Ollama to localhost (set OLLAMA_HOST to 127.0.0.1:{LocalOllamaConfigurator.OllamaPort} and restart Ollama)…");
             var result = await _configurator.StartOllamaOnlyAsync(target, CancellationToken.None).ConfigureAwait(false);
             LogStepOutcome("lan toggle", result);
-            MessageIsError = !result.Success;
-            Message = result.Message;
+            SetBanner(result.Success ? BannerSeverity.Success : BannerSeverity.Error, result.Message);
             await RefreshAsync(CancellationToken.None).ConfigureAwait(false);
 
             if (result.Success && Port11434Status == Port11434Status.Free && _connection.DaemonLauncher is not null)
@@ -383,24 +417,26 @@ public sealed partial class WizardEnvironmentStepViewModel : ObservableObject, I
         try
         {
             _logger.Information("Wizard step 1: router start requested");
-            MessageIsError = false;
-            Message = "Starting the router on :11434…";
+            SetBanner(BannerSeverity.Info, "Starting the router on :11434…");
             try
             {
                 var status = await _connection.DaemonLauncher!.StartAsync(CancellationToken.None).ConfigureAwait(false);
                 _logger.Information("Wizard step 1: router start → {State}", status.State.ToString());
-                MessageIsError = false;
-                Message = status.State == RouterDaemonState.Running
-                    ? "Router is running on :11434 ✓"
-                    : "Router is starting on :11434";
+                if (status.State == RouterDaemonState.Running)
+                {
+                    SetBanner(BannerSeverity.Success, "Router is running on :11434 ✓");
+                }
+                else
+                {
+                    SetBanner(BannerSeverity.Info, "Router is starting on :11434");
+                }
             }
             catch (Exception ex)
             {
                 // Typed launcher failures (port occupied / executable not found / start
                 // timeout) and anything else: a readable message, never a crash.
                 _logger.Warning(ex, "Wizard step 1: router start failed: {Message}", ex.Message);
-                MessageIsError = true;
-                Message = $"Could not start the router: {ex.Message}";
+                SetBanner(BannerSeverity.Error, $"Could not start the router: {ex.Message}");
             }
 
             await RefreshAsync(CancellationToken.None).ConfigureAwait(false);
@@ -426,6 +462,7 @@ public sealed partial class WizardEnvironmentStepViewModel : ObservableObject, I
         IsBusy = true;
         try
         {
+            SetBanner(BannerSeverity.Info, null);
             await RefreshAsync(CancellationToken.None).ConfigureAwait(false);
         }
         finally
@@ -550,28 +587,24 @@ public sealed partial class WizardEnvironmentStepViewModel : ObservableObject, I
         try
         {
             _logger.Information("Wizard step 1: router start requested");
-            MessageIsError = false;
-            Message = "Starting the router on :11434…";
+            SetBanner(BannerSeverity.Info, "Starting the router on :11434…");
             try
             {
                 var status = await launcher.EnsureRunningAsync(ct).ConfigureAwait(false);
                 _logger.Information("Wizard step 1: router start → {State}", status.State.ToString());
                 if (status.State == RouterDaemonState.Running)
                 {
-                    MessageIsError = false;
-                    Message = "Router is running on :11434 ✓";
+                    SetBanner(BannerSeverity.Success, "Router is running on :11434 ✓");
                 }
                 else
                 {
-                    MessageIsError = true;
-                    Message = status.Detail ?? "Could not start the router on :11434.";
+                    SetBanner(BannerSeverity.Error, status.Detail ?? "Could not start the router on :11434.");
                 }
             }
             catch (Exception ex)
             {
                 _logger.Warning(ex, "Wizard step 1: router start failed: {Message}", ex.Message);
-                MessageIsError = true;
-                Message = $"Could not start the router: {ex.Message}";
+                SetBanner(BannerSeverity.Error, $"Could not start the router: {ex.Message}");
             }
 
             await RefreshRouterStatusAsync(ct).ConfigureAwait(false);
@@ -598,20 +631,17 @@ public sealed partial class WizardEnvironmentStepViewModel : ObservableObject, I
             _logger.Information("Wizard step 1: router start → {State}", status.State.ToString());
             if (status.State == RouterDaemonState.Running)
             {
-                MessageIsError = false;
-                Message = $"{baseMessage} Router is running on :11434 ✓";
+                SetBanner(BannerSeverity.Success, $"{baseMessage} Router is running on :11434 ✓");
             }
             else
             {
-                MessageIsError = true;
-                Message = $"{baseMessage} Could not start the router: {status.Detail ?? status.State.ToString()}";
+                SetBanner(BannerSeverity.Error, $"{baseMessage} Could not start the router: {status.Detail ?? status.State.ToString()}");
             }
         }
         catch (Exception ex)
         {
             _logger.Warning(ex, "Wizard step 1: router start failed: {Message}", ex.Message);
-            MessageIsError = true;
-            Message = $"{baseMessage} Could not start the router: {ex.Message}";
+            SetBanner(BannerSeverity.Error, $"{baseMessage} Could not start the router: {ex.Message}");
         }
 
         await RefreshRouterStatusAsync(ct).ConfigureAwait(false);
@@ -667,6 +697,23 @@ public sealed partial class WizardEnvironmentStepViewModel : ObservableObject, I
 
     partial void OnMessageChanged(string? value) => OnPropertyChanged(nameof(HasMessage));
 
+    partial void OnMessageIsErrorChanged(bool value)
+    {
+        if (value)
+        {
+            MessageSeverity = BannerSeverity.Error;
+        }
+        else if (MessageSeverity == BannerSeverity.Error)
+        {
+            MessageSeverity = BannerSeverity.Info;
+        }
+    }
+
+    partial void OnMessageSeverityChanged(BannerSeverity value)
+    {
+        MessageIsError = value == BannerSeverity.Error;
+    }
+
     partial void OnIsBusyChanged(bool value)
     {
         // Busy disables ALL Step 1 actions concurrently (task #150, AC6).
@@ -702,9 +749,14 @@ public sealed partial class WizardEnvironmentStepViewModel : ObservableObject, I
     partial void OnOllamaRunningChanged(bool value)
     {
         OnPropertyChanged(nameof(DetectionText));
+        OnPropertyChanged(nameof(ShowInstallButton));
         OnPropertyChanged(nameof(ShowStartButton));
         OnPropertyChanged(nameof(ShowRunningCheck));
-        AppUiThread.InvokeOrPost(() => StartOllamaCommand.NotifyCanExecuteChanged());
+        AppUiThread.InvokeOrPost(() =>
+        {
+            InstallOllamaCommand.NotifyCanExecuteChanged();
+            StartOllamaCommand.NotifyCanExecuteChanged();
+        });
     }
 
     partial void OnOllamaBinaryPathChanged(string? value) => OnPropertyChanged(nameof(DetectionText));
@@ -720,13 +772,18 @@ public sealed partial class WizardEnvironmentStepViewModel : ObservableObject, I
     partial void OnOllamaPortStatusChanged(OllamaPortStatus value)
     {
         OnPropertyChanged(nameof(OllamaPortLabel));
+        OnPropertyChanged(nameof(ShowInstallButton));
         OnPropertyChanged(nameof(ShowPortOk));
         OnPropertyChanged(nameof(ShowPortWrong));
         OnPropertyChanged(nameof(ShowPortNotRunning));
         OnPropertyChanged(nameof(ShowPortNotDetected));
         OnPropertyChanged(nameof(ShowPortUnknown));
         OnPropertyChanged(nameof(ShowChangePortButton));
-        AppUiThread.InvokeOrPost(() => ChangePortCommand.NotifyCanExecuteChanged());
+        AppUiThread.InvokeOrPost(() =>
+        {
+            InstallOllamaCommand.NotifyCanExecuteChanged();
+            ChangePortCommand.NotifyCanExecuteChanged();
+        });
     }
 
     partial void OnOllamaDetectedPortChanged(int? value) => OnPropertyChanged(nameof(OllamaPortLabel));

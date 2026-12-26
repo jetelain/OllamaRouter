@@ -2,6 +2,7 @@ using System.Collections.ObjectModel;
 using System.Net;
 using CommunityToolkit.Mvvm.ComponentModel;
 using CommunityToolkit.Mvvm.Input;
+using OllamaRouter.App.Converters;
 using OllamaRouter.App.Logging;
 using OllamaRouter.Client;
 using OllamaRouter.Endpoints.RouterApi.Models;
@@ -262,12 +263,18 @@ public sealed partial class WizardRecommendationsStepViewModel : ObservableObjec
     private static readonly string[] RoleOrder =
         ["basic", "agentic_chat", "software_architect", "senior_developer", "junior_developer"];
 
+    private const string MissingBenchmarksFriendlyMessage =
+        "No benchmark results available — run the Step 4 micro-benchmark first";
+    private const string NotBenchmarkedRoleText = "Not benchmarked yet — run the Step 4 micro-benchmark.";
+    private const string UnmetRequirementsRoleText = "No benchmarked model met speed/context requirements (≥ 20 t/s @ 128k).";
+
     private readonly Func<IOllamaRouterApiClient> _clientAccessor;
     private readonly Action? _goToBenchmark;
     // Task #159: the resolved logger (the seam defaults to the static Serilog.Log.Logger).
     private readonly Serilog.ILogger _logger;
     private readonly CancellationTokenSource _disposeCts = new();
     private bool _canGoToBenchmark;
+    private bool _hasTerminalBenchmarkResults;
     private int _disposed;
 
     public WizardRecommendationsStepViewModel(
@@ -308,7 +315,16 @@ public sealed partial class WizardRecommendationsStepViewModel : ObservableObjec
     private bool _messageIsError;
 
     [ObservableProperty]
+    private BannerSeverity _messageSeverity = BannerSeverity.Info;
+
+    [ObservableProperty]
     private bool _isBusy;
+
+    private void SetBanner(BannerSeverity severity, string? message)
+    {
+        MessageSeverity = severity;
+        Message = message;
+    }
 
     public bool HasMessage => !string.IsNullOrWhiteSpace(Message);
 
@@ -323,6 +339,23 @@ public sealed partial class WizardRecommendationsStepViewModel : ObservableObjec
     public bool ShowGoToBenchmark => _canGoToBenchmark;
 
     partial void OnMessageChanged(string? value) => OnPropertyChanged(nameof(HasMessage));
+
+    partial void OnMessageIsErrorChanged(bool value)
+    {
+        if (value)
+        {
+            MessageSeverity = BannerSeverity.Error;
+        }
+        else if (MessageSeverity == BannerSeverity.Error)
+        {
+            MessageSeverity = BannerSeverity.Info;
+        }
+    }
+
+    partial void OnMessageSeverityChanged(BannerSeverity value)
+    {
+        MessageIsError = value == BannerSeverity.Error;
+    }
 
     /// <summary>One-line generated-counts summary (raises <see cref="PropertyChanged"/> below).</summary>
     public string SummaryText => RolesAssigned > 0
@@ -358,29 +391,24 @@ public sealed partial class WizardRecommendationsStepViewModel : ObservableObjec
             await RunOnUiAsync(() => LoadMatrix(matrix));
             if (MessageIsError)
             {
-                MessageIsError = false;
-                Message = null;
+                SetBanner(BannerSeverity.Info, null);
             }
         }
         catch (OllamaRouterApiException ex)
         {
-            MessageIsError = true;
-            Message = $"Router error {(int)ex.Status}: {ex.Error ?? "(no error body)"}";
+            SetBanner(BannerSeverity.Error, $"Router error {(int)ex.Status}: {ex.Error ?? "(no error body)"}");
         }
         catch (System.Net.Http.HttpRequestException ex)
         {
-            MessageIsError = true;
-            Message = $"Connection failed: {ex.Message}";
+            SetBanner(BannerSeverity.Error, $"Connection failed: {ex.Message}");
         }
         catch (System.Net.Sockets.SocketException ex)
         {
-            MessageIsError = true;
-            Message = $"Connection failed: {ex.Message}";
+            SetBanner(BannerSeverity.Error, $"Connection failed: {ex.Message}");
         }
         catch (System.IO.IOException ex)
         {
-            MessageIsError = true;
-            Message = $"Connection failed: {ex.Message}";
+            SetBanner(BannerSeverity.Error, $"Connection failed: {ex.Message}");
         }
     }
 
@@ -439,9 +467,9 @@ public sealed partial class WizardRecommendationsStepViewModel : ObservableObjec
                 await CreateAliasesForMatrixAsync(generated.Recommendations, disposeToken).ConfigureAwait(false);
             if (aliasesFailed > 0)
             {
-                MessageIsError = true;
-                Message = $"Generated {RolesAssigned} role assignment(s) and applied ceilings ({ceilingSummary}), " +
-                          $"but alias creation failed on {aliasesFailed} target(s): {aliasFailures[0]}.";
+                SetBanner(BannerSeverity.Error,
+                    $"Generated {RolesAssigned} role assignment(s) and applied ceilings ({ceilingSummary}), " +
+                    $"but alias creation failed on {aliasesFailed} target(s): {aliasFailures[0]}.");
                 _logger.Warning(
                     "Wizard step 5: alias creation failed on {Failed} target(s) (first: {FirstFailure})",
                     aliasesFailed, aliasFailures[0]);
@@ -449,8 +477,8 @@ public sealed partial class WizardRecommendationsStepViewModel : ObservableObjec
             else
             {
                 var aliasSuffix = aliasesCreated > 0 ? $"; created {aliasesCreated} context alias(es)" : string.Empty;
-                MessageIsError = false;
-                Message = $"Generated {RolesAssigned} role assignment(s) and applied ceilings ({ceilingSummary}).{aliasSuffix}";
+                SetBanner(BannerSeverity.Success,
+                    $"Generated {RolesAssigned} role assignment(s) and applied ceilings ({ceilingSummary}).{aliasSuffix}");
                 _logger.Information("Wizard step 5: recommendations applied ({Summary})", Message);
             }
         }
@@ -458,46 +486,33 @@ public sealed partial class WizardRecommendationsStepViewModel : ObservableObjec
         {
             if (!generatedOk)
             {
-                _logger.Information("Wizard step 5: recommendations generate — none available (409 — benchmark first)");
-                MessageIsError = true;
-                Message = "No benchmark results available — run the Step 4 micro-benchmark first";
-                _canGoToBenchmark = true;
-                AppUiThread.InvokeOrPost(() =>
-                {
-                    GoToBenchmarkCommand.NotifyCanExecuteChanged();
-                    OnPropertyChanged(nameof(ShowGoToBenchmark));
-                });
+                await HandleGenerateConflictAsync(ex).ConfigureAwait(false);
             }
             else
             {
                 _logger.Warning("Wizard step 5: recommendations apply failed (409 — nothing to apply)");
-                MessageIsError = true;
-                Message = "Recommendations were generated, but could not be applied — generate or benchmark again.";
+                SetBanner(BannerSeverity.Error, "Recommendations were generated, but could not be applied — generate or benchmark again.");
             }
         }
         catch (OllamaRouterApiException ex)
         {
             _logger.Warning("Wizard step 5: recommendations generate/apply failed: {Message}", ex.Message);
-            MessageIsError = true;
-            Message = $"Router error {(int)ex.Status}: {ex.Error ?? "(no error body)"}";
+            SetBanner(BannerSeverity.Error, $"Router error {(int)ex.Status}: {ex.Error ?? "(no error body)"}");
         }
         catch (System.Net.Http.HttpRequestException ex)
         {
             _logger.Warning("Wizard step 5: recommendations generate/apply failed: {Message}", ex.Message);
-            MessageIsError = true;
-            Message = $"Connection failed: {ex.Message}";
+            SetBanner(BannerSeverity.Error, $"Connection failed: {ex.Message}");
         }
         catch (System.Net.Sockets.SocketException ex)
         {
             _logger.Warning("Wizard step 5: recommendations generate/apply failed: {Message}", ex.Message);
-            MessageIsError = true;
-            Message = $"Connection failed: {ex.Message}";
+            SetBanner(BannerSeverity.Error, $"Connection failed: {ex.Message}");
         }
         catch (System.IO.IOException ex)
         {
             _logger.Warning("Wizard step 5: recommendations generate/apply failed: {Message}", ex.Message);
-            MessageIsError = true;
-            Message = $"Connection failed: {ex.Message}";
+            SetBanner(BannerSeverity.Error, $"Connection failed: {ex.Message}");
         }
         finally
         {
@@ -524,45 +539,33 @@ public sealed partial class WizardRecommendationsStepViewModel : ObservableObjec
             _logger.Information(
                 "Wizard step 5: recommendations generated ({Roles} role(s), {Nodes} node(s))",
                 RolesAssigned, NodesConfigured);
-            MessageIsError = false;
-            Message = $"Generated {RolesAssigned} role assignment(s) across {NodesConfigured} node(s) " +
-                      $"({TotalContextCeilings} context ceiling(s)).";
+            SetBanner(BannerSeverity.Success,
+                $"Generated {RolesAssigned} role assignment(s) across {NodesConfigured} node(s) " +
+                $"({TotalContextCeilings} context ceiling(s)).");
         }
         catch (OllamaRouterApiException ex) when (ex.Status == HttpStatusCode.Conflict)
         {
-            _logger.Information("Wizard step 5: recommendations generate — none available (409 — benchmark first)");
-            MessageIsError = true;
-            Message = "No benchmark results available — run the Step 4 micro-benchmark first";
-            _canGoToBenchmark = true;
-            AppUiThread.InvokeOrPost(() =>
-            {
-                GoToBenchmarkCommand.NotifyCanExecuteChanged();
-                OnPropertyChanged(nameof(ShowGoToBenchmark));
-            });
+            await HandleGenerateConflictAsync(ex).ConfigureAwait(false);
         }
         catch (OllamaRouterApiException ex)
         {
             _logger.Warning("Wizard step 5: recommendations generate failed: {Message}", ex.Message);
-            MessageIsError = true;
-            Message = $"Router error {(int)ex.Status}: {ex.Error ?? "(no error body)"}";
+            SetBanner(BannerSeverity.Error, $"Router error {(int)ex.Status}: {ex.Error ?? "(no error body)"}");
         }
         catch (System.Net.Http.HttpRequestException ex)
         {
             _logger.Warning("Wizard step 5: recommendations generate failed: {Message}", ex.Message);
-            MessageIsError = true;
-            Message = $"Connection failed: {ex.Message}";
+            SetBanner(BannerSeverity.Error, $"Connection failed: {ex.Message}");
         }
         catch (System.Net.Sockets.SocketException ex)
         {
             _logger.Warning("Wizard step 5: recommendations generate failed: {Message}", ex.Message);
-            MessageIsError = true;
-            Message = $"Connection failed: {ex.Message}";
+            SetBanner(BannerSeverity.Error, $"Connection failed: {ex.Message}");
         }
         catch (System.IO.IOException ex)
         {
             _logger.Warning("Wizard step 5: recommendations generate failed: {Message}", ex.Message);
-            MessageIsError = true;
-            Message = $"Connection failed: {ex.Message}";
+            SetBanner(BannerSeverity.Error, $"Connection failed: {ex.Message}");
         }
         finally
         {
@@ -634,8 +637,7 @@ public sealed partial class WizardRecommendationsStepViewModel : ObservableObjec
 
             if (liveMatrix is null)
             {
-                MessageIsError = false;
-                Message = baseMessage;
+                SetBanner(BannerSeverity.Success, baseMessage);
                 _logger.Information("Wizard step 5: recommendations applied ({Summary})", Message);
             }
             else
@@ -648,8 +650,8 @@ public sealed partial class WizardRecommendationsStepViewModel : ObservableObjec
                     var lead = response.Targets is null || response.Targets.Count == 0
                         ? "Applied (no per-target ceilings)"
                         : "Applied: " + string.Join(", ", response.Targets.Select(t => $"{t.Target} → {t.MaxContextCeiling}"));
-                    MessageIsError = true;
-                    Message = $"{lead}, but alias creation failed on {aliasesFailed} target(s): {aliasFailures[0]}.";
+                    SetBanner(BannerSeverity.Error,
+                        $"{lead}, but alias creation failed on {aliasesFailed} target(s): {aliasFailures[0]}.");
                     _logger.Warning(
                         "Wizard step 5: alias creation failed on {Failed} target(s) (first: {FirstFailure})",
                         aliasesFailed, aliasFailures[0]);
@@ -657,8 +659,7 @@ public sealed partial class WizardRecommendationsStepViewModel : ObservableObjec
                 else
                 {
                     var aliasSuffix = aliasesCreated > 0 ? $"; created {aliasesCreated} context alias(es)" : string.Empty;
-                    MessageIsError = false;
-                    Message = baseMessage + aliasSuffix;
+                    SetBanner(BannerSeverity.Success, baseMessage + aliasSuffix);
                     _logger.Information("Wizard step 5: recommendations applied ({Summary})", Message);
                 }
             }
@@ -666,32 +667,27 @@ public sealed partial class WizardRecommendationsStepViewModel : ObservableObjec
         catch (OllamaRouterApiException ex) when (ex.Status == HttpStatusCode.Conflict)
         {
             _logger.Warning("Wizard step 5: recommendations apply failed (409 — nothing to apply)");
-            MessageIsError = true;
-            Message = "No recommendations to apply — generate them first.";
+            SetBanner(BannerSeverity.Error, "No recommendations to apply — generate them first.");
         }
         catch (OllamaRouterApiException ex)
         {
             _logger.Warning("Wizard step 5: recommendations apply failed: {Message}", ex.Message);
-            MessageIsError = true;
-            Message = $"Router error {(int)ex.Status}: {ex.Error ?? "(no error body)"}";
+            SetBanner(BannerSeverity.Error, $"Router error {(int)ex.Status}: {ex.Error ?? "(no error body)"}");
         }
         catch (System.Net.Http.HttpRequestException ex)
         {
             _logger.Warning("Wizard step 5: recommendations apply failed: {Message}", ex.Message);
-            MessageIsError = true;
-            Message = $"Connection failed: {ex.Message}";
+            SetBanner(BannerSeverity.Error, $"Connection failed: {ex.Message}");
         }
         catch (System.Net.Sockets.SocketException ex)
         {
             _logger.Warning("Wizard step 5: recommendations apply failed: {Message}", ex.Message);
-            MessageIsError = true;
-            Message = $"Connection failed: {ex.Message}";
+            SetBanner(BannerSeverity.Error, $"Connection failed: {ex.Message}");
         }
         catch (System.IO.IOException ex)
         {
             _logger.Warning("Wizard step 5: recommendations apply failed: {Message}", ex.Message);
-            MessageIsError = true;
-            Message = $"Connection failed: {ex.Message}";
+            SetBanner(BannerSeverity.Error, $"Connection failed: {ex.Message}");
         }
         finally
         {
@@ -709,6 +705,60 @@ public sealed partial class WizardRecommendationsStepViewModel : ObservableObjec
     private bool CanAct() => !IsBusy;
 
     private bool CanGoToBenchmark() => _canGoToBenchmark && !IsBusy;
+
+    private async Task HandleGenerateConflictAsync(OllamaRouterApiException ex)
+    {
+        var serverError = ex.Error;
+        var hasServerError = !string.IsNullOrWhiteSpace(serverError);
+        var isNonEligibleDiagnostic = hasServerError
+            && (serverError!.StartsWith("Benchmarked ", StringComparison.OrdinalIgnoreCase)
+                || serverError.StartsWith("Benchmark completed ", StringComparison.OrdinalIgnoreCase));
+
+        if (isNonEligibleDiagnostic)
+        {
+            _hasTerminalBenchmarkResults = true;
+            _logger.Information("Wizard step 5: recommendations generate — no eligible models (409): {Error}", serverError);
+            SetBanner(BannerSeverity.Error, serverError!);
+        }
+        else
+        {
+            _logger.Information("Wizard step 5: recommendations generate — none available (409 — benchmark first)");
+            SetBanner(BannerSeverity.Error, MissingBenchmarksFriendlyMessage);
+        }
+
+        if (RoleRows.Any(r => !r.Benchmarked))
+        {
+            await RunOnUiAsync(RefreshUnassignedRoleDescriptions);
+        }
+
+        _canGoToBenchmark = true;
+        AppUiThread.InvokeOrPost(() =>
+        {
+            GoToBenchmarkCommand.NotifyCanExecuteChanged();
+            OnPropertyChanged(nameof(ShowGoToBenchmark));
+        });
+    }
+
+    private void RefreshUnassignedRoleDescriptions()
+    {
+        var text = _hasTerminalBenchmarkResults ? UnmetRequirementsRoleText : NotBenchmarkedRoleText;
+        for (var i = 0; i < RoleRows.Count; i++)
+        {
+            var row = RoleRows[i];
+            if (!row.Benchmarked && !string.Equals(row.Description, text, StringComparison.Ordinal))
+            {
+                RoleRows[i] = new RecommendationRoleRow
+                {
+                    Role = row.Role,
+                    Model = null,
+                    RecommendedContextWindow = null,
+                    Description = text,
+                    Benchmarked = false,
+                    Nodes = [],
+                };
+            }
+        }
+    }
 
     private void LoadMatrix(FleetRecommendations matrix, int? nodesConfiguredOverride = null)
     {
@@ -747,7 +797,7 @@ public sealed partial class WizardRecommendationsStepViewModel : ObservableObjec
                     Role = role,
                     Model = null,
                     RecommendedContextWindow = null,
-                    Description = "Not benchmarked yet — run the Step 4 micro-benchmark.",
+                    Description = _hasTerminalBenchmarkResults ? UnmetRequirementsRoleText : NotBenchmarkedRoleText,
                     Benchmarked = false,
                     Nodes = [],
                 });
@@ -936,7 +986,14 @@ public sealed partial class WizardRecommendationsStepViewModel : ObservableObjec
             return;
         }
 
-        if (await HasCompletedBenchmarkResultsAsync(ct).ConfigureAwait(false))
+        var previousTerminal = _hasTerminalBenchmarkResults;
+        var hasCompleted = await HasCompletedBenchmarkResultsAsync(ct).ConfigureAwait(false);
+        if (_hasTerminalBenchmarkResults != previousTerminal && RoleRows.Any(r => !r.Benchmarked))
+        {
+            await RunOnUiAsync(RefreshUnassignedRoleDescriptions);
+        }
+
+        if (hasCompleted)
         {
             await GenerateAndApply().ConfigureAwait(false);
         }
@@ -947,6 +1004,10 @@ public sealed partial class WizardRecommendationsStepViewModel : ObservableObjec
         try
         {
             var results = await _clientAccessor().GetBenchmarkResultsAsync(ct).ConfigureAwait(false);
+            var hasTerminal = results.Targets.Any(t =>
+                t.Status is not (BenchmarkRunStatus.Running or BenchmarkRunStatus.NotStarted));
+            _hasTerminalBenchmarkResults = hasTerminal;
+
             return results.Targets.Any(t =>
                 t.Status is BenchmarkRunStatus.Succeeded or BenchmarkRunStatus.PartiallySucceeded);
         }

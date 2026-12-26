@@ -620,7 +620,7 @@ public sealed class Stream3SetupWizardRegressionTests
 
     // ------------------------------------------------------------------
     //  W10 — WizardBenchmarkStepViewModel server Viable
-    //  (BandwidthText stays in MB/s as pinned by SetupWizardViewModelsTests.)
+    //  (BandwidthText is formatted in GB/s matching Step 2.)
     // ------------------------------------------------------------------
 
     [Theory]

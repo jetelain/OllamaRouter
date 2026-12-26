@@ -297,7 +297,7 @@ public sealed class Stream6BDesktopUxLayoutTests :
             Assert.True(closeBtn.IsCancel);
 
             var progress = all.OfType<ProgressBar>().Single();
-            Assert.True(progress.IsIndeterminate);
+            Assert.Equal("IsBusy", BindingPath(progress, ProgressBar.IsIndeterminateProperty));
             Assert.Equal("IsBusy", BindingPath(progress, Control.IsVisibleProperty));
 
             // 7-column candidate headers present
@@ -431,7 +431,7 @@ public sealed class Stream6BDesktopUxLayoutTests :
             Assert.NotNull(BindingPath(uninstallBtn, Control.IsEnabledProperty));
             Assert.NotNull(BindingPath(cancelBtn, Control.IsVisibleProperty));
             var progress = uninstallAll.OfType<ProgressBar>().Single();
-            Assert.True(progress.IsIndeterminate);
+            Assert.Equal("IsBusy", BindingPath(progress, ProgressBar.IsIndeterminateProperty));
             Assert.Equal("IsBusy", BindingPath(progress, Control.IsVisibleProperty));
 
             // EditAgentWalletDialog (only IsCancel on Close, NO IsDefault, WalletStatusTextConverter)

@@ -7,18 +7,22 @@
   <ScrollViewer>
     <StackPanel Spacing="12">
 
-      <ProgressBar IsIndeterminate="True" IsVisible="{Binding IsBusy}" Height="4" />
+      <Border IsVisible="{Binding IsBusy}"
+              Height="3"
+              CornerRadius="1.5"
+              Background="{DynamicResource NightCodeAccentIndigoLightText}"
+              Opacity="0.7" />
 
       <Border IsVisible="{Binding HasMessage}"
               Padding="10,8"
               CornerRadius="6"
-              Background="{Binding MessageIsError, Converter={x:Static conv:BoolToBannerBackgroundConverter.Instance}}"
-              BorderBrush="{Binding MessageIsError, Converter={x:Static conv:BoolToBannerBorderConverter.Instance}}"
+              Background="{Binding MessageSeverity, Converter={x:Static conv:BannerSeverityToBrushConverter.Background}}"
+              BorderBrush="{Binding MessageSeverity, Converter={x:Static conv:BannerSeverityToBrushConverter.Border}}"
               BorderThickness="1">
         <TextBlock Text="{Binding Message}"
                    FontSize="12"
                    TextWrapping="Wrap"
-                   Foreground="{Binding MessageIsError, Converter={x:Static conv:BoolToMessageForegroundConverter.Instance}}" />
+                   Foreground="{Binding MessageSeverity, Converter={x:Static conv:BannerSeverityToBrushConverter.Foreground}}" />
       </Border>
       
       <!-- Step Intro Card -->

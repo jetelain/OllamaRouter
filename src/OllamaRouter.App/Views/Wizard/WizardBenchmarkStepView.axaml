@@ -7,7 +7,7 @@
   <ScrollViewer>
     <StackPanel Spacing="12">
 
-      <ProgressBar IsIndeterminate="True" IsVisible="{Binding IsBusy}" Height="4" />
+      <ProgressBar IsIndeterminate="{Binding IsBusy}" IsVisible="{Binding IsBusy}" Height="4" />
 
       <Border IsVisible="{Binding HasMessage}"
               Padding="10,8"
@@ -40,7 +40,7 @@
               <TextBlock TextWrapping="Wrap"
                          FontSize="12"
                          Foreground="{DynamicResource SemiColorText2}"
-                         Text="Benchmark the selected candidate models on every active node. A context is viable at 20 tokens/s or faster; models marked as not fitting start unchecked." />
+                         Text="Benchmark the selected candidate models on every active node. A context is viable at 20 tokens/s or faster; defaults pre-select one quantization per family (or the smallest fitting model when only CPU-offloaded candidates fit on a discrete GPU)." />
             </StackPanel>
             <StackPanel Grid.Column="1" Orientation="Horizontal" Spacing="8" VerticalAlignment="Center">
               <Button Content="Run benchmarks"
@@ -84,7 +84,10 @@
               BorderThickness="1">
         <StackPanel Spacing="10">
           <Grid ColumnDefinitions="*,Auto" ColumnSpacing="12">
-            <TextBlock Grid.Column="0" Text="Candidate models" FontSize="14" FontWeight="SemiBold" VerticalAlignment="Center" />
+            <StackPanel Grid.Column="0" Orientation="Horizontal" Spacing="10" VerticalAlignment="Center">
+              <TextBlock Text="Candidate models" FontSize="14" FontWeight="SemiBold" VerticalAlignment="Center" />
+              <TextBlock Text="{Binding SelectedSummaryText}" FontSize="12" Foreground="{DynamicResource SemiColorText2}" VerticalAlignment="Center" />
+            </StackPanel>
             <StackPanel Grid.Column="1" Orientation="Horizontal" Spacing="8">
               <Button Content="Select fitting" Command="{Binding SelectFittingOnlyCommand}" />
               <Button Content="Select none" Command="{Binding SelectNoneCommand}" />
@@ -108,25 +111,36 @@
                       <TextBlock Text="{Binding BandwidthText}" Foreground="{DynamicResource SemiColorText2}" Margin="0,0,10,2" />
                       <TextBlock Text="{Binding Note}" Foreground="{DynamicResource NightCodeAccentAmber}" TextWrapping="Wrap" Margin="0,0,0,2" />
                     </WrapPanel>
+                    <Border IsVisible="{Binding HasCpuOffloadHint}"
+                            Padding="8,6"
+                            CornerRadius="6"
+                            Background="{DynamicResource SemiColorWarningLight}"
+                            BorderBrush="{DynamicResource SemiColorWarning}"
+                            BorderThickness="1">
+                      <TextBlock Text="{Binding CpuOffloadHint}"
+                                 FontSize="12"
+                                 TextWrapping="Wrap"
+                                 Foreground="{DynamicResource NightCodeAccentAmber}" />
+                    </Border>
                     <ItemsControl ItemsSource="{Binding Models}">
                       <ItemsControl.ItemTemplate>
                         <DataTemplate x:DataType="vm:BenchmarkCandidateRow">
                           <StackPanel Spacing="1" Margin="8,2,0,4">
-                            <StackPanel Orientation="Horizontal" Spacing="10">
-                              <CheckBox IsChecked="{Binding IsSelected}" VerticalAlignment="Center" />
-                              <TextBlock Text="{Binding Model}" Width="160" FontWeight="SemiBold"
+                            <Grid ColumnDefinitions="Auto,*,Auto" ColumnSpacing="10">
+                              <CheckBox Grid.Column="0" IsChecked="{Binding IsSelected}" VerticalAlignment="Center" />
+                              <TextBlock Grid.Column="1" Text="{Binding Model}" FontWeight="SemiBold"
                                          TextTrimming="CharacterEllipsis" ToolTip.Tip="{Binding Model}" VerticalAlignment="Center" />
-                              <TextBlock Text="{Binding ClassText}" Foreground="{DynamicResource SemiColorText2}" FontSize="12" VerticalAlignment="Center" />
-                            </StackPanel>
-                            <StackPanel Orientation="Horizontal" Spacing="10" Margin="28,0,0,0">
-                              <TextBlock Text="{Binding RolesText}" Width="260" FontSize="12" Foreground="{DynamicResource SemiColorText2}"
+                              <TextBlock Grid.Column="2" Text="{Binding ClassText}" Foreground="{DynamicResource SemiColorText2}" FontSize="12" VerticalAlignment="Center" />
+                            </Grid>
+                            <Grid ColumnDefinitions="*,Auto" ColumnSpacing="10" Margin="28,0,0,0">
+                              <TextBlock Grid.Column="0" Text="{Binding RolesText}" FontSize="12" Foreground="{DynamicResource SemiColorText2}"
                                          TextTrimming="CharacterEllipsis" ToolTip.Tip="{Binding RolesText}" VerticalAlignment="Center" />
-                              <TextBlock Text="{Binding FitText}"
+                              <TextBlock Grid.Column="1" Text="{Binding FitText}"
                                          FontSize="12"
                                          FontWeight="SemiBold"
                                          Foreground="{Binding FitText, Converter={x:Static conv:FitTextToBrushConverter.Instance}}"
                                          VerticalAlignment="Center" />
-                            </StackPanel>
+                            </Grid>
                           </StackPanel>
                         </DataTemplate>
                       </ItemsControl.ItemTemplate>
@@ -146,10 +160,11 @@
       </Border>
 
       <!-- Two-Column Run Status & Results Split (mirrors NCF Installer Step 2/3) -->
-      <Grid ColumnDefinitions="1*,2*" ColumnSpacing="12">
+      <Grid ColumnDefinitions="0.7*,2.3*" ColumnSpacing="12">
         <Border Grid.Column="0"
-                Padding="14"
+                Padding="12"
                 CornerRadius="8"
+                MinWidth="170"
                 Background="{DynamicResource NightCodeBgSurface}"
                 BorderBrush="{DynamicResource SemiColorBorder}"
                 BorderThickness="1">
@@ -199,44 +214,65 @@
                 Background="{DynamicResource NightCodeBgSurface}"
                 BorderBrush="{DynamicResource SemiColorBorder}"
                 BorderThickness="1">
-          <StackPanel Spacing="8">
+          <StackPanel Spacing="8" Grid.IsSharedSizeScope="True">
             <TextBlock Text="Results (per model × context)" FontSize="14" FontWeight="SemiBold" />
-            <Grid ColumnDefinitions="0.9*,1.2*,1.1*,0.7*,0.8*,1.4*" ColumnSpacing="8" Margin="8,0"
-                  IsVisible="{Binding HasResultRows}">
-              <TextBlock Grid.Column="0" Text="Target" FontSize="11" FontWeight="SemiBold" Foreground="{DynamicResource SemiColorText2}" />
-              <TextBlock Grid.Column="1" Text="Model" FontSize="11" FontWeight="SemiBold" Foreground="{DynamicResource SemiColorText2}" />
-              <TextBlock Grid.Column="2" Text="Role" FontSize="11" FontWeight="SemiBold" Foreground="{DynamicResource SemiColorText2}" />
-              <TextBlock Grid.Column="3" Text="Context" FontSize="11" FontWeight="SemiBold" Foreground="{DynamicResource SemiColorText2}" />
-              <TextBlock Grid.Column="4" Text="Speed" FontSize="11" FontWeight="SemiBold" Foreground="{DynamicResource SemiColorText2}" />
-              <TextBlock Grid.Column="5" Text="Status" FontSize="11" FontWeight="SemiBold" Foreground="{DynamicResource SemiColorText2}" />
-            </Grid>
-            <ItemsControl ItemsSource="{Binding ResultRows}">
-              <ItemsControl.ItemTemplate>
-                <DataTemplate x:DataType="vm:BenchmarkResultRow">
-                  <Border Padding="8,6"
-                          Margin="0,0,0,6"
-                          CornerRadius="6"
-                          Background="{DynamicResource NightCodeBgInput}"
-                          BorderBrush="{DynamicResource SemiColorBorder}"
-                          BorderThickness="1">
-                    <Grid ColumnDefinitions="0.9*,1.2*,1.1*,0.7*,0.8*,1.4*" ColumnSpacing="8">
-                      <TextBlock Grid.Column="0" Text="{Binding Target}" FontWeight="SemiBold" TextTrimming="CharacterEllipsis" ToolTip.Tip="{Binding Target}" />
-                      <TextBlock Grid.Column="1" Text="{Binding Model}" TextTrimming="CharacterEllipsis" ToolTip.Tip="{Binding Model}" />
-                      <TextBlock Grid.Column="2" Text="{Binding Role}" Foreground="{DynamicResource SemiColorText2}" TextTrimming="CharacterEllipsis" ToolTip.Tip="{Binding Role}" />
-                      <TextBlock Grid.Column="3" Text="{Binding ContextText}" />
-                      <TextBlock Grid.Column="4" Text="{Binding ThroughputText}" FontWeight="SemiBold" />
-                      <StackPanel Grid.Column="5" Spacing="2">
-                        <TextBlock Text="viable" Foreground="{DynamicResource SemiColorSuccess}" FontWeight="SemiBold" IsVisible="{Binding Viable}" />
-                        <TextBlock Text="{Binding Reason}"
-                                   Foreground="{DynamicResource NightCodeAccentCrimsonLightText}"
-                                   TextWrapping="Wrap"
-                                   IsVisible="{Binding Reason, Converter={x:Static StringConverters.IsNotNullOrEmpty}}" />
-                      </StackPanel>
-                    </Grid>
-                  </Border>
-                </DataTemplate>
-              </ItemsControl.ItemTemplate>
-            </ItemsControl>
+            <ScrollViewer HorizontalScrollBarVisibility="Auto" VerticalScrollBarVisibility="Disabled">
+              <StackPanel Spacing="6">
+                <Grid ColumnSpacing="8" Margin="9,0"
+                      IsVisible="{Binding HasResultRows}">
+                  <Grid.ColumnDefinitions>
+                    <ColumnDefinition Width="Auto" MinWidth="60" SharedSizeGroup="ResTarget" />
+                    <ColumnDefinition Width="1.3*" MinWidth="120" />
+                    <ColumnDefinition Width="Auto" MinWidth="80" SharedSizeGroup="ResRole" />
+                    <ColumnDefinition Width="Auto" MinWidth="92" SharedSizeGroup="ResCtx" />
+                    <ColumnDefinition Width="Auto" MinWidth="68" SharedSizeGroup="ResSpeed" />
+                    <ColumnDefinition Width="1.2*" MinWidth="80" />
+                  </Grid.ColumnDefinitions>
+                  <TextBlock Grid.Column="0" Text="Target" FontSize="11" FontWeight="SemiBold" Foreground="{DynamicResource SemiColorText2}" />
+                  <TextBlock Grid.Column="1" Text="Model" FontSize="11" FontWeight="SemiBold" Foreground="{DynamicResource SemiColorText2}" />
+                  <TextBlock Grid.Column="2" Text="Role" FontSize="11" FontWeight="SemiBold" Foreground="{DynamicResource SemiColorText2}" />
+                  <TextBlock Grid.Column="3" Text="Context" FontSize="11" FontWeight="SemiBold" Foreground="{DynamicResource SemiColorText2}" />
+                  <TextBlock Grid.Column="4" Text="Speed" FontSize="11" FontWeight="SemiBold" Foreground="{DynamicResource SemiColorText2}" />
+                  <TextBlock Grid.Column="5" Text="Status" FontSize="11" FontWeight="SemiBold" Foreground="{DynamicResource SemiColorText2}" />
+                </Grid>
+                <ItemsControl ItemsSource="{Binding ResultRows}">
+                  <ItemsControl.ItemTemplate>
+                    <DataTemplate x:DataType="vm:BenchmarkResultRow">
+                      <Border Padding="8,6"
+                              Margin="0,0,0,6"
+                              CornerRadius="6"
+                              Background="{DynamicResource NightCodeBgInput}"
+                              BorderBrush="{DynamicResource SemiColorBorder}"
+                              BorderThickness="1">
+                        <Grid ColumnSpacing="8">
+                          <Grid.ColumnDefinitions>
+                            <ColumnDefinition Width="Auto" MinWidth="60" SharedSizeGroup="ResTarget" />
+                            <ColumnDefinition Width="1.3*" MinWidth="120" />
+                            <ColumnDefinition Width="Auto" MinWidth="80" SharedSizeGroup="ResRole" />
+                            <ColumnDefinition Width="Auto" MinWidth="92" SharedSizeGroup="ResCtx" />
+                            <ColumnDefinition Width="Auto" MinWidth="68" SharedSizeGroup="ResSpeed" />
+                            <ColumnDefinition Width="1.2*" MinWidth="80" />
+                          </Grid.ColumnDefinitions>
+                          <TextBlock Grid.Column="0" Text="{Binding Target}" FontWeight="SemiBold" TextTrimming="CharacterEllipsis" ToolTip.Tip="{Binding Target}" />
+                          <TextBlock Grid.Column="1" Text="{Binding Model}" TextTrimming="CharacterEllipsis" ToolTip.Tip="{Binding Model}" />
+                          <TextBlock Grid.Column="2" Text="{Binding Role}" Foreground="{DynamicResource SemiColorText2}" TextTrimming="CharacterEllipsis" ToolTip.Tip="{Binding Role}" />
+                          <TextBlock Grid.Column="3" Text="{Binding ContextText}" TextTrimming="CharacterEllipsis" ToolTip.Tip="{Binding ContextText}" />
+                          <TextBlock Grid.Column="4" Text="{Binding ThroughputText}" FontWeight="SemiBold" TextTrimming="CharacterEllipsis" ToolTip.Tip="{Binding ThroughputText}" />
+                          <StackPanel Grid.Column="5" Spacing="2">
+                            <TextBlock Text="viable" Foreground="{DynamicResource SemiColorSuccess}" FontWeight="SemiBold" IsVisible="{Binding Viable}" />
+                            <TextBlock Text="{Binding Reason}"
+                                       Foreground="{DynamicResource NightCodeAccentCrimsonLightText}"
+                                       TextWrapping="Wrap"
+                                       ToolTip.Tip="{Binding Reason}"
+                                       IsVisible="{Binding Reason, Converter={x:Static StringConverters.IsNotNullOrEmpty}}" />
+                          </StackPanel>
+                        </Grid>
+                      </Border>
+                    </DataTemplate>
+                  </ItemsControl.ItemTemplate>
+                </ItemsControl>
+              </StackPanel>
+            </ScrollViewer>
             <TextBlock IsVisible="{Binding !HasResultRows}"
                        Text="No benchmark results yet. Click Run benchmarks to measure throughput and context ceilings."
                        FontSize="12"

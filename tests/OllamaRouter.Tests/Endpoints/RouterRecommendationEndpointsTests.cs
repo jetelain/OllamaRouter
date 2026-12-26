@@ -336,6 +336,71 @@ public sealed class RouterRecommendationEndpointsTests : IDisposable
     }
 
     [Fact]
+    public async Task PostGenerate_TerminalResultsButNoneEligible_409_DiagnosticMessage_FileNotWritten()
+    {
+        var terminal = new BenchmarkTargetResult("Laptop", BenchmarkRunStatus.Succeeded,
+            DateTimeOffset.UtcNow.AddMinutes(-2), DateTimeOffset.UtcNow,
+            [
+                new BenchmarkContextResult("jetelain/Qwen3.6-35B-A3B:q4", UsageRole.BasicModel, 32_768, 64, (long)(64e9 / 5.9), 5.9, 5_000, Viable: false, Reason: "below 20 t/s"),
+                new BenchmarkContextResult("jetelain/Qwen3.6-35B-A3B:q4", UsageRole.BasicModel, 131_072, 64, (long)(64e9 / 4.2), 4.2, 5_000, Viable: false, Reason: "below 20 t/s"),
+            ]);
+        await using var harness = await CreateAppAsync(new StubRunner([terminal]));
+
+        using var response = await harness.Client.PostAsync("/api/router/recommendations/generate", null);
+        Assert.Equal(System.Net.HttpStatusCode.Conflict, response.StatusCode);
+
+        var body = JsonNode.Parse(await response.Content.ReadAsStringAsync());
+        var error = body?["error"]?.GetValue<string>();
+        Assert.NotNull(error);
+        Assert.Contains("Benchmarked 1 model(s)", error);
+        Assert.Contains("5.9 t/s", error);
+        Assert.Contains("ctx 32768", error);
+        Assert.Contains("Cloud provider", error);
+        Assert.False(File.Exists(Path.Combine(_stateDirectory, "recommended.json")));
+    }
+
+    [Fact]
+    public async Task PostGenerate_TerminalWithZeroThroughputRows_409_DiagnosticMessage_FileNotWritten()
+    {
+        var terminal = new BenchmarkTargetResult("Laptop", BenchmarkRunStatus.Failed,
+            DateTimeOffset.UtcNow.AddMinutes(-2), DateTimeOffset.UtcNow,
+            [
+                new BenchmarkContextResult("jetelain/Qwen3.6-35B-A3B:q4", UsageRole.BasicModel, 32_768, 0, 0, 0.0, 0.0, Viable: false, Reason: "oom"),
+                new BenchmarkContextResult("jetelain/Flint:q4", UsageRole.BasicModel, 32_768, 0, 0, double.NaN, 0.0, Viable: false, Reason: "nan"),
+            ]);
+        await using var harness = await CreateAppAsync(new StubRunner([terminal]));
+
+        using var response = await harness.Client.PostAsync("/api/router/recommendations/generate", null);
+        Assert.Equal(System.Net.HttpStatusCode.Conflict, response.StatusCode);
+
+        var body = JsonNode.Parse(await response.Content.ReadAsStringAsync());
+        var error = body?["error"]?.GetValue<string>();
+        Assert.NotNull(error);
+        Assert.Contains("Benchmarked 2 model(s)", error);
+        Assert.Contains("no", error, StringComparison.OrdinalIgnoreCase);
+        Assert.Contains("Cloud provider", error);
+        Assert.False(File.Exists(Path.Combine(_stateDirectory, "recommended.json")));
+    }
+
+    [Fact]
+    public async Task PostGenerate_TerminalWithNoResultRows_409_DiagnosticMessage_FileNotWritten()
+    {
+        var terminal = new BenchmarkTargetResult("Laptop", BenchmarkRunStatus.Cancelled,
+            DateTimeOffset.UtcNow.AddMinutes(-2), DateTimeOffset.UtcNow, []);
+        await using var harness = await CreateAppAsync(new StubRunner([terminal]));
+
+        using var response = await harness.Client.PostAsync("/api/router/recommendations/generate", null);
+        Assert.Equal(System.Net.HttpStatusCode.Conflict, response.StatusCode);
+
+        var body = JsonNode.Parse(await response.Content.ReadAsStringAsync());
+        var error = body?["error"]?.GetValue<string>();
+        Assert.NotNull(error);
+        Assert.Contains("Benchmark completed on 1 target(s)", error);
+        Assert.Contains("Cloud provider", error);
+        Assert.False(File.Exists(Path.Combine(_stateDirectory, "recommended.json")));
+    }
+
+    [Fact]
     public async Task PostGenerate_DI_InjectsIOptionsCatalog_CustomCatalogWins_DefaultModelsNotHardcoded()
     {
         // The generate handler consumes IOptions\u003cCandidateModelCatalogOptions\u003e.Value.Models

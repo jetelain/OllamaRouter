@@ -74,7 +74,7 @@
         </Grid>
 
         <!-- Loading indicator -->
-        <ProgressBar Height="2" IsIndeterminate="True" IsVisible="{Binding IsBusy}"/>
+        <ProgressBar Height="2" IsIndeterminate="{Binding IsBusy}" IsVisible="{Binding IsBusy}"/>
       </StackPanel>
     </Border>
 

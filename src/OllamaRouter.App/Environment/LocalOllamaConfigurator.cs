@@ -262,12 +262,12 @@ internal sealed class LocalOllamaConfigurator
 
     /// <summary>
     /// One-click INSTALL via the official ollama.com script (task #150 — all three OSes):
-    /// Windows → <c>powershell.exe</c> + <c>install.ps1</c>, elevated through the UAC
-    /// <c>runas</c> verb; macOS/Linux → <c>/bin/sh</c> + <c>curl -fsSL …/install.sh | sh</c>.
-    /// Never throws: launch failures (e.g. a DECLINED UAC prompt → <c>Win32Exception</c>) and
-    /// non-zero exits are mapped to readable messages naming the failure. The Step 1 view
-    /// model performs the re-detection on completion (one owner, same pattern as every other
-    /// action).
+    /// Windows → <c>powershell.exe</c> + <c>install.ps1</c> (per-user install into
+    /// <c>%LOCALAPPDATA%\Programs\Ollama</c>, no admin elevation needed so it lands under the
+    /// interactive user's profile); macOS/Linux → <c>/bin/sh</c> + <c>curl -fsSL …/install.sh | sh</c>.
+    /// Never throws: launch failures and non-zero exits are mapped to readable messages naming
+    /// the failure. The Step 1 view model performs the re-detection on completion (one owner,
+    /// same pattern as every other action).
     /// </summary>
     public async Task<OllamaScriptResult> InstallOllamaAsync(CancellationToken ct)
     {
@@ -1143,16 +1143,17 @@ internal sealed class LocalOllamaConfigurator
         }
         catch (Exception ex)
         {
-            return (false, ex.Message, null); // e.g. a declined UAC prompt → Win32Exception
+            return (false, ex.Message, null);
         }
     }
 
     /// <summary>
     /// The official ollama.com installer launch (task #150): Windows → PowerShell +
-    /// <c>install.ps1</c> with <c>UseShellExecute</c> + <c>Verb="runas"</c> (UAC elevation —
-    /// stream redirection is impossible, so the Step 1 status message + the native installer
-    /// console are the "progress"); macOS/Linux → <c>/bin/sh</c> + <c>curl | sh</c>
-    /// (redirected — the captured output tails drive the failure message).
+    /// <c>install.ps1</c> with <c>UseShellExecute</c> and <see cref="ProcessWindowStyle.Normal"/>
+    /// (per-user install without <c>runas</c> so Ollama installs into the current user's
+    /// <c>%LOCALAPPDATA%\Programs\Ollama</c> with visible console progress); macOS/Linux →
+    /// <c>/bin/sh</c> + <c>curl | sh</c> (redirected — the captured output tails drive the
+    /// failure message).
     /// </summary>
     private ProcessStartInfo BuildInstallScriptStartInfo()
     {
@@ -1164,7 +1165,7 @@ internal sealed class LocalOllamaConfigurator
                     "-NoProfile -ExecutionPolicy Bypass -Command \"irm https://ollama.com/install.ps1 | iex\"")
                 {
                     UseShellExecute = true,
-                    Verb = "runas",
+                    WindowStyle = ProcessWindowStyle.Normal,
                 };
         }
 
@@ -1310,8 +1311,8 @@ internal sealed class LocalOllamaConfigurator
         using var process = Process.Start(startInfo)
             ?? throw new InvalidOperationException($"Failed to start '{startInfo.FileName}'.");
 
-        // UseShellExecute=true (the Windows UAC case) forbids stream redirection — the tails
-        // stay empty there (the exit code still drives the result).
+        // UseShellExecute=true (Windows per-user PowerShell install) forbids stream redirection
+        // — the tails stay empty there (the exit code still drives the result).
         if (!startInfo.RedirectStandardOutput || !startInfo.RedirectStandardError)
         {
             await process.WaitForExitAsync(ct).ConfigureAwait(false);

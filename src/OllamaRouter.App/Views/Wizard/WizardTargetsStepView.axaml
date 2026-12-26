@@ -7,18 +7,18 @@
   <ScrollViewer>
     <StackPanel Spacing="12">
 
-      <ProgressBar IsIndeterminate="True" IsVisible="{Binding IsBusy}" Height="4" />
+      <ProgressBar IsIndeterminate="{Binding IsBusy}" IsVisible="{Binding IsBusy}" Height="4" />
 
       <Border IsVisible="{Binding HasMessage}"
               Padding="10,8"
               CornerRadius="6"
-              Background="{Binding MessageIsError, Converter={x:Static conv:BoolToBannerBackgroundConverter.Instance}}"
-              BorderBrush="{Binding MessageIsError, Converter={x:Static conv:BoolToBannerBorderConverter.Instance}}"
+              Background="{Binding MessageSeverity, Converter={x:Static conv:BannerSeverityToBrushConverter.Background}}"
+              BorderBrush="{Binding MessageSeverity, Converter={x:Static conv:BannerSeverityToBrushConverter.Border}}"
               BorderThickness="1">
         <TextBlock Text="{Binding Message}"
                    FontSize="12"
                    TextWrapping="Wrap"
-                   Foreground="{Binding MessageIsError, Converter={x:Static conv:BoolToMessageForegroundConverter.Instance}}" />
+                   Foreground="{Binding MessageSeverity, Converter={x:Static conv:BannerSeverityToBrushConverter.Foreground}}" />
       </Border>
       
       <!-- Header Card -->
@@ -49,7 +49,7 @@
               BorderBrush="{DynamicResource SemiColorBorder}"
               BorderThickness="1">
         <StackPanel Spacing="8">
-          <Grid ColumnDefinitions="1.1*,2*,1.4*,0.8*,0.8*,0.8*,0.6*" ColumnSpacing="10" Margin="8,0">
+          <Grid ColumnDefinitions="0.8*,1.4*,2.2*,0.75*,0.85*,0.7*,0.65*" ColumnSpacing="10" Margin="8,0">
             <TextBlock Grid.Column="0" Text="Name" FontSize="12" FontWeight="SemiBold" Foreground="{DynamicResource SemiColorText2}" />
             <TextBlock Grid.Column="1" Text="URL" FontSize="12" FontWeight="SemiBold" Foreground="{DynamicResource SemiColorText2}" />
             <TextBlock Grid.Column="2" Text="GPU" FontSize="12" FontWeight="SemiBold" Foreground="{DynamicResource SemiColorText2}" />
@@ -68,7 +68,7 @@
                         Background="{DynamicResource NightCodeBgInput}"
                         BorderBrush="{DynamicResource SemiColorBorder}"
                         BorderThickness="1">
-                  <Grid ColumnDefinitions="1.1*,2*,1.4*,0.8*,0.8*,0.8*,0.6*" ColumnSpacing="10">
+                  <Grid ColumnDefinitions="0.8*,1.4*,2.2*,0.75*,0.85*,0.7*,0.65*" ColumnSpacing="10">
                     <TextBlock Grid.Column="0" Text="{Binding Name}" FontWeight="SemiBold"
                                TextTrimming="CharacterEllipsis" ToolTip.Tip="{Binding Name}" VerticalAlignment="Center" />
                     <TextBlock Grid.Column="1" Text="{Binding Url}" Foreground="{DynamicResource SemiColorText2}"
