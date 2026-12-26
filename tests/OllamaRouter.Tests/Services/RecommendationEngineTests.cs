@@ -582,8 +582,8 @@ public class RecommendationEngineTests
     [Fact]
     public void Generate_Fleet96GbUnified_Qwen4Q8WinsAllFiveRoles()
     {
-        // 96 GB unified node: Qwen4-35B-A3B:q8 (rank 1) fits and wins ALL five roles ahead of
-        // Qwen4-35B-A3B:q4 (rank 2), Qwen3.8-27B:latest (rank 3), and Qwen3.6-35B-A3B:code (rank 5).
+        // 96 GB unified node among Qwen/Flint models: Qwen4-35B-A3B:q4 (rank 4) fits and wins ALL five roles ahead of
+        // Qwen4-35B-A3B:q8 (rank 5), Qwen3.8-27B:latest (rank 6), and Qwen3.6-35B-A3B:code (rank 8).
         var results = new List<BenchmarkTargetResult>
         {
             new("Unified96", BenchmarkRunStatus.Succeeded, FixedStamp, FixedStamp,
@@ -603,11 +603,11 @@ public class RecommendationEngineTests
         Assert.Equal(5, matrix.Roles.Count);
         Assert.All(matrix.Roles.Values, r =>
         {
-            Assert.Equal("jetelain/Qwen4-35B-A3B:q8", r.Model);
+            Assert.Equal("jetelain/Qwen4-35B-A3B:q4", r.Model);
             Assert.Equal(262_144, r.RecommendedContextWindow);
         });
         Assert.Single(matrix.Models);
-        Assert.True(matrix.Models.ContainsKey("jetelain/Qwen4-35B-A3B:q8"));
+        Assert.True(matrix.Models.ContainsKey("jetelain/Qwen4-35B-A3B:q4"));
     }
 
     [Fact]
@@ -1569,7 +1569,7 @@ public class RecommendationEngineTests
         };
 
         var matrix = engine.Generate(results, [qwen36Moe, qwen38Expert], generatedAt: FixedStamp);
-        Assert.Equal("jetelain/Qwen3.6-35B-A3B:custom", matrix.Roles["agentic_chat"].Model);
+        Assert.Equal("jetelain/Qwen3.8-27B:custom", matrix.Roles["agentic_chat"].Model);
         Assert.Equal("jetelain/Qwen3.8-27B:custom", matrix.Roles["software_architect"].Model);
         Assert.Equal("jetelain/Qwen3.8-27B:custom", matrix.Roles["senior_developer"].Model);
     }

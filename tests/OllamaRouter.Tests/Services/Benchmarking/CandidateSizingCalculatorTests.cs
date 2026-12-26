@@ -152,7 +152,10 @@ public class CandidateSizingCalculatorTests
                 "jetelain/Qwen3.8-27B:iq3",
                 "jetelain/Qwen3.8-27B:latest",
                 "jetelain/Qwen4-35B-A3B:q4",
-                "jetelain/Qwen4-35B-A3B:q8"
+                "jetelain/Qwen4-35B-A3B:q8",
+                "jetelain/Inkling-2-Mini:q4",
+                "jetelain/Inkling-2-Mini:q8",
+                "jetelain/Muse-Glimmer-1.5:q4"
             ],
             models.Select(m => m.Name).ToList());
         Assert.All(models, m => Assert.Equal(262_144, m.NativeContext));
@@ -189,21 +192,27 @@ public class CandidateSizingCalculatorTests
 
     [Theory]
     [InlineData("jetelain/Flint:q4", "MoE", "UD-Q4_K_XL", 4, 39_800_000_000L, 2_500_000_000L, 49, 2, 128, 131_072,
-        CandidateModelClass.MoE, true, 23_859.0, 2_048.0, "Flint", 8, null)]
+        CandidateModelClass.MoE, true, 23_859.0, 2_048.0, "Flint", 10, null)]
     [InlineData("jetelain/Flint:q8", "MoE", "Q8_0", 8, 39_800_000_000L, 2_500_000_000L, 49, 2, 128, 131_072,
-        CandidateModelClass.MoE, true, 40_346.0, 2_048.0, "Flint", 7, null)]
+        CandidateModelClass.MoE, true, 40_346.0, 2_048.0, "Flint", 11, null)]
     [InlineData("jetelain/Qwen3.6-35B-A3B:q4", "MoE", "UD-Q4_K_XL", 4, 35_000_000_000L, 3_200_000_000L, 41, 2, 128, 65_536,
-        CandidateModelClass.MoE, true, 22_528.0, 22_528.0, "Qwen3.6-35B-A3B", 6, null)]
+        CandidateModelClass.MoE, true, 22_528.0, 22_528.0, "Qwen3.6-35B-A3B", 9, null)]
     [InlineData("jetelain/Qwen3.6-35B-A3B:code", "MoE", "UD-Q8_K_XL", 8, 35_000_000_000L, 3_200_000_000L, 41, 2, 128, 131_072,
-        CandidateModelClass.MoE, true, 40_960.0, 22_528.0, "Qwen3.6-35B-A3B", 5, null)]
+        CandidateModelClass.MoE, true, 40_960.0, 22_528.0, "Qwen3.6-35B-A3B", 8, null)]
     [InlineData("jetelain/Qwen3.8-27B:iq3", "Dense", "UD-IQ3_S", 3, 27_800_000_000L, null, 65, 4, 256, 49_152,
-        CandidateModelClass.Expert, false, 12_288.0, 65_536.0, "Qwen3.8-27B", 4, null)]
+        CandidateModelClass.Expert, false, 12_288.0, 65_536.0, "Qwen3.8-27B", 7, null)]
     [InlineData("jetelain/Qwen3.8-27B:latest", "Dense", "UD-Q4_K_XL", 4, 27_800_000_000L, null, 65, 4, 256, 131_072,
-        CandidateModelClass.Expert, false, 18_944.0, 65_536.0, "Qwen3.8-27B", 3, null)]
+        CandidateModelClass.Expert, false, 18_944.0, 65_536.0, "Qwen3.8-27B", 6, null)]
     [InlineData("jetelain/Qwen4-35B-A3B:q4", "MoE", "UD-Q4_K_XL", 4, 56_400_000_000L, 3_000_000_000L, 41, 2, 256, 131_072,
-        CandidateModelClass.MoE, true, 35_422.0, 12_288.0, "Qwen4-35B-A3B", 2, 10_987.0)]
+        CandidateModelClass.MoE, true, 35_422.0, 12_288.0, "Qwen4-35B-A3B", 4, 10_987.0)]
     [InlineData("jetelain/Qwen4-35B-A3B:q8", "MoE", "UD-Q8_K_XL", 8, 56_400_000_000L, 3_000_000_000L, 41, 2, 256, 131_072,
-        CandidateModelClass.MoE, true, 60_266.0, 12_288.0, "Qwen4-35B-A3B", 1, 20_760.0)]
+        CandidateModelClass.MoE, true, 60_266.0, 12_288.0, "Qwen4-35B-A3B", 5, 20_760.0)]
+    [InlineData("jetelain/Inkling-2-Mini:q4", "MoE", "UD-Q4_K_XL", 4, 26_200_000_000L, 5_400_000_000L, 24, 2, 128, 131_072,
+        CandidateModelClass.Expert, false, 18_022.0, 16_384.0, "Inkling-2-Mini", 3, null)]
+    [InlineData("jetelain/Inkling-2-Mini:q8", "MoE", "UD-Q8_K_XL", 8, 26_200_000_000L, 5_400_000_000L, 24, 2, 128, 131_072,
+        CandidateModelClass.Expert, false, 23_450.0, 16_384.0, "Inkling-2-Mini", 2, null)]
+    [InlineData("jetelain/Muse-Glimmer-1.5:q4", "Dense", "UD-Q4_K_XL", 4, 29_600_000_000L, null, 52, 2, 128, 131_072,
+        CandidateModelClass.Expert, false, 18_432.0, 13_312.0, "Muse-Glimmer-1.5", 1, null)]
     public void DefaultModels_EntryValues_MatchTheCuratedSpec(
         string name, string architecture, string quantization, int bitsPerWeight, long totalParams,
         long? activeParams, int layers, int kvHeads, int headDim, int defaultContext,

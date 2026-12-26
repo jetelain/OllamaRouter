@@ -120,11 +120,11 @@ public sealed class CandidateModelCatalogOptions
     public static readonly IReadOnlyDictionary<UsageRole, IReadOnlyList<string>> DefaultRoleFamilyPreference =
         new Dictionary<UsageRole, IReadOnlyList<string>>
         {
-            [UsageRole.BasicModel] = new[] { "Qwen4-35B-A3B", "Qwen3.6-35B-A3B", "Qwen3.8-27B", "Flint" },
-            [UsageRole.AgenticChat] = new[] { "Qwen4-35B-A3B", "Qwen3.6-35B-A3B", "Qwen3.8-27B", "Flint" },
-            [UsageRole.JuniorDeveloper] = new[] { "Qwen4-35B-A3B", "Qwen3.8-27B", "Qwen3.6-35B-A3B", "Flint" },
-            [UsageRole.SoftwareArchitect] = new[] { "Qwen4-35B-A3B", "Qwen3.8-27B", "Qwen3.6-35B-A3B", "Flint" },
-            [UsageRole.SeniorDeveloper] = new[] { "Qwen4-35B-A3B", "Qwen3.8-27B", "Qwen3.6-35B-A3B", "Flint" },
+            [UsageRole.BasicModel] = new[] { "Qwen4-35B-A3B", "Qwen3.6-35B-A3B", "Muse-Glimmer-1.5", "Inkling-2-Mini", "Qwen3.8-27B", "Flint" },
+            [UsageRole.AgenticChat] = new[] { "Muse-Glimmer-1.5", "Inkling-2-Mini", "Qwen4-35B-A3B", "Qwen3.8-27B", "Qwen3.6-35B-A3B", "Flint" },
+            [UsageRole.JuniorDeveloper] = new[] { "Qwen4-35B-A3B", "Qwen3.6-35B-A3B", "Muse-Glimmer-1.5", "Inkling-2-Mini", "Qwen3.8-27B", "Flint" },
+            [UsageRole.SoftwareArchitect] = new[] { "Muse-Glimmer-1.5", "Inkling-2-Mini", "Qwen4-35B-A3B", "Qwen3.8-27B", "Qwen3.6-35B-A3B", "Flint" },
+            [UsageRole.SeniorDeveloper] = new[] { "Muse-Glimmer-1.5", "Inkling-2-Mini", "Qwen4-35B-A3B", "Qwen3.8-27B", "Qwen3.6-35B-A3B", "Flint" },
         };
 
     private static readonly Lazy<CandidateModelCatalogDocument> EmbeddedDocument = new(LoadEmbeddedDocumentCore);
@@ -158,7 +158,7 @@ public sealed class CandidateModelCatalogOptions
 
     /// <summary>
     /// The curated default catalog loaded from the embedded <c>Options/models.json</c> resource
-    /// (8 verified <c>jetelain/*</c> models). CPU-offload eligibility is encoded per model via
+    /// (11 verified <c>jetelain/*</c> models). CPU-offload eligibility is encoded per model via
     /// <see cref="CandidateModel.AllowCpuOffload"/> rather than assumed for all MoE architectures.
     /// </summary>
     public static IReadOnlyList<CandidateModel> DefaultModels =>

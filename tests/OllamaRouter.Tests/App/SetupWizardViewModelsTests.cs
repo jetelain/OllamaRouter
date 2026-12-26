@@ -3692,8 +3692,8 @@ public sealed class SetupWizardViewModelsTests
         vm = BuildBenchmark(mock, ct => vm.RefreshAsync(ct), GatedDelay);
 
         await vm.OnStepEnteredAsync();
-        await WaitUntilAsync(() => vm.CandidateGroups.Count == 1 && vm.CandidateGroups[0].Models.Count == 8,
-            "the curated 8-model candidate group");
+        await WaitUntilAsync(() => vm.CandidateGroups.Count == 1 && vm.CandidateGroups[0].Models.Count == 11,
+            "the curated 11-model candidate group");
         var rows = vm.CandidateGroups[0].Models;
 
         // The node is the 8 GB one (task #164: the header is the fast memory).
@@ -3710,11 +3710,14 @@ public sealed class SetupWizardViewModelsTests
                 "Expert · VRAM only · ~18.5 GB",     // Qwen3.8:latest (18_944 MiB)
                 "MoE · CPU offload OK · ~34.6 GB",   // Qwen4:q4       (35_422 MiB)
                 "MoE · CPU offload OK · ~58.9 GB",   // Qwen4:q8       (60_266 MiB)
+                "Expert · VRAM only · ~17.6 GB",     // Inkling:q4     (18_022 MiB)
+                "Expert · VRAM only · ~22.9 GB",     // Inkling:q8     (23_450 MiB)
+                "Expert · VRAM only · ~18.0 GB",     // Muse-Glimmer   (18_432 MiB)
             ],
             rows.Select(r => r.ClassText).ToArray());
 
         // RolesText (D4): 5-role MoE = "All roles (primary: X)" (primary = Roles[0]);
-        // the strict dense models keep the comma join in catalog order.
+        // the strict dense/expert models keep the comma join in catalog order.
         Assert.Equal(
             [
                 "All roles (primary: JuniorDeveloper)",
@@ -3725,20 +3728,24 @@ public sealed class SetupWizardViewModelsTests
                 "AgenticChat, SoftwareArchitect, SeniorDeveloper",
                 "All roles (primary: BasicModel)",
                 "All roles (primary: BasicModel)",
+                "AgenticChat, SoftwareArchitect, SeniorDeveloper",
+                "AgenticChat, SoftwareArchitect, SeniorDeveloper",
+                "AgenticChat, SoftwareArchitect, SeniorDeveloper",
             ],
             rows.Select(r => r.RolesText).ToArray());
 
         // FitText + IsSelected from the COMPUTED 8 GB verdicts (pinned computed truth):
-        // the six offloadable MoEs fit (Qwen3.6:code capped at 196_608); the two strict dense
+        // the six offloadable MoEs fit (Qwen3.6:code capped at 196_608); the strict Expert
         // models are weights-pruned → unchecked.
         Assert.Equal(
             [
                 "ctx ≤ 262144", "ctx ≤ 262144", "ctx ≤ 262144", "ctx ≤ 196608",
                 "won't fit this node", "won't fit this node", "ctx ≤ 262144", "ctx ≤ 262144",
+                "won't fit this node", "won't fit this node", "won't fit this node",
             ],
             rows.Select(r => r.FitText).ToArray());
         Assert.Equal(
-            [true, true, true, true, false, false, true, true],
+            [true, true, true, true, false, false, true, true, false, false, false],
             rows.Select(r => r.IsSelected).ToArray());
         Assert.False(rows.Single(r => r.Model == "jetelain/Qwen3.8-27B:latest").IsSelected);
         Assert.True(vm.RunBenchmarksCommand.CanExecute(null));

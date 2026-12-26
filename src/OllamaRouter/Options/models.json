@@ -1,6 +1,6 @@
 {
   "schemaVersion": 1,
-  "updatedAt": "2026-12-09T00:00:00Z",
+  "updatedAt": "2026-12-25T00:00:00Z",
   "benchmarkContextLadder": [
     32768,
     49152,
@@ -15,28 +15,38 @@
     "BasicModel": [
       "Qwen4-35B-A3B",
       "Qwen3.6-35B-A3B",
+      "Muse-Glimmer-1.5",
+      "Inkling-2-Mini",
       "Qwen3.8-27B",
       "Flint"
     ],
     "AgenticChat": [
+      "Muse-Glimmer-1.5",
+      "Inkling-2-Mini",
       "Qwen4-35B-A3B",
-      "Qwen3.6-35B-A3B",
       "Qwen3.8-27B",
+      "Qwen3.6-35B-A3B",
       "Flint"
     ],
     "JuniorDeveloper": [
       "Qwen4-35B-A3B",
-      "Qwen3.8-27B",
       "Qwen3.6-35B-A3B",
+      "Muse-Glimmer-1.5",
+      "Inkling-2-Mini",
+      "Qwen3.8-27B",
       "Flint"
     ],
     "SoftwareArchitect": [
+      "Muse-Glimmer-1.5",
+      "Inkling-2-Mini",
       "Qwen4-35B-A3B",
       "Qwen3.8-27B",
       "Qwen3.6-35B-A3B",
       "Flint"
     ],
     "SeniorDeveloper": [
+      "Muse-Glimmer-1.5",
+      "Inkling-2-Mini",
       "Qwen4-35B-A3B",
       "Qwen3.8-27B",
       "Qwen3.6-35B-A3B",
@@ -68,7 +78,20 @@
       "estimatedWeightsMB": 23859,
       "kvBytesPerToken": 2048,
       "family": "Flint",
-      "qualityRank": 8
+      "qualityRank": 10,
+      "benchmarks": [
+        {
+          "name": "NightCodeForge-v1-full",
+          "score": 0.582,
+          "inputTokens": 3904288,
+          "cachedInputTokens": 180668834,
+          "outputTokens": 2560038,
+          "durationSeconds": 70873.7,
+          "outputTokensPerSecond": 42.9,
+          "inputTokensPerSecond": 842.5,
+          "hardware": "AMD Ryzen AI MAX+ 395 / Radeon 8060S (59 GiB)"
+        }
+      ]
     },
     {
       "name": "jetelain/Flint:q8",
@@ -94,16 +117,17 @@
       "estimatedWeightsMB": 40346,
       "kvBytesPerToken": 2048,
       "family": "Flint",
-      "qualityRank": 7,
+      "qualityRank": 11,
       "benchmarks": [
         {
           "name": "NightCodeForge-v1-full",
-          "score": 0.64,
-          "inputTokens": 175572470,
-          "cachedInputTokens": null,
-          "outputTokens": 2419772,
-          "durationSeconds": 77468.0,
-          "outputTokensPerSecond": 36.7,
+          "score": 0.527,
+          "inputTokens": 3764979,
+          "cachedInputTokens": 197361393,
+          "outputTokens": 2680599,
+          "durationSeconds": 84509.3,
+          "outputTokensPerSecond": 39.9,
+          "inputTokensPerSecond": 718.5,
           "hardware": "AMD Ryzen AI MAX+ 395 / Radeon 8060S (91 GiB)"
         }
       ]
@@ -132,16 +156,17 @@
       "estimatedWeightsMB": 22528,
       "kvBytesPerToken": 22528,
       "family": "Qwen3.6-35B-A3B",
-      "qualityRank": 6,
+      "qualityRank": 9,
       "benchmarks": [
         {
           "name": "NightCodeForge-v1-full",
-          "score": 0.708,
-          "inputTokens": 108845544,
-          "cachedInputTokens": null,
-          "outputTokens": 941988,
-          "durationSeconds": 25098.6,
-          "outputTokensPerSecond": 52.2,
+          "score": 0.659,
+          "inputTokens": 3828775,
+          "cachedInputTokens": 103343378,
+          "outputTokens": 894115,
+          "durationSeconds": 23626.0,
+          "outputTokensPerSecond": 66.4,
+          "inputTokensPerSecond": 862.5,
           "hardware": "AMD Ryzen AI MAX+ 395 / Radeon 8060S (91 GiB)"
         }
       ]
@@ -170,17 +195,18 @@
       "estimatedWeightsMB": 40960,
       "kvBytesPerToken": 22528,
       "family": "Qwen3.6-35B-A3B",
-      "qualityRank": 5,
+      "qualityRank": 8,
       "benchmarks": [
         {
           "name": "NightCodeForge-v1-full",
-          "score": 0.73,
-          "inputTokens": 99979550,
-          "cachedInputTokens": null,
-          "outputTokens": 867849,
-          "durationSeconds": 28779.0,
-          "outputTokensPerSecond": 42.1,
-          "hardware": "AMD Ryzen AI MAX+ 395 / Radeon 8060S (59 GiB)"
+          "score": 0.681,
+          "inputTokens": 3619610,
+          "cachedInputTokens": 90421111,
+          "outputTokens": 839218,
+          "durationSeconds": 24114.3,
+          "outputTokensPerSecond": 59.3,
+          "inputTokensPerSecond": 702.2,
+          "hardware": "AMD Ryzen AI MAX+ 395 / Radeon 8060S (91 GiB)"
         }
       ]
     },
@@ -206,16 +232,17 @@
       "estimatedWeightsMB": 12288,
       "kvBytesPerToken": 65536,
       "family": "Qwen3.8-27B",
-      "qualityRank": 4,
+      "qualityRank": 7,
       "benchmarks": [
         {
           "name": "NightCodeForge-v1-full",
-          "score": 0.753,
-          "inputTokens": 72520867,
-          "cachedInputTokens": null,
-          "outputTokens": 1306636,
-          "durationSeconds": 72245.6,
-          "outputTokensPerSecond": 20.9,
+          "score": 0.725,
+          "inputTokens": 2264715,
+          "cachedInputTokens": 75816607,
+          "outputTokens": 1422162,
+          "durationSeconds": 74662.3,
+          "outputTokensPerSecond": 23.8,
+          "inputTokensPerSecond": 258.9,
           "hardware": "AMD Ryzen AI MAX+ 395 / Radeon 8060S (91 GiB)"
         }
       ]
@@ -242,16 +269,17 @@
       "estimatedWeightsMB": 18944,
       "kvBytesPerToken": 65536,
       "family": "Qwen3.8-27B",
-      "qualityRank": 3,
+      "qualityRank": 6,
       "benchmarks": [
         {
           "name": "NightCodeForge-v1-full",
-          "score": 0.82,
-          "inputTokens": 59281642,
-          "cachedInputTokens": null,
-          "outputTokens": 1067465,
-          "durationSeconds": 66945.0,
-          "outputTokensPerSecond": 17.4,
+          "score": 0.769,
+          "inputTokens": 2042701,
+          "cachedInputTokens": 58267829,
+          "outputTokens": 1156095,
+          "durationSeconds": 69506.7,
+          "outputTokensPerSecond": 20.4,
+          "inputTokensPerSecond": 265.4,
           "hardware": "AMD Ryzen AI MAX+ 395 / Radeon 8060S (59 GiB)"
         }
       ]
@@ -280,17 +308,18 @@
       "estimatedWeightsMB": 35422,
       "kvBytesPerToken": 12288,
       "family": "Qwen4-35B-A3B",
-      "qualityRank": 2,
+      "qualityRank": 4,
       "mmapOffloadableWeightsMB": 10987,
       "benchmarks": [
         {
           "name": "NightCodeForge-v1-full",
-          "score": 0.854,
-          "inputTokens": 50157488,
-          "cachedInputTokens": null,
-          "outputTokens": 845835,
-          "durationSeconds": 30603.6,
-          "outputTokensPerSecond": 35.3,
+          "score": 0.868,
+          "inputTokens": 1633112,
+          "cachedInputTokens": 46361296,
+          "outputTokens": 845164,
+          "durationSeconds": 22808.7,
+          "outputTokensPerSecond": 55.9,
+          "inputTokensPerSecond": 885.6,
           "hardware": "AMD Ryzen AI MAX+ 395 / Radeon 8060S (59 GiB)"
         }
       ]
@@ -319,18 +348,130 @@
       "estimatedWeightsMB": 60266,
       "kvBytesPerToken": 12288,
       "family": "Qwen4-35B-A3B",
-      "qualityRank": 1,
+      "qualityRank": 5,
       "mmapOffloadableWeightsMB": 20760,
       "benchmarks": [
         {
           "name": "NightCodeForge-v1-full",
-          "score": 0.843,
-          "inputTokens": 48122758,
-          "cachedInputTokens": null,
-          "outputTokens": 817290,
-          "durationSeconds": 41368.0,
-          "outputTokensPerSecond": 24.9,
+          "score": 0.824,
+          "inputTokens": 1693334,
+          "cachedInputTokens": 53085470,
+          "outputTokens": 864242,
+          "durationSeconds": 31648.0,
+          "outputTokensPerSecond": 38.3,
+          "inputTokensPerSecond": 720.5,
           "hardware": "AMD Ryzen AI MAX+ 395 / Radeon 8060S (91 GiB)"
+        }
+      ]
+    },
+    {
+      "name": "jetelain/Inkling-2-Mini:q4",
+      "roles": [
+        "AgenticChat",
+        "SoftwareArchitect",
+        "SeniorDeveloper"
+      ],
+      "architecture": "MoE",
+      "totalParams": 26200000000,
+      "activeParams": 5400000000,
+      "quantization": "UD-Q4_K_XL",
+      "bitsPerWeight": 4,
+      "layers": 24,
+      "kvHeads": 2,
+      "headDim": 128,
+      "nativeContext": 262144,
+      "defaultContext": 131072,
+      "modelClass": "Expert",
+      "allowCpuOffload": false,
+      "estimatedWeightsMB": 18022,
+      "kvBytesPerToken": 16384,
+      "family": "Inkling-2-Mini",
+      "qualityRank": 3,
+      "benchmarks": [
+        {
+          "name": "NightCodeForge-v1-full",
+          "score": 0.879,
+          "inputTokens": 2105195,
+          "cachedInputTokens": 68753937,
+          "outputTokens": 883229,
+          "durationSeconds": 36615.9,
+          "outputTokensPerSecond": 33.3,
+          "inputTokensPerSecond": 363.8,
+          "hardware": "AMD Ryzen AI MAX+ 395 / Radeon 8060S (59 GiB)"
+        }
+      ]
+    },
+    {
+      "name": "jetelain/Inkling-2-Mini:q8",
+      "roles": [
+        "AgenticChat",
+        "SoftwareArchitect",
+        "SeniorDeveloper"
+      ],
+      "architecture": "MoE",
+      "totalParams": 26200000000,
+      "activeParams": 5400000000,
+      "quantization": "UD-Q8_K_XL",
+      "bitsPerWeight": 8,
+      "layers": 24,
+      "kvHeads": 2,
+      "headDim": 128,
+      "nativeContext": 262144,
+      "defaultContext": 131072,
+      "modelClass": "Expert",
+      "allowCpuOffload": false,
+      "estimatedWeightsMB": 23450,
+      "kvBytesPerToken": 16384,
+      "family": "Inkling-2-Mini",
+      "qualityRank": 2,
+      "benchmarks": [
+        {
+          "name": "NightCodeForge-v1-full",
+          "score": 0.89,
+          "inputTokens": 2191575,
+          "cachedInputTokens": 75879448,
+          "outputTokens": 911282,
+          "durationSeconds": 43586.8,
+          "outputTokensPerSecond": 27.6,
+          "inputTokensPerSecond": 365.6,
+          "hardware": "AMD Ryzen AI MAX+ 395 / Radeon 8060S (59 GiB)"
+        }
+      ]
+    },
+    {
+      "name": "jetelain/Muse-Glimmer-1.5:q4",
+      "roles": [
+        "AgenticChat",
+        "SoftwareArchitect",
+        "SeniorDeveloper"
+      ],
+      "architecture": "Dense",
+      "totalParams": 29600000000,
+      "activeParams": null,
+      "quantization": "UD-Q4_K_XL",
+      "bitsPerWeight": 4,
+      "layers": 52,
+      "kvHeads": 2,
+      "headDim": 128,
+      "nativeContext": 262144,
+      "defaultContext": 131072,
+      "modelClass": "Expert",
+      "allowCpuOffload": false,
+      "estimatedWeightsMB": 18432,
+      "kvBytesPerToken": 13312,
+      "family": "Muse-Glimmer-1.5",
+      "qualityRank": 1,
+      "benchmarks": [
+        {
+          "name": "NightCodeForge-v1-full",
+          "score": 0.901,
+          "inputTokens": 2162200,
+          "cachedInputTokens": 31974511,
+          "outputTokens": 411789,
+          "durationSeconds": 22697.3,
+          "outputTokensPerSecond": 32.8,
+          "inputTokensPerSecond": 357.7,
+          "hardware": "AMD Ryzen AI MAX+ 395 / Radeon 8060S (59 GiB)"
         }
       ]
     }

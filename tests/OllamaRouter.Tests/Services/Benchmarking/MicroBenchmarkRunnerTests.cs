@@ -1465,7 +1465,7 @@ public sealed class MicroBenchmarkRunnerTests : IDisposable
         Assert.Single(response.Targets);
         var group = response.Targets[0];
         var rows = group.Candidates;
-        Assert.Equal(8, rows.Count);
+        Assert.Equal(11, rows.Count);
 
         // Exact (ModelClass string, AllowCpuOffload, EstimatedWeightsMB) pins in catalog order.
         Assert.Equal(("MoE", true, 23_859.0), (rows[0].ModelClass, rows[0].AllowCpuOffload, rows[0].EstimatedWeightsMB));
@@ -1476,8 +1476,11 @@ public sealed class MicroBenchmarkRunnerTests : IDisposable
         Assert.Equal(("Expert", false, 18_944.0), (rows[5].ModelClass, rows[5].AllowCpuOffload, rows[5].EstimatedWeightsMB));
         Assert.Equal(("MoE", true, 35_422.0), (rows[6].ModelClass, rows[6].AllowCpuOffload, rows[6].EstimatedWeightsMB));
         Assert.Equal(("MoE", true, 60_266.0), (rows[7].ModelClass, rows[7].AllowCpuOffload, rows[7].EstimatedWeightsMB));
+        Assert.Equal(("Expert", false, 18_022.0), (rows[8].ModelClass, rows[8].AllowCpuOffload, rows[8].EstimatedWeightsMB));
+        Assert.Equal(("Expert", false, 23_450.0), (rows[9].ModelClass, rows[9].AllowCpuOffload, rows[9].EstimatedWeightsMB));
+        Assert.Equal(("Expert", false, 18_432.0), (rows[10].ModelClass, rows[10].AllowCpuOffload, rows[10].EstimatedWeightsMB));
 
-        // All 8 fit on the 96 GB node at the full 256k ladder rung.
+        // All 11 fit on the 96 GB node at the full 256k ladder rung.
         Assert.All(rows, r => Assert.Equal(BenchmarkCandidateFit.Fits, r.Fit));
         Assert.All(rows, r => Assert.Equal(262_144, r.MaxFitsContext));
 
@@ -1494,6 +1497,9 @@ public sealed class MicroBenchmarkRunnerTests : IDisposable
         Assert.Null(rows[3].MmapOffloadableWeightsMB);
         Assert.Null(rows[4].MmapOffloadableWeightsMB);
         Assert.Null(rows[5].MmapOffloadableWeightsMB);
+        Assert.Null(rows[8].MmapOffloadableWeightsMB);
+        Assert.Null(rows[9].MmapOffloadableWeightsMB);
+        Assert.Null(rows[10].MmapOffloadableWeightsMB);
     }
 
     // ------------------------------------------------------------------
@@ -2379,7 +2385,7 @@ public sealed class MicroBenchmarkRunnerTests : IDisposable
             }
         }
 
-        Assert.Equal(8, seen);
+        Assert.Equal(11, seen);
     }
 
     // ------------------------------------------------------------------

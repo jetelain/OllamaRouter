@@ -315,7 +315,7 @@ public sealed class CandidateModelCatalogServiceTests : IDisposable
 
         var snapshot = service.GetSnapshot();
         Assert.Equal(CandidateCatalogSource.Embedded, snapshot.Source);
-        Assert.Equal(8, snapshot.Catalog.Models.Count);
+        Assert.Equal(11, snapshot.Catalog.Models.Count);
         Assert.Equal(8, snapshot.Catalog.BenchmarkContextLadder.Count);
         Assert.Equal(5, snapshot.Catalog.RoleFamilyPreference.Count);
         Assert.Equal(
@@ -351,7 +351,7 @@ public sealed class CandidateModelCatalogServiceTests : IDisposable
         File.Delete(_defaultLocalPath);
         Assert.True(await service.RefreshAsync());
         Assert.Equal(CandidateCatalogSource.Embedded, service.GetSnapshot().Source);
-        Assert.Equal(8, service.Current.Models.Count);
+        Assert.Equal(11, service.Current.Models.Count);
 
         // Corrupt local file is ignored and keeps embedded fallback.
         await File.WriteAllTextAsync(_defaultLocalPath, "{not valid json", Encoding.UTF8);
@@ -391,7 +391,7 @@ public sealed class CandidateModelCatalogServiceTests : IDisposable
         IOptions<CandidateModelCatalogOptions> liveOptions = new LiveCandidateModelCatalogOptions(service);
 
         Assert.Equal(CandidateCatalogSource.Embedded, service.GetSnapshot().Source);
-        Assert.Equal(8, liveOptions.Value.Models.Count);
+        Assert.Equal(11, liveOptions.Value.Models.Count);
 
         var updated = await service.RefreshAsync();
         Assert.True(updated);
@@ -578,49 +578,62 @@ public sealed class CandidateModelCatalogServiceTests : IDisposable
         using var service = CreateService();
         var byName = service.Current.Models.ToDictionary(m => m.Name, StringComparer.Ordinal);
 
-        Assert.Equal(0.854, Assert.Single(byName["jetelain/Qwen4-35B-A3B:q4"].Benchmarks!).Score);
-        Assert.Equal(0.843, Assert.Single(byName["jetelain/Qwen4-35B-A3B:q8"].Benchmarks!).Score);
-        Assert.Equal(0.82, Assert.Single(byName["jetelain/Qwen3.8-27B:latest"].Benchmarks!).Score);
-        Assert.Equal(0.753, Assert.Single(byName["jetelain/Qwen3.8-27B:iq3"].Benchmarks!).Score);
-        Assert.Equal(0.73, Assert.Single(byName["jetelain/Qwen3.6-35B-A3B:code"].Benchmarks!).Score);
-        Assert.Equal(0.708, Assert.Single(byName["jetelain/Qwen3.6-35B-A3B:q4"].Benchmarks!).Score);
-        Assert.Equal(0.64, Assert.Single(byName["jetelain/Flint:q8"].Benchmarks!).Score);
+        Assert.Equal(0.901, Assert.Single(byName["jetelain/Muse-Glimmer-1.5:q4"].Benchmarks!).Score);
+        Assert.Equal(0.89, Assert.Single(byName["jetelain/Inkling-2-Mini:q8"].Benchmarks!).Score);
+        Assert.Equal(0.879, Assert.Single(byName["jetelain/Inkling-2-Mini:q4"].Benchmarks!).Score);
+        Assert.Equal(0.868, Assert.Single(byName["jetelain/Qwen4-35B-A3B:q4"].Benchmarks!).Score);
+        Assert.Equal(0.824, Assert.Single(byName["jetelain/Qwen4-35B-A3B:q8"].Benchmarks!).Score);
+        Assert.Equal(0.769, Assert.Single(byName["jetelain/Qwen3.8-27B:latest"].Benchmarks!).Score);
+        Assert.Equal(0.725, Assert.Single(byName["jetelain/Qwen3.8-27B:iq3"].Benchmarks!).Score);
+        Assert.Equal(0.681, Assert.Single(byName["jetelain/Qwen3.6-35B-A3B:code"].Benchmarks!).Score);
+        Assert.Equal(0.659, Assert.Single(byName["jetelain/Qwen3.6-35B-A3B:q4"].Benchmarks!).Score);
+        Assert.Equal(0.582, Assert.Single(byName["jetelain/Flint:q4"].Benchmarks!).Score);
+        Assert.Equal(0.527, Assert.Single(byName["jetelain/Flint:q8"].Benchmarks!).Score);
 
         foreach (var benchName in new[]
         {
+            "jetelain/Muse-Glimmer-1.5:q4",
+            "jetelain/Inkling-2-Mini:q8",
+            "jetelain/Inkling-2-Mini:q4",
             "jetelain/Qwen4-35B-A3B:q4",
             "jetelain/Qwen4-35B-A3B:q8",
             "jetelain/Qwen3.8-27B:latest",
             "jetelain/Qwen3.8-27B:iq3",
             "jetelain/Qwen3.6-35B-A3B:code",
             "jetelain/Qwen3.6-35B-A3B:q4",
+            "jetelain/Flint:q4",
             "jetelain/Flint:q8"
         })
         {
             var entry = Assert.Single(byName[benchName].Benchmarks!);
             Assert.Equal("NightCodeForge-v1-full", entry.Name);
             Assert.True(entry.InputTokens > 0);
+            Assert.True(entry.CachedInputTokens > 0);
             Assert.True(entry.OutputTokens > 0);
             Assert.False(string.IsNullOrWhiteSpace(entry.Hardware));
             Assert.True(entry.DurationSeconds > 0);
             Assert.True(entry.OutputTokensPerSecond > 0);
+            Assert.True(entry.InputTokensPerSecond > 0);
 
-            Assert.True(BenchmarkPerformancePredictor.TryPredict(entry, entry.OutputTokensPerSecond, out var prediction));
+            Assert.True(BenchmarkPerformancePredictor.TryPredict(entry, entry.OutputTokensPerSecond, out var prediction, entry.InputTokensPerSecond));
             Assert.Equal(entry.DurationSeconds, prediction!.PredictedDurationSeconds, precision: 6);
             Assert.True(prediction.OverheadSeconds > 0);
+            Assert.True(prediction.UsedPrefillScaling);
         }
 
         Assert.Equal(
-            Enumerable.Range(1, 8),
+            Enumerable.Range(1, 11),
             service.Current.Models.Select(m => m.QualityRank).Order().ToList());
-        Assert.True(byName["jetelain/Qwen4-35B-A3B:q4"].Benchmarks![0].Score > byName["jetelain/Qwen3.8-27B:latest"].Benchmarks![0].Score);
+        Assert.True(byName["jetelain/Muse-Glimmer-1.5:q4"].Benchmarks![0].Score > byName["jetelain/Inkling-2-Mini:q8"].Benchmarks![0].Score);
+        Assert.True(byName["jetelain/Inkling-2-Mini:q8"].Benchmarks![0].Score > byName["jetelain/Inkling-2-Mini:q4"].Benchmarks![0].Score);
+        Assert.True(byName["jetelain/Inkling-2-Mini:q4"].Benchmarks![0].Score > byName["jetelain/Qwen4-35B-A3B:q4"].Benchmarks![0].Score);
+        Assert.True(byName["jetelain/Qwen4-35B-A3B:q4"].Benchmarks![0].Score > byName["jetelain/Qwen4-35B-A3B:q8"].Benchmarks![0].Score);
         Assert.True(byName["jetelain/Qwen4-35B-A3B:q8"].Benchmarks![0].Score > byName["jetelain/Qwen3.8-27B:latest"].Benchmarks![0].Score);
         Assert.True(byName["jetelain/Qwen3.8-27B:latest"].Benchmarks![0].Score > byName["jetelain/Qwen3.8-27B:iq3"].Benchmarks![0].Score);
         Assert.True(byName["jetelain/Qwen3.8-27B:iq3"].Benchmarks![0].Score > byName["jetelain/Qwen3.6-35B-A3B:code"].Benchmarks![0].Score);
         Assert.True(byName["jetelain/Qwen3.6-35B-A3B:code"].Benchmarks![0].Score > byName["jetelain/Qwen3.6-35B-A3B:q4"].Benchmarks![0].Score);
-        Assert.True(byName["jetelain/Qwen3.6-35B-A3B:q4"].Benchmarks![0].Score > byName["jetelain/Flint:q8"].Benchmarks![0].Score);
-
-        Assert.Null(byName["jetelain/Flint:q4"].Benchmarks);
+        Assert.True(byName["jetelain/Qwen3.6-35B-A3B:q4"].Benchmarks![0].Score > byName["jetelain/Flint:q4"].Benchmarks![0].Score);
+        Assert.True(byName["jetelain/Flint:q4"].Benchmarks![0].Score > byName["jetelain/Flint:q8"].Benchmarks![0].Score);
     }
 
     [Fact]
@@ -1018,7 +1031,7 @@ public sealed class CandidateModelCatalogServiceTests : IDisposable
 
         Assert.True(await service.RefreshAsync());
         Assert.Equal(CandidateCatalogSource.Embedded, service.GetSnapshot().Source);
-        Assert.Equal(8, service.Current.Models.Count);
+        Assert.Equal(11, service.Current.Models.Count);
     }
 
     [Fact]
@@ -1146,7 +1159,7 @@ public sealed class CandidateModelCatalogServiceTests : IDisposable
 
         using var service = CreateService(options);
         Assert.Equal(CandidateCatalogSource.Embedded, service.GetSnapshot().Source);
-        Assert.Equal(8, service.Current.Models.Count);
+        Assert.Equal(11, service.Current.Models.Count);
         Assert.False(await service.RefreshAsync());
         Assert.Equal(CandidateCatalogSource.Embedded, service.GetSnapshot().Source);
     }

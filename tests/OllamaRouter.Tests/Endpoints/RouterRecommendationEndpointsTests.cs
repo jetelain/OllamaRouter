@@ -486,7 +486,7 @@ public sealed class RouterRecommendationEndpointsTests : IDisposable
 
         // Production DI serves the curated 8-model catalog to the generate endpoint
         // (IOptions\u003cCandidateModelCatalogOptions\u003e singleton).
-        Assert.Equal(8, provider.GetRequiredService<IOptions<CandidateModelCatalogOptions>>().Value.Models.Count);
+        Assert.Equal(11, provider.GetRequiredService<IOptions<CandidateModelCatalogOptions>>().Value.Models.Count);
 
         // The routing decision service receives the store (lowered Stage-1 ceilings active).
         _ = provider.GetRequiredService<IRoutingDecisionService>();
