@@ -315,7 +315,7 @@ public sealed class CandidateModelCatalogServiceTests : IDisposable
 
         var snapshot = service.GetSnapshot();
         Assert.Equal(CandidateCatalogSource.Embedded, snapshot.Source);
-        Assert.Equal(11, snapshot.Catalog.Models.Count);
+        Assert.Equal(12, snapshot.Catalog.Models.Count);
         Assert.Equal(8, snapshot.Catalog.BenchmarkContextLadder.Count);
         Assert.Equal(5, snapshot.Catalog.RoleFamilyPreference.Count);
         Assert.Equal(
@@ -351,7 +351,7 @@ public sealed class CandidateModelCatalogServiceTests : IDisposable
         File.Delete(_defaultLocalPath);
         Assert.True(await service.RefreshAsync());
         Assert.Equal(CandidateCatalogSource.Embedded, service.GetSnapshot().Source);
-        Assert.Equal(11, service.Current.Models.Count);
+        Assert.Equal(12, service.Current.Models.Count);
 
         // Corrupt local file is ignored and keeps embedded fallback.
         await File.WriteAllTextAsync(_defaultLocalPath, "{not valid json", Encoding.UTF8);
@@ -391,7 +391,7 @@ public sealed class CandidateModelCatalogServiceTests : IDisposable
         IOptions<CandidateModelCatalogOptions> liveOptions = new LiveCandidateModelCatalogOptions(service);
 
         Assert.Equal(CandidateCatalogSource.Embedded, service.GetSnapshot().Source);
-        Assert.Equal(11, liveOptions.Value.Models.Count);
+        Assert.Equal(12, liveOptions.Value.Models.Count);
 
         var updated = await service.RefreshAsync();
         Assert.True(updated);
@@ -580,6 +580,7 @@ public sealed class CandidateModelCatalogServiceTests : IDisposable
 
         Assert.Equal(0.901, Assert.Single(byName["jetelain/Muse-Glimmer-1.5:q4"].Benchmarks!).Score);
         Assert.Equal(0.89, Assert.Single(byName["jetelain/Inkling-2-Mini:q8"].Benchmarks!).Score);
+        Assert.Equal(0.879, Assert.Single(byName["jetelain/Muse-Glimmer-1.5:i3"].Benchmarks!).Score);
         Assert.Equal(0.879, Assert.Single(byName["jetelain/Inkling-2-Mini:q4"].Benchmarks!).Score);
         Assert.Equal(0.868, Assert.Single(byName["jetelain/Qwen4-35B-A3B:q4"].Benchmarks!).Score);
         Assert.Equal(0.824, Assert.Single(byName["jetelain/Qwen4-35B-A3B:q8"].Benchmarks!).Score);
@@ -594,6 +595,7 @@ public sealed class CandidateModelCatalogServiceTests : IDisposable
         {
             "jetelain/Muse-Glimmer-1.5:q4",
             "jetelain/Inkling-2-Mini:q8",
+            "jetelain/Muse-Glimmer-1.5:i3",
             "jetelain/Inkling-2-Mini:q4",
             "jetelain/Qwen4-35B-A3B:q4",
             "jetelain/Qwen4-35B-A3B:q8",
@@ -622,10 +624,11 @@ public sealed class CandidateModelCatalogServiceTests : IDisposable
         }
 
         Assert.Equal(
-            Enumerable.Range(1, 11),
+            Enumerable.Range(1, 12),
             service.Current.Models.Select(m => m.QualityRank).Order().ToList());
         Assert.True(byName["jetelain/Muse-Glimmer-1.5:q4"].Benchmarks![0].Score > byName["jetelain/Inkling-2-Mini:q8"].Benchmarks![0].Score);
-        Assert.True(byName["jetelain/Inkling-2-Mini:q8"].Benchmarks![0].Score > byName["jetelain/Inkling-2-Mini:q4"].Benchmarks![0].Score);
+        Assert.True(byName["jetelain/Inkling-2-Mini:q8"].Benchmarks![0].Score > byName["jetelain/Muse-Glimmer-1.5:i3"].Benchmarks![0].Score);
+        Assert.Equal(byName["jetelain/Muse-Glimmer-1.5:i3"].Benchmarks![0].Score, byName["jetelain/Inkling-2-Mini:q4"].Benchmarks![0].Score);
         Assert.True(byName["jetelain/Inkling-2-Mini:q4"].Benchmarks![0].Score > byName["jetelain/Qwen4-35B-A3B:q4"].Benchmarks![0].Score);
         Assert.True(byName["jetelain/Qwen4-35B-A3B:q4"].Benchmarks![0].Score > byName["jetelain/Qwen4-35B-A3B:q8"].Benchmarks![0].Score);
         Assert.True(byName["jetelain/Qwen4-35B-A3B:q8"].Benchmarks![0].Score > byName["jetelain/Qwen3.8-27B:latest"].Benchmarks![0].Score);
@@ -1031,7 +1034,7 @@ public sealed class CandidateModelCatalogServiceTests : IDisposable
 
         Assert.True(await service.RefreshAsync());
         Assert.Equal(CandidateCatalogSource.Embedded, service.GetSnapshot().Source);
-        Assert.Equal(11, service.Current.Models.Count);
+        Assert.Equal(12, service.Current.Models.Count);
     }
 
     [Fact]
@@ -1159,7 +1162,7 @@ public sealed class CandidateModelCatalogServiceTests : IDisposable
 
         using var service = CreateService(options);
         Assert.Equal(CandidateCatalogSource.Embedded, service.GetSnapshot().Source);
-        Assert.Equal(11, service.Current.Models.Count);
+        Assert.Equal(12, service.Current.Models.Count);
         Assert.False(await service.RefreshAsync());
         Assert.Equal(CandidateCatalogSource.Embedded, service.GetSnapshot().Source);
     }

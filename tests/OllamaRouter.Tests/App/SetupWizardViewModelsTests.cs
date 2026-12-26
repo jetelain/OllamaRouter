@@ -3744,8 +3744,8 @@ public sealed class SetupWizardViewModelsTests
         vm = BuildBenchmark(mock, ct => vm.RefreshAsync(ct), GatedDelay);
 
         await vm.OnStepEnteredAsync();
-        await WaitUntilAsync(() => vm.CandidateGroups.Count == 1 && vm.CandidateGroups[0].Models.Count == 11,
-            "the curated 11-model candidate group");
+        await WaitUntilAsync(() => vm.CandidateGroups.Count == 1 && vm.CandidateGroups[0].Models.Count == 12,
+            "the curated 12-model candidate group");
         var rows = vm.CandidateGroups[0].Models;
 
         // The node is the 8 GB one (task #164: the header is the fast memory).
@@ -3764,7 +3764,8 @@ public sealed class SetupWizardViewModelsTests
                 "MoE · CPU offload OK · ~58.9 GB",   // Qwen4:q8       (60_266 MiB)
                 "Expert · VRAM only · ~17.6 GB",     // Inkling:q4     (18_022 MiB)
                 "Expert · VRAM only · ~22.9 GB",     // Inkling:q8     (23_450 MiB)
-                "Expert · VRAM only · ~18.0 GB",     // Muse-Glimmer   (18_432 MiB)
+                "Expert · VRAM only · ~16.0 GB",     // Muse-Glimmer:i3 (16_384 MiB)
+                "Expert · VRAM only · ~18.0 GB",     // Muse-Glimmer:q4 (18_432 MiB)
             ],
             rows.Select(r => r.ClassText).ToArray());
 
@@ -3780,6 +3781,7 @@ public sealed class SetupWizardViewModelsTests
                 "AgenticChat, SoftwareArchitect, SeniorDeveloper",
                 "All roles (primary: BasicModel)",
                 "All roles (primary: BasicModel)",
+                "AgenticChat, SoftwareArchitect, SeniorDeveloper",
                 "AgenticChat, SoftwareArchitect, SeniorDeveloper",
                 "AgenticChat, SoftwareArchitect, SeniorDeveloper",
                 "AgenticChat, SoftwareArchitect, SeniorDeveloper",
@@ -3804,10 +3806,11 @@ public sealed class SetupWizardViewModelsTests
                 "won't fit this node",
                 "won't fit this node",
                 "won't fit this node",
+                "won't fit this node",
             ],
             rows.Select(r => r.FitText).ToArray());
         Assert.Equal(
-            [false, false, true, false, false, false, false, false, false, false, false],
+            [false, false, true, false, false, false, false, false, false, false, false, false],
             rows.Select(r => r.IsSelected).ToArray());
         Assert.All(rows.Where(r => r.FitText.Contains("ctx")), r => Assert.True(r.IsCpuOffloaded));
         Assert.False(rows.Single(r => r.Model == "jetelain/Qwen3.8-27B:latest").IsSelected);

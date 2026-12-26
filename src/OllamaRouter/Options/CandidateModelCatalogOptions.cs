@@ -158,7 +158,7 @@ public sealed class CandidateModelCatalogOptions
 
     /// <summary>
     /// The curated default catalog loaded from the embedded <c>Options/models.json</c> resource
-    /// (11 verified <c>jetelain/*</c> models). CPU-offload eligibility is encoded per model via
+    /// (12 verified <c>jetelain/*</c> models). CPU-offload eligibility is encoded per model via
     /// <see cref="CandidateModel.AllowCpuOffload"/> rather than assumed for all MoE architectures.
     /// </summary>
     public static IReadOnlyList<CandidateModel> DefaultModels =>

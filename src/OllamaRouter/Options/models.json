@@ -1,6 +1,6 @@
 {
   "schemaVersion": 1,
-  "updatedAt": "2026-12-25T00:00:00Z",
+  "updatedAt": "2026-12-26T00:00:00Z",
   "benchmarkContextLadder": [
     32768,
     49152,
@@ -78,7 +78,7 @@
       "estimatedWeightsMB": 23859,
       "kvBytesPerToken": 2048,
       "family": "Flint",
-      "qualityRank": 10,
+      "qualityRank": 11,
       "benchmarks": [
         {
           "name": "NightCodeForge-v1-full",
@@ -117,7 +117,7 @@
       "estimatedWeightsMB": 40346,
       "kvBytesPerToken": 2048,
       "family": "Flint",
-      "qualityRank": 11,
+      "qualityRank": 12,
       "benchmarks": [
         {
           "name": "NightCodeForge-v1-full",
@@ -156,7 +156,7 @@
       "estimatedWeightsMB": 22528,
       "kvBytesPerToken": 22528,
       "family": "Qwen3.6-35B-A3B",
-      "qualityRank": 9,
+      "qualityRank": 10,
       "benchmarks": [
         {
           "name": "NightCodeForge-v1-full",
@@ -195,7 +195,7 @@
       "estimatedWeightsMB": 40960,
       "kvBytesPerToken": 22528,
       "family": "Qwen3.6-35B-A3B",
-      "qualityRank": 8,
+      "qualityRank": 9,
       "benchmarks": [
         {
           "name": "NightCodeForge-v1-full",
@@ -232,7 +232,7 @@
       "estimatedWeightsMB": 12288,
       "kvBytesPerToken": 65536,
       "family": "Qwen3.8-27B",
-      "qualityRank": 7,
+      "qualityRank": 8,
       "benchmarks": [
         {
           "name": "NightCodeForge-v1-full",
@@ -269,7 +269,7 @@
       "estimatedWeightsMB": 18944,
       "kvBytesPerToken": 65536,
       "family": "Qwen3.8-27B",
-      "qualityRank": 6,
+      "qualityRank": 7,
       "benchmarks": [
         {
           "name": "NightCodeForge-v1-full",
@@ -308,7 +308,7 @@
       "estimatedWeightsMB": 35422,
       "kvBytesPerToken": 12288,
       "family": "Qwen4-35B-A3B",
-      "qualityRank": 4,
+      "qualityRank": 5,
       "mmapOffloadableWeightsMB": 10987,
       "benchmarks": [
         {
@@ -348,7 +348,7 @@
       "estimatedWeightsMB": 60266,
       "kvBytesPerToken": 12288,
       "family": "Qwen4-35B-A3B",
-      "qualityRank": 5,
+      "qualityRank": 6,
       "mmapOffloadableWeightsMB": 20760,
       "benchmarks": [
         {
@@ -386,7 +386,7 @@
       "estimatedWeightsMB": 18022,
       "kvBytesPerToken": 16384,
       "family": "Inkling-2-Mini",
-      "qualityRank": 3,
+      "qualityRank": 4,
       "benchmarks": [
         {
           "name": "NightCodeForge-v1-full",
@@ -434,6 +434,43 @@
           "durationSeconds": 43586.8,
           "outputTokensPerSecond": 27.6,
           "inputTokensPerSecond": 365.6,
+          "hardware": "AMD Ryzen AI MAX+ 395 / Radeon 8060S (59 GiB)"
+        }
+      ]
+    },
+    {
+      "name": "jetelain/Muse-Glimmer-1.5:i3",
+      "roles": [
+        "AgenticChat",
+        "SoftwareArchitect",
+        "SeniorDeveloper"
+      ],
+      "architecture": "Dense",
+      "totalParams": 29600000000,
+      "activeParams": null,
+      "quantization": "UD-IQ3_XXS",
+      "bitsPerWeight": 3,
+      "layers": 52,
+      "kvHeads": 2,
+      "headDim": 128,
+      "nativeContext": 262144,
+      "defaultContext": 131072,
+      "modelClass": "Expert",
+      "allowCpuOffload": false,
+      "estimatedWeightsMB": 16384,
+      "kvBytesPerToken": 13312,
+      "family": "Muse-Glimmer-1.5",
+      "qualityRank": 3,
+      "benchmarks": [
+        {
+          "name": "NightCodeForge-v1-full",
+          "score": 0.879,
+          "inputTokens": 2023250,
+          "cachedInputTokens": 27166788,
+          "outputTokens": 370786,
+          "durationSeconds": 21881.5,
+          "outputTokensPerSecond": 31.0,
+          "inputTokensPerSecond": 345.4,
           "hardware": "AMD Ryzen AI MAX+ 395 / Radeon 8060S (59 GiB)"
         }
       ]
