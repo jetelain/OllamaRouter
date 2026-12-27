@@ -192,14 +192,14 @@ curl -X POST -H "X-OllamaRouter-Session-Id: sess-86" \
 
 `ollamarouter-app` is a cross-platform Avalonia desktop GUI published as a self-contained Native AOT binary. It runs in **0-VRAM software rendering mode** so all GPU memory stays available for LLMs.
 
-On first run (or via `ollamarouter setup` / `ollamarouter-app --wizard` / `ollamarouter://wizard`), it opens a 4-step **Setup Wizard**:
+On first run (or via `ollamarouter wizard` / `ollamarouter setup` / `ollamarouter-app --wizard` / `ollamarouter://wizard`), it opens a 4-step **Setup Wizard**:
 
 1. **Environment** — detects local Ollama and port `:11434` conflicts, with one-click migration of Ollama to `:11435` (Windows & macOS) and router startup.
 2. **Targets** — adds local, remote LAN, and OpenAI-compatible targets plus Cloud overflow with live liveness checks.
 3. **Benchmark** — inspects fleet GPU/VRAM and runs micro-benchmarks across all active nodes.
 4. **Recommendations** — generates and applies the role-to-model matrix and per-node context ceilings.
 
-`ollamarouter setup --wait` propagates exit code `0` on Finish or `1` if abandoned. The `ollamarouter://` URI scheme (`ollamarouter://dashboard?tab=monitor|sessions|fleet|cartography|settings`, `ollamarouter://wizard`) is registered user-scoped (no admin required) by `ollamarouter setup`, `ollamarouter-app`, and `publish.ps1`.
+Use `ollamarouter app` to launch the desktop application detached. `ollamarouter wizard --wait` (and `ollamarouter setup --wait`) propagates exit code `0` on Finish or `1` if abandoned. The `ollamarouter://` URI scheme (`ollamarouter://dashboard?tab=monitor|sessions|fleet|cartography|settings`, `ollamarouter://wizard`) is registered user-scoped (no admin required) by `ollamarouter app`, `ollamarouter wizard`, `ollamarouter setup`, `ollamarouter-app`, and `publish.ps1`.
 
 ---
 
@@ -213,6 +213,8 @@ The `ollamarouter` Native AOT CLI manages the daemon and fleet (running `ollamar
 | `ollamarouter status [--json]` | Show daemon status and per-target fleet summary. |
 | `ollamarouter logs [--follow\|-f] [--lines\|-n N]` | Show or tail daemon logs (default last 50 lines). |
 | `ollamarouter monitor [--interval <s>]` | Launch the interactive TUI (alias: `top`; keys: `q` quit, `r` reclaim VRAM, `1`–`9` toggle target). |
+| `ollamarouter app` | Launch the desktop application (detached). |
+| `ollamarouter wizard [--wait]` | Launch the Setup Wizard (detached by default; `--wait` propagates its exit code). |
 | `ollamarouter setup [--wizard] [--wait]` | Open the desktop app's Setup Wizard. |
 | `ollamarouter fleet [--json]` | Show per-target fleet status (alias: `ps`). |
 | `ollamarouter cartography [--json]` | Show fleet cartography (nodes, loaded models, deployment matrix). |

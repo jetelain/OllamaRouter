@@ -32,6 +32,8 @@ internal static class CliDispatcher
             new StatusCommand(),
             new MonitorCommand(),
             new LogsCommand(),
+            new AppCommand(),
+            new WizardCommand(),
             new SetupCommand(),
             new FleetCommand(),
             new CartographyCommand(),

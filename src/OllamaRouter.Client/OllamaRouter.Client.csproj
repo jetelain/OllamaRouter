@@ -26,6 +26,7 @@
   </ItemGroup>
 
   <ItemGroup>
+    <InternalsVisibleTo Include="ollamarouter" />
     <InternalsVisibleTo Include="ollamarouter-server" />
     <InternalsVisibleTo Include="OllamaRouter.Tests" />
   </ItemGroup>

@@ -558,7 +558,7 @@ public class LifecycleCommandsTests
 
         Assert.Equal(0, exitCode);
         var text = output.ToString();
-        foreach (var command in new[] { "start", "stop", "restart", "status", "monitor", "logs", "help", "--version" })
+        foreach (var command in new[] { "start", "stop", "restart", "status", "monitor", "logs", "app", "wizard", "help", "--version" })
         {
             Assert.Contains(command, text);
         }

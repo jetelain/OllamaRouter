@@ -71,6 +71,9 @@ public sealed class HelpCommand : IRouterCommand
             writer.WriteLine("                           status [--json] | clear [--json]");
             writer.WriteLine("                           (run waits by default in interactive mode;");
             writer.WriteLine("                           non-interactive default is fire-and-forget).");
+            writer.WriteLine("  app                    Launch the desktop application (detached).");
+            writer.WriteLine("  wizard [--wait]        Launch the Setup Wizard (detached by default;");
+            writer.WriteLine("                           --wait propagates the wizard exit code).");
             writer.WriteLine("  setup [--wizard] [--wait]  Launch the app in Setup Wizard mode");
             writer.WriteLine("                           (--wait propagates the wizard exit code).");
             writer.WriteLine("  help                   Show this help.");
@@ -80,6 +83,7 @@ public sealed class HelpCommand : IRouterCommand
             writer.WriteLine();
             writer.WriteLine("Environment:");
             writer.WriteLine("  OLLAMAROUTER_URL       Daemon base URL override (default http://127.0.0.1:11434/).");
+            writer.WriteLine("  OLLAMAROUTER_HOME      Optional override directory probed for ollamarouter-app.");
             writer.WriteLine();
             writer.WriteLine("Exit codes:");
             writer.WriteLine("  0  success (status of a stopped daemon is still success)");
