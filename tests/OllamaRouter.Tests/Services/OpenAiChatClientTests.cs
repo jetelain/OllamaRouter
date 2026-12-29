@@ -995,6 +995,182 @@ public class OpenAiChatClientTests
         Assert.True(trackingB.Disposed);
     }
 
+    [Fact]
+    public async Task Response_NonStreaming_OpenRouterReasoningField_MappedToTextReasoningContent()
+    {
+        var handler = new FakeOpenAiHandler
+        {
+            Json = """
+                {
+                  "id": "cmpl-r1", "created": 1700000000, "model": "liquid/lfm-3-1.7b:free",
+                  "choices": [ { "index": 0, "message": { "role": "assistant", "content": "4", "reasoning": "2 + 2 equals 4." }, "finish_reason": "stop" } ],
+                  "usage": { "prompt_tokens": 5, "completion_tokens": 10, "total_tokens": 15 }
+                }
+                """
+        };
+        var client = CreateClient(handler);
+
+        var response = await client.GetResponseAsync(
+            new[] { new ChatMessage(ChatRole.User, "2+2?") },
+            new ChatOptions { ModelId = "liquid/lfm-3-1.7b:free" });
+
+        Assert.Equal("4", response.Text);
+        var reasoning = Assert.Single(response.Messages.SelectMany(m => m.Contents).OfType<TextReasoningContent>());
+        Assert.Equal("2 + 2 equals 4.", reasoning.Text);
+    }
+
+    [Fact]
+    public async Task Response_Streaming_OpenRouterReasoningDelta_MappedToTextReasoningContent()
+    {
+        var handler = new FakeOpenAiHandler
+        {
+            Stream =
+                "data: {\"id\":\"sr1\",\"created\":1700000000,\"model\":\"liquid/lfm-3-1.7b:free\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"reasoning\":\"step 1 \"},\"finish_reason\":null}]}\n\n" +
+                "data: {\"id\":\"sr1\",\"created\":1700000000,\"model\":\"liquid/lfm-3-1.7b:free\",\"choices\":[{\"index\":0,\"delta\":{\"reasoning\":\"step 2\"},\"finish_reason\":null}]}\n\n" +
+                "data: {\"id\":\"sr1\",\"created\":1700000000,\"model\":\"liquid/lfm-3-1.7b:free\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"done\"},\"finish_reason\":\"stop\"}]}\n\n" +
+                "data: [DONE]\n\n"
+        };
+        var client = CreateClient(handler);
+
+        var updates = new List<ChatResponseUpdate>();
+        await foreach (var update in client.GetStreamingResponseAsync(
+            new[] { new ChatMessage(ChatRole.User, "think") },
+            new ChatOptions { ModelId = "liquid/lfm-3-1.7b:free" }))
+        {
+            updates.Add(update);
+        }
+
+        var reasoningText = string.Concat(updates.SelectMany(u => u.Contents).OfType<TextReasoningContent>().Select(r => r.Text));
+        Assert.Equal("step 1 step 2", reasoningText);
+        Assert.Equal("done", string.Concat(updates.Select(u => u.Text)));
+    }
+
+    [Fact]
+    public async Task Response_BothReasoningContentAndReasoning_DoesNotDuplicate()
+    {
+        var handler = new FakeOpenAiHandler
+        {
+            Json = """
+                {
+                  "id": "cmpl-r2", "created": 1700000000, "model": "m",
+                  "choices": [ { "index": 0, "message": { "role": "assistant", "content": "ok", "reasoning_content": "canonical", "reasoning": "duplicate" }, "finish_reason": "stop" } ]
+                }
+                """,
+            Stream =
+                "data: {\"id\":\"sr2\",\"created\":1700000000,\"model\":\"m\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"reasoning_content\":\"canonical\",\"reasoning\":\"duplicate\"},\"finish_reason\":\"stop\"}]}\n\n" +
+                "data: [DONE]\n\n"
+        };
+        var client = CreateClient(handler);
+
+        var nonStream = await client.GetResponseAsync(
+            new[] { new ChatMessage(ChatRole.User, "hi") },
+            new ChatOptions { ModelId = "m" });
+        var nonStreamReasoning = Assert.Single(nonStream.Messages.SelectMany(m => m.Contents).OfType<TextReasoningContent>());
+        Assert.Equal("canonical", nonStreamReasoning.Text);
+
+        var updates = new List<ChatResponseUpdate>();
+        await foreach (var update in client.GetStreamingResponseAsync(
+            new[] { new ChatMessage(ChatRole.User, "hi") },
+            new ChatOptions { ModelId = "m" }))
+        {
+            updates.Add(update);
+        }
+
+        var streamReasoning = Assert.Single(updates.SelectMany(u => u.Contents).OfType<TextReasoningContent>());
+        Assert.Equal("canonical", streamReasoning.Text);
+    }
+
+    [Fact]
+    public async Task Response_NullOrEmptyReasoning_EmitsNoTextReasoningContent()
+    {
+        var handler = new FakeOpenAiHandler
+        {
+            Json = """
+                {
+                  "id": "cmpl-r3", "created": 1700000000, "model": "m",
+                  "choices": [ { "index": 0, "message": { "role": "assistant", "content": "ok", "reasoning": "" }, "finish_reason": "stop" } ]
+                }
+                """,
+            Stream =
+                "data: {\"id\":\"sr3\",\"created\":1700000000,\"model\":\"m\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"reasoning\":null,\"content\":\"ok\"},\"finish_reason\":\"stop\"}]}\n\n" +
+                "data: [DONE]\n\n"
+        };
+        var client = CreateClient(handler);
+
+        var nonStream = await client.GetResponseAsync(
+            new[] { new ChatMessage(ChatRole.User, "hi") },
+            new ChatOptions { ModelId = "m" });
+        Assert.Empty(nonStream.Messages.SelectMany(m => m.Contents).OfType<TextReasoningContent>());
+
+        var updates = new List<ChatResponseUpdate>();
+        await foreach (var update in client.GetStreamingResponseAsync(
+            new[] { new ChatMessage(ChatRole.User, "hi") },
+            new ChatOptions { ModelId = "m" }))
+        {
+            updates.Add(update);
+        }
+
+        Assert.Empty(updates.SelectMany(u => u.Contents).OfType<TextReasoningContent>());
+    }
+
+    [Fact]
+    public async Task Response_EmptyReasoningContentWithNonEmptyReasoning_UsesReasoningFallback()
+    {
+        var handler = new FakeOpenAiHandler
+        {
+            Json = """
+                {
+                  "id": "cmpl-r4", "created": 1700000000, "model": "m",
+                  "choices": [ { "index": 0, "message": { "role": "assistant", "content": "ok", "reasoning_content": "", "reasoning": "fallback thought" }, "finish_reason": "stop" } ]
+                }
+                """,
+            Stream =
+                "data: {\"id\":\"sr4\",\"created\":1700000000,\"model\":\"m\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"reasoning_content\":\"\",\"reasoning\":\"fallback stream thought\"},\"finish_reason\":\"stop\"}]}\n\n" +
+                "data: [DONE]\n\n"
+        };
+        var client = CreateClient(handler);
+
+        var nonStream = await client.GetResponseAsync(
+            new[] { new ChatMessage(ChatRole.User, "hi") },
+            new ChatOptions { ModelId = "m" });
+        Assert.Contains(
+            nonStream.Messages.SelectMany(m => m.Contents).OfType<TextReasoningContent>(),
+            r => r.Text == "fallback thought");
+
+        var updates = new List<ChatResponseUpdate>();
+        await foreach (var update in client.GetStreamingResponseAsync(
+            new[] { new ChatMessage(ChatRole.User, "hi") },
+            new ChatOptions { ModelId = "m" }))
+        {
+            updates.Add(update);
+        }
+
+        Assert.Contains(
+            updates.SelectMany(u => u.Contents).OfType<TextReasoningContent>(),
+            r => r.Text == "fallback stream thought");
+    }
+
+    [Fact]
+    public async Task Response_NonStringReasoningToken_IgnoredSafely()
+    {
+        var handler = new FakeOpenAiHandler
+        {
+            Json = """
+                {
+                  "id": "cmpl-r5", "created": 1700000000, "model": "m",
+                  "choices": [ { "index": 0, "message": { "role": "assistant", "content": "ok", "reasoning": { "nested": true } }, "finish_reason": "stop" } ]
+                }
+                """
+        };
+        var client = CreateClient(handler);
+
+        var nonStream = await client.GetResponseAsync(
+            new[] { new ChatMessage(ChatRole.User, "hi") },
+            new ChatOptions { ModelId = "m" });
+        Assert.Equal("ok", nonStream.Text);
+        Assert.Empty(nonStream.Messages.SelectMany(m => m.Contents).OfType<TextReasoningContent>());
+    }
+
     private sealed class TrackingHandler : HttpMessageHandler
     {
         public bool Disposed { get; private set; }

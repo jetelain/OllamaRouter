@@ -1,3 +1,5 @@
+using System.Buffers;
+using System.Text;
 using System.Text.Json;
 using System.Text.Json.Serialization;
 
@@ -37,5 +39,47 @@ public sealed class OpenAiErrorDetailDto
     public string? Param { get; set; }
 
     [JsonPropertyName("code")]
+    [JsonConverter(typeof(FlexibleStringJsonConverter))]
     public string? Code { get; set; }
+}
+
+/// <summary>
+/// AOT-safe JSON converter that reads string, numeric, or boolean tokens as a string (some
+/// OpenAI-compatible providers such as OpenRouter emit numeric <c>error.code</c>, e.g. <c>400</c>).
+/// </summary>
+public sealed class FlexibleStringJsonConverter : JsonConverter<string?>
+{
+    public override string? Read(ref Utf8JsonReader reader, Type typeToConvert, JsonSerializerOptions options)
+    {
+        switch (reader.TokenType)
+        {
+            case JsonTokenType.Null:
+                return null;
+            case JsonTokenType.String:
+                return reader.GetString();
+            case JsonTokenType.Number:
+                return reader.HasValueSequence
+                    ? Encoding.UTF8.GetString(reader.ValueSequence)
+                    : Encoding.UTF8.GetString(reader.ValueSpan);
+            case JsonTokenType.True:
+                return "true";
+            case JsonTokenType.False:
+                return "false";
+            default:
+                reader.Skip();
+                return null;
+        }
+    }
+
+    public override void Write(Utf8JsonWriter writer, string? value, JsonSerializerOptions options)
+    {
+        if (value is null)
+        {
+            writer.WriteNullValue();
+        }
+        else
+        {
+            writer.WriteStringValue(value);
+        }
+    }
 }

@@ -1,3 +1,6 @@
+using System.Collections.Concurrent;
+using System.Text.Json;
+using System.Text.Json.Nodes;
 using Microsoft.Extensions.Caching.Memory;
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Options;
@@ -152,6 +155,11 @@ public sealed class ModelCapabilityEngine(
 
     private static readonly TimeSpan CapabilityCacheDuration = TimeSpan.FromSeconds(30);
 
+    // Per-target harvested context lengths from live OpenAI-compatible /models listings
+    // (targetName -> immutable snapshot: modelId -> contextLength). Upsert-only, never-clear.
+    private readonly ConcurrentDictionary<string, Dictionary<string, long>> _discoveredNonOllamaContextLengths =
+        new(StringComparer.OrdinalIgnoreCase);
+
     /// <summary>
     /// Fetches (or returns the cached) <see cref="ModelMetadata"/> for one model on one
     /// target: the /api/tags entry (weight size) plus the POST /api/show response. The result
@@ -197,32 +205,205 @@ public sealed class ModelCapabilityEngine(
     }
 
     /// <summary>
+    /// Records provider-reported context lengths from a live OpenAI-compatible <c>/models</c>
+    /// response for non-Ollama targets. Thread-safe, upsert-only (never clears previously
+    /// discovered models), skips snapshot copying when no entry changed, and never throws.
+    /// Returns the model IDs whose discovered context length was newly added or changed (empty
+    /// when unchanged), so callers can invalidate stale synthesized <c>/api/show</c> caches.
+    /// </summary>
+    public IReadOnlyList<string> RecordNonOllamaModels(string? targetName, JsonArray? data)
+    {
+        if (string.IsNullOrWhiteSpace(targetName) || data is null)
+        {
+            return [];
+        }
+
+        try
+        {
+            var upserts = new List<KeyValuePair<string, long>>();
+            foreach (var node in data)
+            {
+                if (node is not JsonObject modelNode)
+                {
+                    continue;
+                }
+
+                var modelId = TryGetNonBlankString(modelNode["id"]);
+                if (modelId is null)
+                {
+                    continue;
+                }
+
+                if (TryExtractContextLength(modelNode, out var contextLength))
+                {
+                    upserts.Add(new KeyValuePair<string, long>(modelId, contextLength));
+                }
+            }
+
+            if (upserts.Count == 0)
+            {
+                return [];
+            }
+
+            var targetKey = targetName.Trim();
+            List<string> changed = [];
+            _discoveredNonOllamaContextLengths.AddOrUpdate(
+                targetKey,
+                addValueFactory: (_, entries) =>
+                {
+                    var snapshot = BuildContextLengthSnapshot(entries);
+                    changed.Clear();
+                    changed.AddRange(snapshot.Keys);
+                    return snapshot;
+                },
+                updateValueFactory: (_, prev, entries) =>
+                {
+                    Dictionary<string, long>? merged = null;
+                    changed.Clear();
+                    foreach (var (key, value) in entries)
+                    {
+                        if (prev.TryGetValue(key, out var existing) && existing == value)
+                        {
+                            continue;
+                        }
+
+                        merged ??= new Dictionary<string, long>(prev, StringComparer.OrdinalIgnoreCase);
+                        if (!merged.TryGetValue(key, out var mergedExisting) || mergedExisting != value)
+                        {
+                            merged[key] = value;
+                            changed.Add(key);
+                        }
+                    }
+
+                    return merged ?? prev;
+                },
+                factoryArgument: upserts);
+
+            return changed;
+        }
+        catch (Exception ex)
+        {
+            // Never-throw: a catalog metadata glitch must never break fleet aggregation.
+            logger.LogDebug(ex, "Failed to record non-Ollama model context lengths for target {Target} (ignored).", targetName);
+            return [];
+        }
+    }
+
+    private bool TryGetDiscoveredNonOllamaContextLength(string? targetName, string modelName, out long contextLength)
+    {
+        contextLength = 0;
+        if (string.IsNullOrWhiteSpace(targetName) || string.IsNullOrWhiteSpace(modelName))
+        {
+            return false;
+        }
+
+        return _discoveredNonOllamaContextLengths.TryGetValue(targetName.Trim(), out var snapshot) &&
+               snapshot.TryGetValue(modelName.Trim(), out contextLength) &&
+               contextLength > 0;
+    }
+
+    private static Dictionary<string, long> BuildContextLengthSnapshot(List<KeyValuePair<string, long>> upserts)
+    {
+        var snapshot = new Dictionary<string, long>(StringComparer.OrdinalIgnoreCase);
+        foreach (var (key, value) in upserts)
+        {
+            snapshot[key] = value;
+        }
+
+        return snapshot;
+    }
+
+    private static string? TryGetNonBlankString(JsonNode? node)
+    {
+        if (node is JsonValue value && value.TryGetValue<string>(out var str) && !string.IsNullOrWhiteSpace(str))
+        {
+            return str.Trim();
+        }
+
+        return null;
+    }
+
+    private static bool TryExtractContextLength(JsonObject modelNode, out long contextLength)
+    {
+        if (TryReadPositiveIntContext(modelNode["context_length"], out contextLength))
+        {
+            return true;
+        }
+
+        if (modelNode["top_provider"] is JsonObject topProvider &&
+            TryReadPositiveIntContext(topProvider["context_length"], out contextLength))
+        {
+            return true;
+        }
+
+        if (TryReadPositiveIntContext(modelNode["max_model_len"], out contextLength))
+        {
+            return true;
+        }
+
+        contextLength = 0;
+        return false;
+    }
+
+    private static bool TryReadPositiveIntContext(JsonNode? node, out long value)
+    {
+        value = 0;
+        if (node is not JsonValue jsonValue)
+        {
+            return false;
+        }
+
+        if (jsonValue.TryGetValue<long>(out var longVal))
+        {
+            if (longVal > 0 && longVal <= int.MaxValue)
+            {
+                value = longVal;
+                return true;
+            }
+
+            return false;
+        }
+
+        if (jsonValue.TryGetValue<int>(out var intVal) && intVal > 0)
+        {
+            value = intVal;
+            return true;
+        }
+
+        return false;
+    }
+
+    /// <summary>
     /// Synthesizes the <see cref="ModelMetadata"/> of a model hosted on a NON-OLLAMA target
-    /// from configuration only (task #62): the declared roster entry's
-    /// <see cref="TargetModelConfig.ContextLength"/> / <see cref="TargetModelConfig.Quantization"/>
-    /// hints plus the <see cref="ModelFamilyHeuristics"/> table. NO network and NO cache —
-    /// the pure in-memory walk runs on EVERY call so a Setup-API roster edit is visible
-    /// immediately. An unmatched model name degrades to the "unknown" shape
-    /// (<c>HasModelInfo</c> false) so classification takes the permissive MoE path
-    /// (decision D1: no veto can ever fire for an unknown remote model).
+    /// from configuration, live-discovered <c>/models</c> context lengths, and family
+    /// heuristics (task #62): precedence is explicit roster
+    /// <see cref="TargetModelConfig.ContextLength"/> → harvested <c>/models</c>
+    /// <c>context_length</c> → <see cref="ModelFamilyHeuristics"/> → <c>null</c> (131,072
+    /// fallback). NO network and NO cache — the pure in-memory walk runs on EVERY call so a
+    /// Setup-API roster edit is visible immediately. An unmatched model name degrades to the
+    /// "unknown" shape (<c>HasModelInfo</c> false) so classification takes the permissive MoE
+    /// path (decision D1: no veto can ever fire for an unknown remote model).
     /// </summary>
     public ModelMetadata SynthesizeNonOllamaMetadata(OllamaTargetOptions target, string modelName)
     {
+        var trimmedModelName = modelName?.Trim() ?? string.Empty;
         var rosterEntry = target?.Models is null
             ? null
             : target.Models.FirstOrDefault(m =>
                 !string.IsNullOrWhiteSpace(m.Name) &&
-                string.Equals(m.Name!.Trim(), modelName, StringComparison.OrdinalIgnoreCase));
-        var match = ModelFamilyHeuristics.TryMatch(modelName);
+                string.Equals(m.Name!.Trim(), trimmedModelName, StringComparison.OrdinalIgnoreCase));
+        var match = ModelFamilyHeuristics.TryMatch(trimmedModelName);
 
         long? contextLength = rosterEntry is { ContextLength: > 0 }
             ? (long?)rosterEntry.ContextLength
-            : match?.ContextLength is { } heuristicContext and > 0
-                ? (long?)heuristicContext
-                : null;
+            : TryGetDiscoveredNonOllamaContextLength(target?.Name, trimmedModelName, out var discoveredContext)
+                ? discoveredContext
+                : match?.ContextLength is { } heuristicContext and > 0
+                    ? (long?)heuristicContext
+                    : null;
 
         return new ModelMetadata(
-            ModelName: modelName,
+            ModelName: trimmedModelName,
             WeightSizeBytes: 0,
             ParameterCount: match?.ParameterCount,
             ExpertCount: match?.ExpertCount ?? 0,

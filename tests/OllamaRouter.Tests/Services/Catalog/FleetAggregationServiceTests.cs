@@ -1093,4 +1093,71 @@ public class FleetAggregationServiceTests : IDisposable
         Assert.Equal(0.125, discovery.TryGet("Provider", "openai/gpt-4o")!.CachedInputPricePerMillion);
         Assert.Equal(1.5, discovery.TryGet("Provider", "openai/gpt-4o")!.OutputPricePerMillion);
     }
+
+    [Fact]
+    public async Task MixedFleet_GetShow_UsesHarvestedOpenAiContextLength()
+    {
+        _handler.ForAuthority(DesktopAuthority, new FakeOllamaHttpHandler.TargetBehavior
+        {
+            Responses =
+            {
+                ["GET /v1/models"] = """{"object":"list","data":[]}""",
+                ["GET /api/tags"] = """{"models":[]}"""
+            }
+        });
+        _handler.ForAuthority(ProviderAuthority, new FakeOllamaHttpHandler.TargetBehavior
+        {
+            Responses =
+            {
+                ["GET /models"] = """{"object":"list","data":[{"id":"recursive/flint-v1.1:free","created":1700000000,"context_length":262144}]}"""
+            }
+        });
+
+        var fleet = CreateMixedFleet([]);
+        await fleet.Service.GetOpenAIModelsFleetAsync(null);
+
+        var show = await fleet.Service.GetShowFleetAsync("recursive/flint-v1.1:free", new RoutingTarget("Provider"));
+        Assert.NotNull(show);
+        Assert.Equal(262_144, show!["details"]!["context_length"]!.GetValue<long>());
+        Assert.Equal(262_144, show["model_info"]!["general.context_length"]!.GetValue<long>());
+    }
+
+    [Fact]
+    public async Task MixedFleet_GetTagsThenUpdatedHarvest_InvalidatesStaleSynthesizedShowCache()
+    {
+        _handler.ForAuthority(DesktopAuthority, new FakeOllamaHttpHandler.TargetBehavior
+        {
+            Responses =
+            {
+                ["GET /v1/models"] = """{"object":"list","data":[]}""",
+                ["GET /api/tags"] = """{"models":[]}"""
+            }
+        });
+        _handler.ForAuthority(ProviderAuthority, new FakeOllamaHttpHandler.TargetBehavior
+        {
+            Responses =
+            {
+                ["GET /models"] = """{"object":"list","data":[{"id":"new/ctx-model","created":1700000000}]}"""
+            }
+        });
+
+        var fleet = CreateMixedFleet([]);
+        // Warm /api/show BEFORE any context_length is harvested (caches 131_072 fallback).
+        var initialShow = await fleet.Service.GetShowFleetAsync("new/ctx-model", new RoutingTarget("Provider"));
+        Assert.Equal(131_072, initialShow!["details"]!["context_length"]!.GetValue<long>());
+
+        // Now harvest via /api/tags with a real context_length — stale cache must be invalidated.
+        _handler.ForAuthority(ProviderAuthority, new FakeOllamaHttpHandler.TargetBehavior
+        {
+            Responses =
+            {
+                ["GET /models"] = """{"object":"list","data":[{"id":"new/ctx-model","created":1700000000,"context_length":262144}]}"""
+            }
+        });
+        await fleet.Service.GetTagsFleetAsync(null);
+
+        var updatedShow = await fleet.Service.GetShowFleetAsync("new/ctx-model", new RoutingTarget("Provider"));
+        Assert.Equal(262_144, updatedShow!["details"]!["context_length"]!.GetValue<long>());
+        Assert.Equal(262_144, updatedShow["model_info"]!["general.context_length"]!.GetValue<long>());
+    }
 }

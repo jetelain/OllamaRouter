@@ -593,6 +593,7 @@ public sealed class FleetAggregationService(
             // building (read-only JsonNode walk; never on the roster-only or stale fallback
             // branches). Never throws inside (never-clear upsert semantics).
             pricingDiscovery?.RecordModels(target.Name, data);
+            InvalidateSynthesizedShowCache(target.Name, capabilityEngine.RecordNonOllamaModels(target.Name, data));
 
             var tags = new JsonArray();
             foreach (var modelNode in data)
@@ -640,6 +641,7 @@ public sealed class FleetAggregationService(
             // (same hook as FetchOpenAiTagsAsync; the response array is deep-cloned for the
             // wire below — the record walk is read-only and sees the original nodes).
             pricingDiscovery?.RecordModels(target.Name, data);
+            InvalidateSynthesizedShowCache(target.Name, capabilityEngine.RecordNonOllamaModels(target.Name, data));
 
             var models = new JsonArray();
             foreach (var node in data)
@@ -667,6 +669,22 @@ public sealed class FleetAggregationService(
         }
 
         return (null, false);
+    }
+
+    // Removes cached synthesized /api/show payloads (per-target and fleet-wide best) for any
+    // non-Ollama models whose harvested context_length was newly added or changed.
+    private void InvalidateSynthesizedShowCache(string? targetName, IReadOnlyList<string> changedModelIds)
+    {
+        if (string.IsNullOrWhiteSpace(targetName) || changedModelIds.Count == 0)
+        {
+            return;
+        }
+
+        foreach (var modelId in changedModelIds)
+        {
+            memoryCache.Remove($"FleetAggregation:show:{targetName}:{modelId}");
+            memoryCache.Remove($"FleetAggregation:show-best:{modelId}");
+        }
     }
 
     // Appends the roster entries whose name is not already present in the (live) array

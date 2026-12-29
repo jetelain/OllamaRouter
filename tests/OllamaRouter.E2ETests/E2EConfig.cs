@@ -43,20 +43,53 @@ internal sealed class E2EConfig
     /// </summary>
     public string ApiKey { get; init; } = "";
 
+    /// <summary>
+    /// When true (OLLAMAROUTER_E2E_EXTERNAL_OPENAI=1), runs the external OpenAI-compatible
+    /// provider scenarios (converter dispatch, YARP pass-through, tools, reasoning, /api/show
+    /// context propagation, and error handling).
+    /// </summary>
+    public bool ExternalOpenAiEnabled { get; init; }
+
+    /// <summary>
+    /// When true (OLLAMAROUTER_E2E_EXTERNAL_OPENAI_ONLY=1), runs ONLY the external OpenAI
+    /// provider scenarios (skipping default Ollama-daemon-specific scenarios).
+    /// </summary>
+    public bool ExternalOpenAiOnly { get; init; }
+
+    /// <summary>
+    /// Optional fleet target name (OLLAMAROUTER_E2E_EXTERNAL_OPENAI_TARGET). When non-empty,
+    /// scenarios pin requests with <c>X-OllamaRouter-Target</c> and assert the served target.
+    /// </summary>
+    public string ExternalOpenAiTarget { get; init; } = "";
+
+    /// <summary>
+    /// Model name used for external OpenAI provider scenarios
+    /// (OLLAMAROUTER_E2E_EXTERNAL_OPENAI_MODEL; defaults to <see cref="ModelName"/>).
+    /// </summary>
+    public string ExternalOpenAiModel { get; init; } = "";
+
+    /// <summary>
+    /// Optional reasoning-capable model name (OLLAMAROUTER_E2E_EXTERNAL_OPENAI_REASONING_MODEL).
+    /// When set, enables the reasoning/thinking E2E scenarios.
+    /// </summary>
+    public string ExternalOpenAiReasoningModel { get; init; } = "";
+
     public static E2EConfig FromEnvironment()
     {
         var expectedTargets = Environment.GetEnvironmentVariable("OLLAMAROUTER_E2E_MESH_TARGETS") is { Length: > 0 } targets
             ? targets.Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries)
             : [];
+        var modelName = Environment.GetEnvironmentVariable("OLLAMAROUTER_E2E_MODEL") is { Length: > 0 } model
+            ? model
+            : "Qwen3.8-27B:latest";
+        var externalOnly = Environment.GetEnvironmentVariable("OLLAMAROUTER_E2E_EXTERNAL_OPENAI_ONLY") == "1";
 
         return new E2EConfig
         {
             RouterUrl = Environment.GetEnvironmentVariable("OLLAMAROUTER_E2E_URL") is { Length: > 0 } url
                 ? url
                 : "http://localhost:11434",
-            ModelName = Environment.GetEnvironmentVariable("OLLAMAROUTER_E2E_MODEL") is { Length: > 0 } model
-                ? model
-                : "Qwen3.8-27B:latest",
+            ModelName = modelName,
             MeshEnabled = Environment.GetEnvironmentVariable("OLLAMAROUTER_E2E_MESH") == "1",
             RouterUrlB = Environment.GetEnvironmentVariable("OLLAMAROUTER_E2E_MESH_URL_B") is { Length: > 0 } urlB
                 ? urlB
@@ -64,6 +97,17 @@ internal sealed class E2EConfig
             ExpectedTargets = expectedTargets,
             ApiKey = Environment.GetEnvironmentVariable("OLLAMAROUTER_E2E_API_KEY") is { Length: > 0 } apiKey
                 ? apiKey
+                : "",
+            ExternalOpenAiEnabled = externalOnly || Environment.GetEnvironmentVariable("OLLAMAROUTER_E2E_EXTERNAL_OPENAI") == "1",
+            ExternalOpenAiOnly = externalOnly,
+            ExternalOpenAiTarget = Environment.GetEnvironmentVariable("OLLAMAROUTER_E2E_EXTERNAL_OPENAI_TARGET") is { Length: > 0 } extTarget
+                ? extTarget
+                : "",
+            ExternalOpenAiModel = Environment.GetEnvironmentVariable("OLLAMAROUTER_E2E_EXTERNAL_OPENAI_MODEL") is { Length: > 0 } extModel
+                ? extModel
+                : modelName,
+            ExternalOpenAiReasoningModel = Environment.GetEnvironmentVariable("OLLAMAROUTER_E2E_EXTERNAL_OPENAI_REASONING_MODEL") is { Length: > 0 } extReasoning
+                ? extReasoning
                 : ""
         };
     }

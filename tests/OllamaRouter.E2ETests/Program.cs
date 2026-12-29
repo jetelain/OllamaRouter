@@ -5,26 +5,51 @@ var config = E2EConfig.FromEnvironment();
 
 Console.WriteLine("OllamaRouter end-to-end tests");
 Console.WriteLine($"  Router URL: {config.RouterUrl}");
-Console.WriteLine($"  Model name: {config.ModelName}");
+Console.WriteLine($"  Model name: {(config.ExternalOpenAiOnly ? config.ExternalOpenAiModel : config.ModelName)}");
+if (config.ExternalOpenAiEnabled)
+{
+    Console.WriteLine($"  External OpenAI target: {(config.ExternalOpenAiTarget.Length > 0 ? config.ExternalOpenAiTarget : "(auto)")}");
+    if (!config.ExternalOpenAiOnly && !string.Equals(config.ExternalOpenAiModel, config.ModelName, StringComparison.Ordinal))
+    {
+        Console.WriteLine($"  External OpenAI model: {config.ExternalOpenAiModel}");
+    }
+    if (config.ExternalOpenAiReasoningModel.Length > 0)
+    {
+        Console.WriteLine($"  External OpenAI reasoning model: {config.ExternalOpenAiReasoningModel}");
+    }
+}
 Console.WriteLine();
 
-Scenario[] scenarios =
-[
-    OllamaNativeScenarios.ListTags(),
-    OllamaNativeScenarios.ListRunningModels(),
-    OllamaNativeScenarios.Chat(),
-    OpenAiCompatibleScenarios.ListModels(),
-    OpenAiCompatibleScenarios.ChatCompletion(),
-    MonitorScenarios.GetMonitorApi(),
-    MonitorScenarios.UpdateTargets(),
-    MonitorScenarios.ReclaimVram(),
-    MonitorScenarios.ServiceUnavailableWhenNoTargets(),
-    MonitorScenarios.CachedTokenPricing(),
-    MonitorScenarios.SessionUsageEndpoints(),
-    SessionAffinityScenarios.ReleaseSessionAffinityLease(),
-    OpenApiScenarios.GetRouterOpenApiDocument(),
-    PreloadScenarios.PreloadModel()
-];
+Scenario[] scenarios;
+if (config.ExternalOpenAiOnly)
+{
+    scenarios = ExternalOpenAiProviderScenarios.All(config).ToArray();
+}
+else
+{
+    scenarios =
+    [
+        OllamaNativeScenarios.ListTags(),
+        OllamaNativeScenarios.ListRunningModels(),
+        OllamaNativeScenarios.Chat(),
+        OpenAiCompatibleScenarios.ListModels(),
+        OpenAiCompatibleScenarios.ChatCompletion(),
+        MonitorScenarios.GetMonitorApi(),
+        MonitorScenarios.UpdateTargets(),
+        MonitorScenarios.ReclaimVram(),
+        MonitorScenarios.ServiceUnavailableWhenNoTargets(),
+        MonitorScenarios.CachedTokenPricing(),
+        MonitorScenarios.SessionUsageEndpoints(),
+        SessionAffinityScenarios.ReleaseSessionAffinityLease(),
+        OpenApiScenarios.GetRouterOpenApiDocument(),
+        PreloadScenarios.PreloadModel()
+    ];
+
+    if (config.ExternalOpenAiEnabled)
+    {
+        scenarios = scenarios.Concat(ExternalOpenAiProviderScenarios.All(config)).ToArray();
+    }
+}
 
 // Opt-in live dual-router mesh group (plan §5): runs only when OLLAMAROUTER_E2E_MESH=1 AND a
 // second router URL (OLLAMAROUTER_E2E_MESH_URL_B) are supplied. The default single-router run

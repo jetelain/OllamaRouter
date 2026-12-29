@@ -448,10 +448,203 @@ public class DualPathRoutingMiddlewareTests
 
         // (c) /v1-prefixed base + /v1-prefixed inbound path ⇒ the segment appears exactly ONCE.
         Assert.Equal("/v1/chat/completions", observedProxy.RequestUri!.PathAndQuery);
+        Assert.Null(observedProxy.Headers.Host);
 
         // Same-protocol telemetry: the fast path is reported as "yarp".
         Assert.Equal("yarp", context.Response.Headers["X-OllamaRouter-Dispatch-Mode"].ToString());
         Assert.Equal(OpenRouter, context.Response.Headers["X-OllamaRouter-Target"].ToString());
+    }
+
+    [Theory]
+    [InlineData("https://openrouter.ai/api/v1", "/v1/chat/completions", "", TargetType.OpenAI, "https://openrouter.ai/api/v1/chat/completions")]
+    [InlineData("https://openrouter.ai/api/v1/", "/v1/chat/completions", "", TargetType.OpenAI, "https://openrouter.ai/api/v1/chat/completions")]
+    [InlineData("https://openrouter.ai/v1", "/v1/chat/completions", "", TargetType.OpenAI, "https://openrouter.ai/v1/chat/completions")]
+    [InlineData("https://openrouter.ai/v1/chat/completions", "/v1/chat/completions", "", TargetType.OpenAI, "https://openrouter.ai/v1/chat/completions/")]
+    [InlineData("https://openrouter.ai/api/v1", "/v1/chat/completions", "?foo=bar", TargetType.OpenAI, "https://openrouter.ai/api/v1/chat/completions?foo=bar")]
+    [InlineData("https://api.groq.com/openai/v1", "/v1/chat/completions", "", TargetType.OpenAI, "https://api.groq.com/openai/v1/chat/completions")]
+    [InlineData("https://generativelanguage.googleapis.com/v1beta/openai", "/v1/chat/completions", "", TargetType.OpenAI, "https://generativelanguage.googleapis.com/v1beta/openai/chat/completions")]
+    [InlineData("http://localhost:8000", "/v1/chat/completions", "", TargetType.OpenAI, "http://localhost:8000/v1/chat/completions")]
+    [InlineData("http://ollama-proxy:8000/custom", "/v1/chat/completions", "", TargetType.Ollama, "http://ollama-proxy:8000/custom/v1/chat/completions")]
+    public async Task YarpFastPath_ClearsHostAndRewritesPathPrefix(
+        string targetUrl,
+        string inboundPath,
+        string queryString,
+        TargetType targetType,
+        string expectedUrl)
+    {
+        var context = BuildContext(inboundPath, """
+            { "model": "openai/gpt-4o", "stream": false, "messages": [ { "role": "user", "content": "hi" } ] }
+            """);
+        context.Request.QueryString = new QueryString(queryString);
+        context.Request.Headers.Host = "127.0.0.1:11499";
+
+        var options = new OllamaRouterOptions
+        {
+            Targets =
+            [
+                new OllamaTargetOptions
+                {
+                    Name = OpenRouter,
+                    Url = targetUrl,
+                    Type = targetType,
+                    ApiKey = targetType == TargetType.OpenAI ? "sk-target-key" : null,
+                    Provider = targetType == TargetType.OpenAI ? "openrouter" : null,
+                    MaxParallel = 2
+                }
+            ]
+        };
+
+        var forwarder = new Mock<IHttpForwarder>();
+        HttpRequestMessage? observedProxy = null;
+        string? observedDestination = null;
+        SetupForwarderServing(forwarder, async (c, destination, proxy) =>
+        {
+            observedDestination = destination;
+            observedProxy = proxy;
+            c.Response.ContentType = "application/json";
+            await c.Response.WriteAsync("""{"id":"1","choices":[]}""");
+        });
+
+        var streak = new Mock<ITargetFailureStreakService>();
+        var sut = BuildSut(_ => Task.CompletedTask, options, new RoutingTarget(OpenRouter),
+            chatClientProvider: null, forwarder, streak, out _);
+
+        await sut.InvokeAsync(context);
+
+        Assert.Equal(200, context.Response.StatusCode);
+        Assert.NotNull(observedProxy);
+        Assert.Null(observedProxy!.Headers.Host);
+
+        // ApplyTransformerAsync pre-populates http://placeholder{inboundPath} before invoking the
+        // transformer; when RewritePathPrefix leaves RequestUri untouched (no prefix match / Ollama
+        // Rule 2 skip), YARP performs its default composition against observedDestination.
+        var composedUri = observedProxy.RequestUri is not null &&
+                          !string.Equals(observedProxy.RequestUri.Host, "placeholder", StringComparison.OrdinalIgnoreCase)
+            ? observedProxy.RequestUri.AbsoluteUri
+            : RequestUtilities.MakeDestinationAddress(observedDestination!, inboundPath, context.Request.QueryString).AbsoluteUri;
+        Assert.Equal(expectedUrl, composedUri);
+    }
+
+    [Fact]
+    public async Task YarpTransportFailure_AllTargetsFail_ClearsStaleErrorFeatureAndRecordsStreakOnce()
+    {
+        var context = BuildContext("/v1/chat/completions", """
+            { "model": "openai/gpt-4o", "stream": true, "messages": [ { "role": "user", "content": "hi" } ] }
+            """);
+        var options = new OllamaRouterOptions
+        {
+            Targets =
+            [
+                new OllamaTargetOptions
+                {
+                    Name = OpenRouter,
+                    Url = "https://openrouter.ai/api/v1",
+                    Type = TargetType.OpenAI,
+                    ApiKey = "sk-target-key",
+                    MaxParallel = 2
+                }
+            ]
+        };
+
+        var forwarder = new Mock<IHttpForwarder>();
+        forwarder
+            .Setup(f => f.SendAsync(
+                It.IsAny<HttpContext>(), It.IsAny<string>(), It.IsAny<HttpMessageInvoker>(),
+                It.IsAny<ForwarderRequestConfig>(), It.IsAny<HttpTransformer>(), It.IsAny<CancellationToken>()))
+            .Callback<HttpContext, string, HttpMessageInvoker, ForwarderRequestConfig, HttpTransformer, CancellationToken>(
+                (c, _, _, _, _, _) =>
+                {
+                    c.Response.StatusCode = 502;
+                    c.Features.Set<IForwarderErrorFeature>(
+                        new TestForwarderErrorFeature(ForwarderError.Request, new HttpRequestException("TLS handshake failed")));
+                })
+            .ReturnsAsync(ForwarderError.Request);
+
+        var streak = new Mock<ITargetFailureStreakService>();
+        streak.Setup(s => s.ShouldSkip(It.IsAny<RoutingTarget>(), It.IsAny<int>())).Returns(false);
+        var sut = BuildSut(_ => Task.CompletedTask, options, new RoutingTarget(OpenRouter),
+            chatClientProvider: null, forwarder, streak, out _);
+
+        await sut.InvokeAsync(context);
+
+        Assert.Equal(503, context.Response.StatusCode);
+        Assert.Null(context.Features.Get<IForwarderErrorFeature>());
+        streak.Verify(s => s.RecordFailure(new RoutingTarget(OpenRouter)), Times.Once);
+    }
+
+    [Fact]
+    public async Task YarpTransportFailure_ConverterFallbackSucceeds_DoesNotRecordStreakForFallback()
+    {
+        var context = BuildContext("/v1/chat/completions", """
+            { "model": "openai/gpt-4o", "stream": true, "messages": [ { "role": "user", "content": "hi" } ] }
+            """);
+        var forwarder = new Mock<IHttpForwarder>();
+        forwarder
+            .Setup(f => f.SendAsync(
+                It.IsAny<HttpContext>(), It.IsAny<string>(), It.IsAny<HttpMessageInvoker>(),
+                It.IsAny<ForwarderRequestConfig>(), It.IsAny<HttpTransformer>(), It.IsAny<CancellationToken>()))
+            .Callback<HttpContext, string, HttpMessageInvoker, ForwarderRequestConfig, HttpTransformer, CancellationToken>(
+                (c, _, _, _, _, _) =>
+                {
+                    c.Response.StatusCode = 502;
+                    c.Features.Set<IForwarderErrorFeature>(
+                        new TestForwarderErrorFeature(ForwarderError.Request, new HttpRequestException("TLS handshake failed")));
+                })
+            .ReturnsAsync(ForwarderError.Request);
+
+        var fallbackClient = new FakeChatClient(
+            [new ChatResponseUpdate(ChatRole.Assistant, [new TextContent("rescued")])],
+            failure: null);
+        var streak = new Mock<ITargetFailureStreakService>();
+        streak.Setup(s => s.ShouldSkip(It.IsAny<RoutingTarget>(), It.IsAny<int>())).Returns(false);
+        var sut = BuildSut(_ => Task.CompletedTask, HeterogeneousFleetOptions(), new RoutingTarget(OpenRouter),
+            new FakeTargetChatClientProvider(new Dictionary<string, IChatClient> { [Local] = fallbackClient }),
+            forwarder, streak, out _);
+
+        await sut.InvokeAsync(context);
+
+        Assert.Equal(200, context.Response.StatusCode);
+        Assert.Contains("rescued", ReadBody(context), StringComparison.Ordinal);
+        Assert.Null(context.Features.Get<IForwarderErrorFeature>());
+        streak.Verify(s => s.RecordFailure(new RoutingTarget(OpenRouter)), Times.Once);
+        streak.Verify(s => s.RecordFailure(new RoutingTarget(Local)), Times.Never);
+    }
+
+    [Fact]
+    public async Task Converter_UpstreamHttpError_NumericCode_ExtractsMessageAsSingleLineNdjson()
+    {
+        var context = BuildContext("/api/chat", """
+            { "model": "bad/model:free", "stream": false, "messages": [ { "role": "user", "content": "hi" } ] }
+            """);
+        var errorClient = new FakeChatClient(new List<ChatResponseUpdate>(),
+            failure: new ClientResultException(
+                "HTTP 400",
+                new FakePipelineResponse(
+                    System.Net.HttpStatusCode.BadRequest,
+                    """{"error":{"message":"bad/model:free is not a valid model ID","code":400},"user_id":"user_xyz"}"""),
+                innerException: null));
+
+        var forwarder = new Mock<IHttpForwarder>();
+        var streak = new Mock<ITargetFailureStreakService>();
+        var sut = BuildSut(_ => Task.CompletedTask, HeterogeneousFleetOptions(), new RoutingTarget(OpenRouter),
+            new FakeTargetChatClientProvider(new Dictionary<string, IChatClient> { [OpenRouter] = errorClient }),
+            forwarder, streak, out _);
+
+        await sut.InvokeAsync(context);
+
+        Assert.Equal(400, context.Response.StatusCode);
+        Assert.Equal("application/x-ndjson", context.Response.ContentType);
+        var body = ReadBody(context);
+        // Single-line NDJSON terminated with '\n', parseable as a JSON object with "error".
+        Assert.EndsWith("\n", body);
+        Assert.DoesNotContain('\n', body.TrimEnd('\n'));
+        using var parsed = System.Text.Json.JsonDocument.Parse(body);
+        var errorMessage = parsed.RootElement.GetProperty("error").GetString();
+        Assert.NotNull(errorMessage);
+        Assert.Contains("bad/model:free is not a valid model ID", errorMessage, StringComparison.Ordinal);
+        Assert.DoesNotContain("user_id", errorMessage, StringComparison.Ordinal);
+        Assert.DoesNotContain("{\"error\"", errorMessage, StringComparison.Ordinal);
+        streak.Verify(s => s.RecordFailure(It.IsAny<RoutingTarget>()), Times.Never);
     }
 
     [Fact]
@@ -1490,6 +1683,12 @@ public class DualPathRoutingMiddlewareTests
 
         public override IEnumerator<KeyValuePair<string, string>> GetEnumerator()
             => Enumerable.Empty<KeyValuePair<string, string>>().GetEnumerator();
+    }
+
+    private sealed class TestForwarderErrorFeature(ForwarderError error, Exception? exception) : IForwarderErrorFeature
+    {
+        public ForwarderError Error { get; } = error;
+        public Exception? Exception { get; } = exception;
     }
 
     private static string ReadBody(HttpContext context)

@@ -2872,12 +2872,10 @@ public class OllamaRoutingMiddlewareTests
         Assert.Equal(StatusCodes.Status503ServiceUnavailable, context.Response.StatusCode); // both attempts failed
         // Local's own failure + the failed trial.
         Assert.Equal(1, streak.GetStreak(RoutingTarget.Local));
-        // The failed trial is struck by the loop's uncommitted path; the terminal 503 that
-        // follows commits the diagnostics body (capturing stream ⇒ "committed") while the
-        // last attempt's error feature is still set, so the post-dispatch mid-stream
-        // classification strikes the last-attempted target once more (pre-existing 503-path
-        // semantics). Either way the cooldown is re-armed by the fresh timestamp.
-        Assert.Equal(6, streak.GetStreak(RoutingTarget.Remote));
+        // The failed trial is struck ONCE by the loop's uncommitted path; ResetUncommittedResponse
+        // clears the stale IForwarderErrorFeature so the terminal 503 diagnostics body is not
+        // misclassified as a mid-stream drop and double-counted.
+        Assert.Equal(5, streak.GetStreak(RoutingTarget.Remote));
         Assert.Equal(clock.UtcNow, streak.GetLastFailureUtc(RoutingTarget.Remote));
         Assert.Equal(FailureStreakCircuitState.Open, streak.GetCircuitState(RoutingTarget.Remote, 3, TimeSpan.FromSeconds(60)));
 

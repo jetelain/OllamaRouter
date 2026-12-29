@@ -1,3 +1,4 @@
+using System.Buffers;
 using System.Collections.Concurrent;
 using System.ClientModel;
 using System.Diagnostics;
@@ -584,9 +585,11 @@ public sealed class OllamaRoutingMiddleware(
         // from a healthy target. The ONLY thing that blocks IsResponseSet is a non-200 status,
         // so restore it to 200 WITHOUT clearing the pre-dispatch telemetry headers (which in the
         // test host are not re-asserted, since the response may never commit before the test
-        // reads them). IForwarderErrorFeature is set on context.Features by YARP before SendAsync
-        // returns and is deliberately preserved: the post-dispatch error classification
-        // (client-abort / mid-stream) reads it after the loop.
+        // reads them). IForwarderErrorFeature is also cleared because ResetUncommittedResponse
+        // is ONLY called on uncommitted TransportFailure (or before a new converter attempt),
+        // never on ClientAborted or MidStreamFailure; leaving a prior candidate's error feature
+        // on context.Features causes the post-dispatch block to misclassify a terminal 503 or a
+        // succeeding fallback target as a mid-stream drop and record a duplicate failure streak.
         private static void ResetUncommittedResponse(HttpContext context)
         {
             if (IsResponseCommitted(context))
@@ -594,6 +597,7 @@ public sealed class OllamaRoutingMiddleware(
                 return; // Bytes already flushed: never mutate a committed response.
             }
             context.Response.StatusCode = StatusCodes.Status200OK;
+            context.Features.Set<IForwarderErrorFeature>(null);
         }
 
     // The client-abort classification (binding): the five client-side ForwarderError values (or a
@@ -3172,22 +3176,34 @@ public sealed class OllamaRoutingMiddleware(
     }
 
     // Writes the protocol-shaped error body for a converter-path upstream HTTP error
-    // (task #61): Ollama {"error": "..."} for the Ollama-family endpoints, the OpenAI
-    // {"error": {"message", "type", "code"}} envelope for the OpenAI-family endpoints.
+    // (task #61): compact single-line Ollama NDJSON {"error":"..."}\n for the Ollama-family
+    // endpoints, or the OpenAI {"error": {"message", "type", "code"}} envelope for the
+    // OpenAI-family endpoints.
     private static async Task WriteProtocolShapedErrorBodyAsync(HttpContext context, RequestProtocol protocol, string message)
     {
-        context.Response.ContentType = protocol is RequestProtocol.OllamaChat or RequestProtocol.OllamaGenerate
-            ? "application/x-ndjson"
-            : "application/json";
-        var payload = protocol is RequestProtocol.OllamaChat or RequestProtocol.OllamaGenerate
-            ? JsonSerializer.Serialize(new OllamaErrorResponse(message), OllamaRouterJsonSerializerContext.Default.OllamaErrorResponse)
-            : JsonSerializer.Serialize(
-                new OpenAiErrorResponseDto
-                {
-                    Error = new OpenAiErrorDetailDto { Message = message, Type = "upstream_error" }
-                },
-                OllamaRouterJsonSerializerContext.Default.OpenAiErrorResponseDto);
-        await context.Response.WriteAsync(payload);
+        if (protocol is RequestProtocol.OllamaChat or RequestProtocol.OllamaGenerate)
+        {
+            context.Response.ContentType = "application/x-ndjson";
+            var buffer = new ArrayBufferWriter<byte>();
+            using (var writer = new Utf8JsonWriter(buffer))
+            {
+                writer.WriteStartObject();
+                writer.WriteString("error", message);
+                writer.WriteEndObject();
+            }
+            buffer.Write("\n"u8);
+            await context.Response.Body.WriteAsync(buffer.WrittenMemory, context.RequestAborted);
+            return;
+        }
+
+        context.Response.ContentType = "application/json";
+        var payload = JsonSerializer.Serialize(
+            new OpenAiErrorResponseDto
+            {
+                Error = new OpenAiErrorDetailDto { Message = message, Type = "upstream_error" }
+            },
+            OllamaRouterJsonSerializerContext.Default.OpenAiErrorResponseDto);
+        await context.Response.WriteAsync(payload, context.RequestAborted);
     }
 
     // YARP 2.3.0's ForwarderErrorFeature class is INTERNAL (only IForwarderErrorFeature is
@@ -3204,12 +3220,15 @@ public sealed class OllamaRoutingMiddleware(
 
     // Per-candidate YARP request transformer (task #61). YARP 2.3.0's HttpTransformer base
     // implementation copies every inbound request header into the outgoing message (skipping
-    // protocol headers); this override then (a) REMOVES the Authorization header (a client key
-    // must never reach an unrelated daemon — same spirit as the inbound X-Ollama-Target strip),
-    // (b) re-adds Authorization: Bearer {ApiKey} for OpenAI-type targets (the same-protocol
-    // fast path is the only auth-injecting path in the router), and (c) rewrites the request
-    // URI so a /v1-prefixed base address does not duplicate the segment (base
-    // http://h:8000/v1 + request /v1/chat/completions ⇒ forwarded /v1/chat/completions once).
+    // protocol headers); this override then (a) CLEARS the inbound Host header (so
+    // SocketsHttpHandler derives Host/TLS SNI from the destination URI rather than the local
+    // router authority), (b) REMOVES the Authorization header (a client key must never reach an
+    // unrelated daemon — same spirit as the inbound X-Ollama-Target strip), (c) re-adds
+    // Authorization: Bearer {ApiKey} for OpenAI-type targets (the same-protocol fast path is
+    // the only auth-injecting path in the router), and (d) rewrites the request URI so a
+    // path-prefixed OpenAI base address (e.g. /api/v1, /openai/v1, /v1beta/openai) does not
+    // duplicate the /v1 segment (base https://openrouter.ai/api/v1 + request
+    // /v1/chat/completions ⇒ forwarded https://openrouter.ai/api/v1/chat/completions).
     // YARP composes the RequestUri AFTER this callback when it is still null, so setting it
     // here is honored; leaving it null keeps the default composition.
     private sealed class DispatchHeaderTransformer(TargetType targetType, string? apiKey) : HttpTransformer
@@ -3219,6 +3238,9 @@ public sealed class OllamaRoutingMiddleware(
         {
             await base.TransformRequestAsync(httpContext, proxyRequest, destinationPrefix, cancellationToken);
 
+            // Clear inbound Host so SocketsHttpHandler computes Host and TLS SNI from the
+            // destination URI (otherwise HTTPS targets like OpenRouter see Host: 127.0.0.1:11499).
+            proxyRequest.Headers.Host = null;
             proxyRequest.Headers.Authorization = null;
             if (targetType == TargetType.OpenAI && !string.IsNullOrWhiteSpace(apiKey))
             {
@@ -3228,20 +3250,37 @@ public sealed class OllamaRoutingMiddleware(
             RewritePathPrefix(httpContext, proxyRequest, destinationPrefix);
         }
 
-        private static void RewritePathPrefix(HttpContext httpContext, HttpRequestMessage proxyRequest, string destinationPrefix)
+        private void RewritePathPrefix(HttpContext httpContext, HttpRequestMessage proxyRequest, string destinationPrefix)
         {
-            var prefixPath = new Uri(destinationPrefix, UriKind.Absolute).AbsolutePath.TrimEnd('/');
+            var prefixPath = Uri.UnescapeDataString(new Uri(destinationPrefix, UriKind.Absolute).AbsolutePath).TrimEnd('/');
             if (prefixPath.Length == 0)
             {
                 return; // scheme://host[:port] only — YARP's default composition is already correct.
             }
 
             var inboundPath = httpContext.Request.Path.Value ?? "/";
-            if (inboundPath == prefixPath || inboundPath.StartsWith(prefixPath + "/", StringComparison.Ordinal))
+            string? stripped = null;
+
+            if (inboundPath.Equals(prefixPath, StringComparison.OrdinalIgnoreCase) ||
+                inboundPath.StartsWith(prefixPath + "/", StringComparison.OrdinalIgnoreCase))
             {
-                // The inbound path already carries the destination's path prefix: strip it so the
-                // composed URI does not duplicate the segment (…/v1/v1/chat/completions).
-                var stripped = inboundPath[prefixPath.Length..]; // "" or "/chat/completions"
+                // Rule 1: the inbound path already carries the destination's full path prefix:
+                // strip it so the composed URI does not duplicate the prefix.
+                stripped = inboundPath[prefixPath.Length..];
+            }
+            else if (targetType == TargetType.OpenAI &&
+                     (inboundPath.Equals("/v1", StringComparison.OrdinalIgnoreCase) ||
+                      inboundPath.StartsWith("/v1/", StringComparison.OrdinalIgnoreCase)))
+            {
+                // Rule 2: consistent with OpenAiChatClientFactory's Endpoint contract, a non-empty
+                // base path on a TargetType.OpenAI URL (e.g. /api/v1, /openai/v1, /v1beta/openai)
+                // is treated as the API version root. Strip the inbound "/v1" segment so
+                // /v1/chat/completions composes onto {destinationPrefix}/chat/completions.
+                stripped = inboundPath["/v1".Length..];
+            }
+
+            if (stripped is not null)
+            {
                 proxyRequest.RequestUri = RequestUtilities.MakeDestinationAddress(
                     destinationPrefix,
                     stripped.Length == 0 ? "/" : stripped,

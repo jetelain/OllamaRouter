@@ -1,5 +1,8 @@
 using System.Runtime.CompilerServices;
 using Microsoft.Extensions.AI;
+using OpenAI.Chat;
+using ChatMessage = Microsoft.Extensions.AI.ChatMessage;
+using ChatRole = Microsoft.Extensions.AI.ChatRole;
 
 namespace OllamaRouter.Services.Clients;
 
@@ -86,9 +89,11 @@ public sealed class OpenAiChatClient : IChatClient, IDisposable
         ArgumentNullException.ThrowIfNull(messages);
         GuardModelId(options);
 
-        return await _chatClient
+        var response = await _chatClient
             .GetResponseAsync(messages, options, cancellationToken)
             .ConfigureAwait(false);
+        EnrichReasoningFromRawCompletion(response);
+        return response;
     }
 
     /// <inheritdoc/>
@@ -104,6 +109,7 @@ public sealed class OpenAiChatClient : IChatClient, IDisposable
             .GetStreamingResponseAsync(messages, options, cancellationToken)
             .ConfigureAwait(false))
         {
+            EnrichReasoningFromRawUpdate(update);
             yield return update;
         }
     }
@@ -145,5 +151,76 @@ public sealed class OpenAiChatClient : IChatClient, IDisposable
             throw new InvalidOperationException(
                 "No model id available: set ChatOptions.ModelId on the request options.");
         }
+    }
+
+    /// <summary>
+    /// Microsoft.Extensions.AI.OpenAI only extracts <c>reasoning_content</c>; OpenRouter (and
+    /// similar providers) emit <c>reasoning</c> instead. Read it from the SDK's raw JSON patch
+    /// when no <see cref="TextReasoningContent"/> is already present.
+    /// </summary>
+    private static void EnrichReasoningFromRawCompletion(ChatResponse response)
+    {
+        foreach (var message in response.Messages)
+        {
+            if (HasReasoning(message.Contents))
+            {
+                return;
+            }
+        }
+
+        var rawCompletion = response.RawRepresentation as ChatCompletion
+            ?? response.Messages.FirstOrDefault()?.RawRepresentation as ChatCompletion;
+        if (rawCompletion is null)
+        {
+            return;
+        }
+
+#pragma warning disable SCME0001
+        if (!rawCompletion.Patch.TryGetValue("$.choices[0].message.reasoning"u8, out string? reasoningText) ||
+            string.IsNullOrEmpty(reasoningText))
+        {
+            return;
+        }
+#pragma warning restore SCME0001
+
+        var targetMessage = response.Messages.FirstOrDefault(m => m.Role == ChatRole.Assistant)
+            ?? response.Messages.FirstOrDefault();
+        targetMessage?.Contents.Add(new TextReasoningContent(reasoningText));
+    }
+
+    /// <summary>
+    /// Streaming counterpart of <see cref="EnrichReasoningFromRawCompletion"/>: extracts
+    /// <c>$.choices[0].delta.reasoning</c> when no <see cref="TextReasoningContent"/> is present.
+    /// </summary>
+    private static void EnrichReasoningFromRawUpdate(ChatResponseUpdate update)
+    {
+        if (HasReasoning(update.Contents) ||
+            update.RawRepresentation is not StreamingChatCompletionUpdate rawUpdate)
+        {
+            return;
+        }
+
+#pragma warning disable SCME0001
+        if (!rawUpdate.Patch.TryGetValue("$.choices[0].delta.reasoning"u8, out string? reasoningText) ||
+            string.IsNullOrEmpty(reasoningText))
+        {
+            return;
+        }
+#pragma warning restore SCME0001
+
+        update.Contents.Add(new TextReasoningContent(reasoningText));
+    }
+
+    private static bool HasReasoning(IList<AIContent> contents)
+    {
+        for (var i = 0; i < contents.Count; i++)
+        {
+            if (contents[i] is TextReasoningContent reasoning && !string.IsNullOrEmpty(reasoning.Text))
+            {
+                return true;
+            }
+        }
+
+        return false;
     }
 }
