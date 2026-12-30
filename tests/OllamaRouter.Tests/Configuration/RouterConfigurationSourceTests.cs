@@ -495,4 +495,27 @@ public class RouterConfigurationSourceTests : IDisposable
         Assert.Contains(logger.Entries, e => e.Level == LogLevel.Error && e.Message.Contains("could not be reloaded"));
         Assert.Equal("http://initial:11434/", config["OllamaRouter:BindAddress"]);
     }
+
+    [Fact]
+    public async Task AddUserConfiguration_WhenFileBecomesInvalidAfterLoad_FileWatcherReloadRetainsPreviousValues()
+    {
+        var (root, userConfigPath) = CreateContentRoot(
+            userConfigJson: """{ "OllamaRouter": { "BindAddress": "http://initial:11434/" } }""");
+
+        var logger = new CapturingLogger();
+        var builder = CreateFactoryBuilder(root);
+        RouterConfigurationSources.AddUserConfiguration(builder, root, environment: null, logger);
+        var config = builder.Build();
+        using var _ = config as IDisposable;
+
+        await File.WriteAllTextAsync(userConfigPath, "{ broken");
+
+        await logger.ErrorLogged.WaitAsync(TimeSpan.FromSeconds(10));
+        Assert.Contains(logger.Entries, e => e.Level == LogLevel.Error && e.Message.Contains("could not be reloaded"));
+        Assert.Equal("http://initial:11434/", config["OllamaRouter:BindAddress"]);
+
+        await File.WriteAllTextAsync(userConfigPath, """{ "OllamaRouter": { "BindAddress": "http://recovered:11434/" } }""");
+        config.Reload();
+        Assert.Equal("http://recovered:11434/", config["OllamaRouter:BindAddress"]);
+    }
 }

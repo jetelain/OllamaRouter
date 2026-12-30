@@ -1,4 +1,5 @@
 using System.Globalization;
+using System.Runtime.ExceptionServices;
 using System.Text.Json;
 using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.Configuration.Json;
@@ -264,19 +265,54 @@ internal static class RouterConfigurationSources
 
     internal sealed class UserJsonConfigurationProvider(JsonConfigurationSource source) : JsonConfigurationProvider(source)
     {
+        private readonly Lock _loadLock = new();
+
         public override void Load(Stream stream)
         {
-            using var buffer = new MemoryStream();
-            stream.CopyTo(buffer);
-            var bytes = buffer.ToArray();
-            var targetsCount = TryReadUserTargetsCount(bytes);
-
-            buffer.Position = 0;
-            base.Load(buffer);
-
-            if (targetsCount.HasValue)
+            // Intercept load failures here before FileConfigurationProvider.Load(reload: true)
+            // can clear Data prior to invoking Source.OnLoadException. When OnLoadException ignores
+            // the error, returning normally preserves the previous valid settings with no race window.
+            Exception? loadFailure = null;
+            lock (_loadLock)
             {
-                Data[UserTargetsCountKey] = targetsCount.Value.ToString(CultureInfo.InvariantCulture);
+                try
+                {
+                    using var buffer = new MemoryStream();
+                    stream.CopyTo(buffer);
+                    var bytes = buffer.ToArray();
+                    var targetsCount = TryReadUserTargetsCount(bytes);
+
+                    buffer.Position = 0;
+                    base.Load(buffer);
+
+                    if (targetsCount.HasValue)
+                    {
+                        Data[UserTargetsCountKey] = targetsCount.Value.ToString(CultureInfo.InvariantCulture);
+                    }
+                }
+                catch (Exception ex) when (ex is JsonException or FormatException or IOException or InvalidDataException or UnauthorizedAccessException)
+                {
+                    loadFailure = ex;
+                }
+            }
+
+            if (loadFailure is not null)
+            {
+                if (Source.OnLoadException is not null)
+                {
+                    var context = new FileLoadExceptionContext
+                    {
+                        Provider = this,
+                        Exception = loadFailure
+                    };
+                    Source.OnLoadException(context);
+                    if (context.Ignore)
+                    {
+                        return;
+                    }
+                }
+
+                ExceptionDispatchInfo.Capture(loadFailure).Throw();
             }
         }
 
